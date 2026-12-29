@@ -1,0 +1,154 @@
+[
+  {
+    "id": "page-home",
+    "title": "openvein Overview",
+    "kind": "Page",
+    "href": "./",
+    "snippet": "Pure-Blood LLM router and minimalist Pi agent loop for commercial apps and local models.",
+    "keywords": "openvein infra Apache-2.0 home overview"
+  },
+  {
+    "id": "page-playground",
+    "title": "openvein Interactive Playground",
+    "kind": "Playground",
+    "href": "playground/",
+    "snippet": "Zero-install browser playground to test openvein workflows live with zero network calls.",
+    "keywords": "playground interactive demo try browser live"
+  },
+  {
+    "id": "page-compare",
+    "title": "openvein vs LiteLLM",
+    "kind": "Page",
+    "href": "compare/",
+    "snippet": "Pure-Blood native LLM router, encrypted vault & Pi agent loop vs Python proxy gateway.",
+    "keywords": "compare vs alternatives tradeoffs LiteLLM Direct Provider SDKs"
+  },
+  {
+    "id": "page-features",
+    "title": "openvein Features",
+    "kind": "Page",
+    "href": "features/",
+    "snippet": "Multi-Provider & Local Model Routing · Minimalist Jailed Pi Agent Loop · O(N) Streaming & Strict JSON Schemas · Embedded SQLite Cost Ledger & Vault",
+    "keywords": "features capabilities layer"
+  },
+  {
+    "id": "page-use-cases",
+    "title": "openvein Use Cases",
+    "kind": "Page",
+    "href": "use-cases/",
+    "snippet": "Blood & Spine Builders · Open-Source Maintainers · Self-Hosted Engineering Fleets",
+    "keywords": "use cases audience workflows"
+  },
+  {
+    "id": "page-materials",
+    "title": "openvein Materials & Specs",
+    "kind": "Page",
+    "href": "materials/",
+    "snippet": "openvein Quickstart & Source README · Agent Context (/llms.txt & /llms-full.txt) · Honest Comparison & Trade-Offs",
+    "keywords": "materials specs llms architecture"
+  },
+  {
+    "id": "page-docs",
+    "title": "openvein Documentation & Quickstart",
+    "kind": "Page",
+    "href": "docs/",
+    "snippet": "Install, build, verify, and run openvein locally.",
+    "keywords": "docs quickstart install readme cli"
+  },
+  {
+    "id": "page-llms",
+    "title": "Agent Context (/llms.txt)",
+    "kind": "Page",
+    "href": "llms.txt",
+    "snippet": "Concise machine-readable index for AI coding agents consuming openvein.",
+    "keywords": "llms.txt ai agent skill context mcp"
+  },
+  {
+    "id": "cmd-0",
+    "title": "Quickstart Command",
+    "kind": "Command",
+    "href": "docs/#quickstart",
+    "snippet": "mkdir -p .cache | blood build openvein.cli.main --dev -o .cache/openvein",
+    "keywords": "mkdir -p .cache\nblood build openvein.cli.main --dev -o .cache/openvein\n\n# 1. Verify runtime packages, pricing table, and RSS (pure JSON on stdout)\n.cache/openvein doctor --json\n\n# 2. Run an offline zero-socket completion ($0 spend)\n.cache/openvein complete --prompt \"Summarize this draft\" --provider mock --json\n\n# 3. Validate the example gateway config & run the 20-case offline eval fixture\n.cache/openvein config validate examples/openvein.toml\n.cache/openvein eval --config examples/eval_mock.toml --json cli shell command"
+  },
+  {
+    "id": "cmd-1",
+    "title": "Example Workflow 2",
+    "kind": "Command",
+    "href": "docs/#quickstart",
+    "snippet": ".cache/openvein complete --prompt \"Summarize this draft\" --provider mock --json",
+    "keywords": ".cache/openvein complete --prompt \"Summarize this draft\" --provider mock --json cli shell command"
+  },
+  {
+    "id": "cmd-2",
+    "title": "Example Workflow 3",
+    "kind": "Command",
+    "href": "docs/#quickstart",
+    "snippet": ".cache/openvein eval --config examples/eval_mock.toml --json",
+    "keywords": ".cache/openvein eval --config examples/eval_mock.toml --json cli shell command"
+  },
+  {
+    "id": "ex-0",
+    "title": "Multi-Provider & Local Model Routing",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Unified OpenAI, Anthropic, Gemini, OpenRouter, DeepSeek, Ollama, llama.cpp, and offline Mock with fallback chains.",
+    "keywords": "Multi-Provider & Local Model Routing Unified OpenAI, Anthropic, Gemini, OpenRouter, DeepSeek, Ollama, llama.cpp, and offline Mock with fallback chains."
+  },
+  {
+    "id": "ex-1",
+    "title": "Minimalist Jailed Pi Agent Loop",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Compact ~288-word system prompt, fail-closed workspace jail, <tool_result> framing, and hard step/token/dollar caps.",
+    "keywords": "Minimalist Jailed Pi Agent Loop Compact ~288-word system prompt, fail-closed workspace jail, <tool_result> framing, and hard step/token/dollar caps."
+  },
+  {
+    "id": "ex-2",
+    "title": "O(N) Streaming & Strict JSON Schemas",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Byte-level SSE/NDJSON parsers, zero-I/O JSON Schema validation, and deterministic zero-LLM context compaction.",
+    "keywords": "O(N) Streaming & Strict JSON Schemas Byte-level SSE/NDJSON parsers, zero-I/O JSON Schema validation, and deterministic zero-LLM context compaction."
+  },
+  {
+    "id": "ex-3",
+    "title": "Embedded SQLite Cost Ledger & Vault",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Tracks exact per-call token spend in WAL SQLite while resolving and redacting BYO keys via bloodkit.vault.",
+    "keywords": "Embedded SQLite Cost Ledger & Vault Tracks exact per-call token spend in WAL SQLite while resolving and redacting BYO keys via bloodkit.vault."
+  },
+  {
+    "id": "faq-0",
+    "title": "Is openvein free and open-source?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Yes. openvein is released under Apache-2.0 at github.com/henriquemeireles7/openvein with 100% of core functionality available for local and self-hosted use.",
+    "keywords": "Is openvein free and open-source? Yes. openvein is released under Apache-2.0 at github.com/henriquemeireles7/openvein with 100% of core functionality available for local and self-hosted use. faq help"
+  },
+  {
+    "id": "faq-1",
+    "title": "Does openvein collect telemetry or require an account?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "No. openvein ships with zero background telemetry and runs completely locally without sign-ups or cloud lock-in.",
+    "keywords": "Does openvein collect telemetry or require an account? No. openvein ships with zero background telemetry and runs completely locally without sign-ups or cloud lock-in. faq help"
+  },
+  {
+    "id": "faq-2",
+    "title": "What is the status of optional managed Cloud (openvein.getzeny.app)?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Self-hosting from GitHub is the primary supported path today. Optional managed hosting on openvein.getzeny.app is planned later for teams that want hands-off hosting while keeping the same open-source core.",
+    "keywords": "What is the status of optional managed Cloud (openvein.getzeny.app)? Self-hosting from GitHub is the primary supported path today. Optional managed hosting on openvein.getzeny.app is planned later for teams that want hands-off hosting while keeping the same open-source core. faq help"
+  },
+  {
+    "id": "faq-3",
+    "title": "How do AI coding agents learn openvein?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Point any agent at /llms.txt (concise index) or /llms-full.txt (full README + SKILL.md) on this site, or read skills/openvein/SKILL.md in the repository.",
+    "keywords": "How do AI coding agents learn openvein? Point any agent at /llms.txt (concise index) or /llms-full.txt (full README + SKILL.md) on this site, or read skills/openvein/SKILL.md in the repository. faq help"
+  }
+]

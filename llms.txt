@@ -1,0 +1,36 @@
+# openvein
+
+> Pure-Blood LLM router and minimalist Pi agent loop for commercial apps and local models.
+
+- Kind: infra (Layer 2)
+- License: Apache-2.0
+- Stage: core
+- Repository: https://github.com/henriquemeireles7/openvein
+- Website: https://henriquemeireles7.github.io/openvein/
+- Telemetry: none (local-first, fail-closed defaults)
+
+## Documentation & Machine-Readable Endpoints
+
+- [Full Agent Context (README + SKILL)](https://henriquemeireles7.github.io/openvein/llms-full.txt): Complete single-file context for coding agents.
+- [Docs & Quickstart](https://henriquemeireles7.github.io/openvein/docs/): Build commands, local verification, and FAQs.
+- [Interactive Playground](https://henriquemeireles7.github.io/openvein/playground/): Zero-install browser simulator.
+- [Honest Comparison](https://henriquemeireles7.github.io/openvein/compare/): Side-by-side matrix and explicit trade-offs.
+- [Search Index JSON](https://henriquemeireles7.github.io/openvein/search.json): Structured page, command, and FAQ index.
+- [Repository Agent Skill](https://github.com/henriquemeireles7/openvein/blob/main/skills/openvein/SKILL.md): Canonical read-only-first workflow.
+
+## Quickstart
+
+```sh
+mkdir -p .cache
+blood build openvein.cli.main --dev -o .cache/openvein
+
+# 1. Verify runtime packages, pricing table, and RSS (pure JSON on stdout)
+.cache/openvein doctor --json
+
+# 2. Run an offline zero-socket completion ($0 spend)
+.cache/openvein complete --prompt "Summarize this draft" --provider mock --json
+
+# 3. Validate the example gateway config & run the 20-case offline eval fixture
+.cache/openvein config validate examples/openvein.toml
+.cache/openvein eval --config examples/eval_mock.toml --json
+```
