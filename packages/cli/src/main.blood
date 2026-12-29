@@ -361,9 +361,10 @@ priv fn cli_reply(args: [str]) -> (i32, str)
 }
 
 /// Writes `output` to stdout (`code == 0`) or stderr and maps exit code into `[0, 255]`.
-pub fn emit_cli_reply(code: i32, output: str) -> u8 needs { std.sys.Stdio } {
+pub fn emit_cli_reply(code: i32, output: str) -> u8 needs { std.sys.Stdio, std.sys.Env } {
     if !output.is_empty() {
-        let line = "${output}\n"
+        let clean = if no_color_enabled() { strip_ansi_escapes(output) } else { output }
+        let line = "${clean}\n"
         if code == 0i32 {
             let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line))
         } else {

@@ -1,0 +1,40 @@
+namespace openvein.cli
+
+test "completions: bash, zsh, and fish scripts work in both full and lite CLI" {
+    provide { std.sys.Host } {
+        for sh in ["bash", "zsh", "fish"] {
+            let args: Vec<str> = ["completions", sh.clone()]
+            let (c1, o1) = run_cli(args.view_of())
+            let (c2, o2) = run_cli_lite(args.view_of())
+            assert c1 == 0i32 && c2 == 0i32
+            assert o1 == o2
+            assert o1.contains("doctor") && o1.contains("complete") && o1.contains("eval") && o1.contains("completions")
+        }
+        let bash_args: Vec<str> = ["completions", "bash"]
+        assert run_cli(bash_args.view_of()).1.contains("complete -F _openvein_completions openvein")
+        let zsh_args: Vec<str> = ["completions", "zsh"]
+        assert run_cli(zsh_args.view_of()).1.starts_with("#compdef openvein")
+        let fish_args: Vec<str> = ["completions", "fish"]
+        assert run_cli(fish_args.view_of()).1.contains("complete -c openvein")
+    }
+}
+
+test "completions: invalid or missing shell returns exit 2 with usage" {
+    provide { std.sys.Host } {
+        let missing: Vec<str> = ["completions"]
+        let (c1, o1) = cli_reply(missing.view_of())
+        assert c1 == 2i32 && o1.contains("invalid_args") && o1.contains("usage")
+
+        let bad: Vec<str> = ["completions", "pwsh"]
+        let (c2, o2) = cli_reply(bad.view_of())
+        assert c2 == 2i32 && o2.contains("unsupported shell") && o2.contains("completions")
+    }
+}
+
+test "no_color: strip_ansi_escapes removes ANSI sequences and preserves plain JSON" {
+    let esc = std.text.from_utf8_lossy([27u8])
+    let colored = "${esc}[31merr${esc}[0m {\"ok\":true}"
+    assert strip_ansi_escapes(colored) == "err {\"ok\":true}"
+    let plain = "{\"ok\":true,\"provider\":\"mock\"}"
+    assert strip_ansi_escapes(plain) == plain
+}

@@ -1,7 +1,7 @@
 namespace openvein.cli
 
 /// Commands in the order `openvein --help` lists them; aliases (`ps`, `usage`) share a block.
-const HELP_ORDER: str = "guard serve keys config experiments doctor complete agent mcp models eval redteam trace batch bench session tool context rerank route version help"
+const HELP_ORDER: str = "guard serve keys config experiments doctor complete agent mcp models eval redteam trace batch bench session tool context rerank route completions version help"
 
 const SHARED_FLAGS: str = "  Shared   [--system <text>] [--keep-alive <duration>] [--vault <file> --key-label <label>] [--trace-db <db> [--trace-payload]]\n"
 
@@ -28,6 +28,7 @@ priv fn command_help(cmd: str) -> str {
         "context" => "  context  --workspace <dir>                Print bounded, sanitized AGENTS.md/OPENVEIN.md context\n"
         "rerank" => "  rerank   --query <q> --doc <d>... [--provider mock|llamacpp|cohere|jina] [--model m] [--top-n N] [--json]\n"
         "route" => "  route    --target p:m... [--model m:floor|:nitro|:fast|:local] [--catalog f.json] [--zdr] [--max-input N] [--run]\n"
+        "completions" => "  completions <bash|zsh|fish>               Print shell completion script for bash, zsh, or fish\n"
         "version" => "  version                                   Print openvein version\n"
         "help" => "  help [command] | <command> --help | -h   Show all usage, or one command's\n"
         _ => ""

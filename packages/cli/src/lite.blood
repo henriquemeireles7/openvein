@@ -25,6 +25,7 @@ priv fn dispatch_stateless_cmd(cmd: str, rest: [str]) -> Option<(i32, str)>
         "models" => .Some(cmd_discover(rest, false))
         "ps" => .Some(cmd_discover(rest, true))
         "redteam" => .Some(cmd_redteam(rest))
+        "completions" => .Some(cmd_completions(rest))
         _ => .None
     }
 }

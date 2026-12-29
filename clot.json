@@ -91,8 +91,8 @@
       "min_tests": 38
     },
     {
-      "id": "bandage",
-      "cmd": "bandage . && bandage complexity .",
+      "id": "quality",
+      "cmd": "clot quality . --complexity",
       "inputs": [
         "packages/"
       ],

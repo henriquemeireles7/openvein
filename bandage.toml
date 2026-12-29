@@ -1,5 +1,0 @@
-public_packages = [
-    "openvein.core",
-    "openvein.router",
-    "openvein.pi",
-]

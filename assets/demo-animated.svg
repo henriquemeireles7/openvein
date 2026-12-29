@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 430" width="880" height="430" role="img" aria-labelledby="ov-title ov-desc">
+  <title id="ov-title">openvein — Animated Pure-Blood LLM Router &amp; $0 Offline Eval Demo</title>
+  <desc id="ov-desc">Animated terminal showcase of openvein doctor --json, zero-socket complete --provider mock --json, and 20-case two-variant offline eval suite passing at $0 spend.</desc>
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .t1 { opacity: 0; animation: fadeStep 10s infinite; animation-delay: 0.2s; }
+      .t2 { opacity: 0; animation: fadeStep 10s infinite; animation-delay: 1.2s; }
+      .t3 { opacity: 0; animation: fadeStep 10s infinite; animation-delay: 2.8s; }
+      .t4 { opacity: 0; animation: fadeStep 10s infinite; animation-delay: 4.0s; }
+      .t5 { opacity: 0; animation: fadeStep 10s infinite; animation-delay: 5.5s; }
+      .t6 { opacity: 0; animation: fadeStep 10s infinite; animation-delay: 6.8s; }
+      .bar { transform-origin: left center; animation: prog 10s infinite; }
+      .dot { animation: blink 2s ease-in-out infinite; }
+      @keyframes fadeStep {
+        0%, 2% { opacity: 0; transform: translateY(4px); }
+        8%, 88% { opacity: 1; transform: translateY(0); }
+        95%, 100% { opacity: 0; transform: translateY(0); }
+      }
+      @keyframes blink {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.35; }
+      }
+      @keyframes prog {
+        0%, 4% { transform: scaleX(0.05); }
+        74%, 88% { transform: scaleX(1); }
+        95%, 100% { transform: scaleX(0.05); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .t1, .t2, .t3, .t4, .t5, .t6 { opacity: 1; animation: none; }
+        .bar, .dot { animation: none; transform: scaleX(1); }
+      }
+    </style>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="2" y="2" width="876" height="426" rx="12" fill="#0D1117" stroke="#30363D" stroke-width="2"/>
+
+  <!-- Topbar -->
+  <path d="M 3 14 Q 3 3 14 3 L 866 3 Q 877 3 877 14 L 877 42 L 3 42 Z" fill="#161B22"/>
+  <line x1="3" y1="42" x2="877" y2="42" stroke="#30363D"/>
+  <circle cx="24" cy="22" r="5.5" fill="#F85149"/>
+  <circle cx="42" cy="22" r="5.5" fill="#D29922"/>
+  <circle cx="60" cy="22" r="5.5" fill="#3FB950"/>
+  <text x="440" y="26" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#8B949E">openvein — Pure-Blood LLM Router &amp; Offline Eval Harness</text>
+  <rect x="742" y="11" width="120" height="22" rx="11" fill="#132A23" stroke="#2EA043"/>
+  <circle cx="756" cy="22" r="3.5" fill="#3FB950" class="dot"/>
+  <text x="767" y="26" class="mono" font-size="10.5" font-weight="700" fill="#7EE787">$0 OFFLINE</text>
+
+  <!-- Step 1: doctor --json -->
+  <g class="t1" transform="translate(24, 62)">
+    <text x="0" y="12" class="mono" font-size="12.5" fill="#7EE787">$</text>
+    <text x="16" y="12" class="mono" font-size="12.5" font-weight="600" fill="#F0F6FC">openvein doctor --json</text>
+  </g>
+  <g class="t2" transform="translate(24, 82)">
+    <rect x="0" y="0" width="832" height="58" rx="6" fill="#161B22" stroke="#30363D"/>
+    <text x="14" y="23" class="mono" font-size="11.5" fill="#79C0FF">{"ok":true,"infra_packages":["bloodkit.http","bloodkit.vault","bloodkit.resilience",</text>
+    <text x="14" y="43" class="mono" font-size="11.5" fill="#79C0FF">  "bloodkit.sqlite","bloodkit.otel_sink"],"default_prices_count":18,"rss_kb":3240}</text>
+  </g>
+
+  <!-- Step 2: complete --provider mock -->
+  <g class="t3" transform="translate(24, 158)">
+    <text x="0" y="12" class="mono" font-size="12.5" fill="#7EE787">$</text>
+    <text x="16" y="12" class="mono" font-size="12.5" font-weight="600" fill="#F0F6FC">openvein complete --prompt "Summarize this draft" --provider mock --json</text>
+  </g>
+  <g class="t4" transform="translate(24, 178)">
+    <rect x="0" y="0" width="832" height="58" rx="6" fill="#161B22" stroke="#3B82F6"/>
+    <text x="14" y="23" class="mono" font-size="11.5" fill="#E6EDF3">{"ok":true,"provider":"mock","model":"mock-local",</text>
+    <text x="14" y="43" class="mono" font-size="11.5" fill="#E6EDF3">  "content":"mock(mock-local): Summarize this draft","cost_usd_micros":<tspan fill="#7EE787" font-weight="700">0</tspan>,"latency_ms":<tspan fill="#7EE787">0</tspan>}</text>
+  </g>
+
+  <!-- Step 3: eval --config examples/eval_mock.toml --json -->
+  <g class="t5" transform="translate(24, 254)">
+    <text x="0" y="12" class="mono" font-size="12.5" fill="#7EE787">$</text>
+    <text x="16" y="12" class="mono" font-size="12.5" font-weight="600" fill="#F0F6FC">openvein eval --config examples/eval_mock.toml --json</text>
+  </g>
+  <g class="t6" transform="translate(24, 274)">
+    <rect x="0" y="0" width="832" height="122" rx="8" fill="#132A23" stroke="#2EA043"/>
+    <text x="16" y="26" class="mono" font-size="12" font-weight="700" fill="#7EE787">✓ EVAL PASS · 40/40 CASES · pass_rate: 1.0 · cost_micros: 0</text>
+    <rect x="16" y="40" width="388" height="34" rx="5" fill="#0D1117" stroke="#2EA043"/>
+    <text x="28" y="61" class="mono" font-size="11.5" fill="#E6EDF3">baseline   <tspan fill="#7EE787" font-weight="700">20/20 PASS</tspan>  p95: 0ms  $0.00</text>
+    <rect x="424" y="40" width="392" height="34" rx="5" fill="#0D1117" stroke="#2EA043"/>
+    <text x="436" y="61" class="mono" font-size="11.5" fill="#E6EDF3">candidate  <tspan fill="#7EE787" font-weight="700">20/20 PASS</tspan>  p95: 0ms  $0.00</text>
+    <text x="16" y="102" class="mono" font-size="11" fill="#B4C1D4">Providers: OpenAI · Anthropic · Gemini · OpenRouter · DeepSeek · Ollama · llama.cpp · MLX · Mock</text>
+  </g>
+
+  <rect x="24" y="414" width="832" height="3" rx="1.5" fill="#21262D"/>
+  <rect x="24" y="414" width="832" height="3" rx="1.5" fill="#3FB950" class="bar"/>
+</svg>

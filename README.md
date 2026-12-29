@@ -16,9 +16,13 @@
   <a href="#quickstart">Quickstart</a> ·
   <a href="#examples">Examples</a> ·
   <a href="#architecture">Architecture</a> ·
+  <a href="docs/INTEGRATIONS.md">Integrations</a> ·
+  <a href="schemas/doctor.schema.json">Schemas</a> ·
   <a href="#agent-skill">Agent Skill</a> ·
   <a href="#contributing">Contributing</a>
 </p>
+
+<img src="assets/demo-animated.svg" alt="openvein animated LLM router and $0 offline eval demo" width="840">
 
 </div>
 
@@ -184,6 +188,12 @@ blood build openvein.cli_lite.main --release --opt=z --lto=full -o .cache/openve
 .cache/openvein batch --count 12 --concurrency 8 --lane gpu_metal --node local-node --json
 .cache/openvein keys check --provider openai --vault ./secrets.vault --key-label openai-main
 .cache/openvein bench --iters 200
+
+# Shell completions (bash, zsh, fish) & NO_COLOR=1 support
+eval "$(.cache/openvein completions bash)"
+.cache/openvein completions zsh > ~/.zsh/completions/_openvein
+.cache/openvein completions fish > ~/.config/fish/completions/openvein.fish
+NO_COLOR=1 .cache/openvein doctor --json
 ```
 
 ## Troubleshooting & FAQ
@@ -204,6 +214,9 @@ blood build openvein.cli_lite.main --release --opt=z --lto=full -o .cache/openve
 | [`packages/cli-lite/`](packages/cli-lite/package.blood) | Zero-SQLite/zero-TOML native CLI (`openvein.cli_lite`) |
 | [`examples/`](examples/README.md) | Offline `$0` quickstart, gateway TOML, and 20-case eval fixture |
 | [`docs/`](docs/gateway.md) | Guides for gateway, transport, guardrails, evaluation, and Pi sessions |
+| [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) | Copy-paste setup for `spine`, Claude Code, Codex, Cursor, GitHub Actions, `clot`, and `bloodbot` |
+| [`schemas/doctor.schema.json`](schemas/doctor.schema.json) | Draft 2020-12 JSON Schema for `openvein doctor --json` |
+| [`schemas/complete.schema.json`](schemas/complete.schema.json) | Draft 2020-12 JSON Schema for `openvein complete --json` |
 | [`skills/openvein/SKILL.md`](skills/openvein/SKILL.md) | AI coding agent skill & verification contract |
 | [`workspace.blood`](workspace.blood) | Blood `0.0.23` workspace definition and capability grants |
 

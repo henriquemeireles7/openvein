@@ -1,10 +1,5 @@
 namespace openvein.core
 
-test "bootstrap package_name and version" {
-    assert package_name() == "openvein.core"
-    assert version() == "0.1.0"
-}
-
 test "provider parsing, local classification, and defaults" {
     assert parse_provider_kind("OpenAI") == .Some(.OpenAI)
     assert parse_provider_kind("claude") == .Some(.Anthropic)

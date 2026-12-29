@@ -1,0 +1,155 @@
+namespace openvein.cli
+
+/// True when `NO_COLOR` is set and non-empty (https://no-color.org/).
+pub fn no_color_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("NO_COLOR") {
+        .Some(v) => !v.is_empty()
+        .None => false
+    }
+}
+
+/// Strips ANSI CSI/ESC escape sequences so `NO_COLOR=1` guarantees plain output.
+pub fn strip_ansi_escapes(s: str) -> str {
+    let bs: [u8] = s
+    let has_esc = false
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == 27u8 {
+            has_esc = true
+            break
+        }
+        i += 1u64
+    }
+    if !has_esc { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let j: u64 = 0u64
+    while j < bs.len {
+        if bs[j] == 27u8 {
+            j += 1u64
+            if j < bs.len && bs[j] == 91u8 {
+                j += 1u64
+                while j < bs.len && (bs[j] < 64u8 || bs[j] > 126u8) {
+                    j += 1u64
+                }
+                if j < bs.len { j += 1u64 }
+            } else if j < bs.len {
+                j += 1u64
+            }
+        } else {
+            out.push_byte(bs[j])
+            j += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn completion_commands() -> Vec<str> {
+    let out: Vec<str> = []
+    for name in HELP_ORDER.split(" ") {
+        if !name.is_empty() { out.push(name.clone()) }
+    }
+    out.push("ps")
+    out.push("usage")
+    out
+}
+
+priv fn render_bash_completions() -> str {
+    let words = std.text.join(completion_commands(), " ")
+    let out = r#"# bash completion for openvein
+_openvein_completions() {
+  local cur prev words
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev="${COMP_WORDS[COMP_CWORD-1]}"
+  if [[ ${COMP_CWORD} -eq 1 ]]; then
+    words=""#
+    out.push(words)
+    out.push(r#""
+    COMPREPLY=( $(compgen -W "${words}" -- "${cur}") )
+    return 0
+  fi
+  if [[ "${COMP_WORDS[1]}" == "completions" && ${COMP_CWORD} -eq 2 ]]; then
+    COMPREPLY=( $(compgen -W "bash zsh fish" -- "${cur}") )
+    return 0
+  fi
+  case "${prev}" in
+    --provider)
+      COMPREPLY=( $(compgen -W "mock ollama llamacpp lmstudio mlx sglang openai anthropic gemini openrouter deepseek" -- "${cur}") )
+      return 0
+      ;;
+    --config|--vault|--workspace)
+      COMPREPLY=( $(compgen -f -- "${cur}") )
+      return 0
+      ;;
+  esac
+  COMPREPLY=( $(compgen -W "--json --provider --model --prompt --config --help" -- "${cur}") )
+}
+complete -F _openvein_completions openvein"#)
+    out
+}
+
+priv fn render_zsh_completions() -> str {
+    let out = r#"#compdef openvein
+
+_openvein() {
+  local -a commands
+  commands=(
+"#
+    for name in completion_commands() {
+        out.push("    '${name}:openvein ${name} subcommand'\n")
+    }
+    out.push(r#"  )
+  if (( CURRENT == 2 )); then
+    _describe -t commands 'openvein commands' commands
+    return
+  fi
+  if [[ "${words[2]}" == "completions" && CURRENT == 3 ]]; then
+    _values 'shell' bash zsh fish
+    return
+  fi
+  _arguments \
+    '--json[Emit JSON output]' \
+    '--provider[Model provider]:provider:(mock ollama llamacpp lmstudio mlx sglang openai anthropic gemini openrouter deepseek)' \
+    '--model[Model identifier]:model:' \
+    '--config[Configuration file]:file:_files' \
+    '--help[Show usage]'
+}
+
+_openvein "$@""#)
+    out
+}
+
+priv fn render_fish_completions() -> str {
+    let out = "# fish completion for openvein\ncomplete -c openvein -f\n"
+    for name in completion_commands() {
+        out.push("complete -c openvein -n '__fish_use_subcommand' -a '${name}' -d 'openvein ${name}'\n")
+    }
+    out.push("complete -c openvein -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish' -d 'Target shell'\n")
+    out.push("complete -c openvein -l json -d 'Emit JSON output'\n")
+    out.push("complete -c openvein -l provider -r -a 'mock ollama llamacpp lmstudio mlx sglang openai anthropic gemini openrouter deepseek' -d 'Model provider'\n")
+    out.push("complete -c openvein -s h -l help -d 'Show usage'")
+    out
+}
+
+/// Renders shell completions for `bash`, `zsh`, or `fish`.
+pub fn render_completions(shell: str) -> Result<str, str> {
+    match shell.trim().lower() {
+        "bash" => .Ok(render_bash_completions())
+        "zsh" => .Ok(render_zsh_completions())
+        "fish" => .Ok(render_fish_completions())
+        "" => .Err("missing shell argument (expected bash|zsh|fish)")
+        _ => .Err("unsupported shell '${shell}' (expected bash|zsh|fish)")
+    }
+}
+
+priv fn cmd_completions(args: [str]) -> (i32, str) {
+    if args.is_empty() {
+        return cli_err(2i32, "invalid_args", "missing shell argument (expected bash|zsh|fish)")
+    }
+    if args.len > 1u64 {
+        return cli_err(2i32, "invalid_args", "unexpected extra argument for completions: ${args[1u64]}")
+    }
+    match render_completions(args[0u64]) {
+        .Ok(script) => (0i32, script)
+        .Err(msg) => cli_err(2i32, "invalid_args", msg)
+    }
+}

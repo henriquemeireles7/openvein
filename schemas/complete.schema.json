@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openvein.getzeny.app/schemas/complete.schema.json",
+  "title": "openvein complete --json Output",
+  "description": "Machine-readable JSON contract emitted by `openvein complete --json`.",
+  "type": "object",
+  "required": [
+    "ok",
+    "provider",
+    "model",
+    "content",
+    "input_tokens",
+    "output_tokens",
+    "cost_usd_micros",
+    "latency_ms"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "ok": {
+      "type": "boolean"
+    },
+    "provider": {
+      "type": "string",
+      "enum": [
+        "mock",
+        "ollama",
+        "llamacpp",
+        "openai",
+        "anthropic",
+        "gemini",
+        "openrouter",
+        "deepseek"
+      ]
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "content": {
+      "type": "string"
+    },
+    "input_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "output_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "cost_usd_micros": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Estimated cost in micro-USD (1 USD = 1,000,000 micros; 0 for mock/local)."
+    },
+    "latency_ms": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

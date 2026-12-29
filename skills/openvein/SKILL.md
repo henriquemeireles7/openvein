@@ -40,6 +40,9 @@ For lightweight local/zero-key workflows without SQLite or TOML config, build `o
 | Route planning | `openvein route --model auto:floor --target mock:mock-cheap --zdr` | Plans without opening cloud sockets (`--run` restricts to local/mock) |
 | Sandboxed Pi agent | `openvein agent --workspace "$TMP_WS" --provider mock --mode readonly --prompt "..."` | Defaults to `--mode readonly` inside a fail-closed workspace jail |
 | Vault key preflight | `openvein keys check --provider openai --vault ./secrets.vault --key-label openai-main` | Verifies encrypted vault key locally without calling the provider |
+| Shell completions | `openvein completions bash\|zsh\|fish` | Prints completion script from live command list (`NO_COLOR=1` strips ANSI) |
+
+- **Integrations & Schemas:** [`docs/INTEGRATIONS.md`](../../docs/INTEGRATIONS.md) · [`schemas/doctor.schema.json`](../../schemas/doctor.schema.json) · [`schemas/complete.schema.json`](../../schemas/complete.schema.json)
 
 - **Stdout / stderr:** `--json` emits one valid JSON document on stdout with zero ANSI escapes or prompts. Errors emit `{"ok":false,"code":"...","error":"..."}` on stderr.
 - **Exit codes:** `0` success, `1` runtime/provider/domain failure, `2` invalid CLI usage.
