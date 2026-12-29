@@ -1,0 +1,258 @@
+namespace openvein.cli
+
+priv fn parse_agent_mode(raw: str) -> Result<openvein.pi.ToolAccessMode, str> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "readonly" => .Ok(.ReadOnly)
+        "readwrite" => .Ok(.ReadWrite)
+        "exec" => .Ok(.FullWithExec)
+        _ => .Err("invalid --mode '${raw}' (expected readonly|readwrite|exec)")
+    }
+}
+
+priv fn is_simple_filename_token(tok: str) -> bool {
+    let bs: [u8] = tok
+    if bs.len < 3u64 || bs.len > 64u64 { return false }
+    if !(tok.ends_with(".txt") || tok.ends_with(".md") || tok.ends_with(".json")) { return false }
+    for b in bs {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    !tok.contains("..")
+}
+
+priv fn is_token_punct(b: u8) -> bool {
+    b == ',' || b == '.' || b == '"' || b == '\''
+}
+
+priv fn strip_token_punct(s: str) -> str {
+    let bs: [u8] = s
+    let start: u64 = 0u64
+    let end: u64 = bs.len
+    while start < end && is_token_punct(bs[start]) { start += 1u64 }
+    while end > start && is_token_punct(bs[end - 1u64]) { end -= 1u64 }
+    s[start..end].clone()
+}
+
+priv fn find_demo_filename(prompt: str, fallback: str) -> str {
+    let bs: [u8] = prompt
+    let pos: u64 = 0u64
+    while pos < bs.len {
+        while pos < bs.len && bs[pos] <= 32u8 { pos += 1u64 }
+        let start = pos
+        while pos < bs.len && bs[pos] > 32u8 { pos += 1u64 }
+        if pos > start {
+            let tok = strip_token_punct(prompt[start..pos])
+            if is_simple_filename_token(tok) { return tok }
+        }
+    }
+    fallback.clone()
+}
+
+priv fn select_demo_plan(prompt: str, mode: openvein.pi.ToolAccessMode) -> DemoPlan {
+    let low = std.text.ascii_lower_str(prompt)
+    if low.contains("write") && openvein.pi.tool_access_allows_write(mode) {
+        return .WriteThenRead
+    }
+    if low.contains("read") && openvein.pi.tool_access_allows_read(mode) {
+        return .ReadOnly
+    }
+    .DirectReply
+}
+
+priv fn encode_tool_args(path: str, content: Option<str>) -> str {
+    let w = std.json.Writer.with_capacity(path.len() + 64u64)
+    w.begin_object()
+    w.field_str("path", path)
+    if content is .Some(body) {
+        w.field_str("content", body)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_demo_script(
+    plan: DemoPlan,
+    file_name: str,
+    prompt: str,
+) -> Vec<openvein.router.MockRule> {
+    let read_args = encode_tool_args(file_name, .None)
+    match plan {
+        .WriteThenRead => {
+            let write_args = encode_tool_args(
+                file_name,
+                .Some("Created by openvein offline demo for prompt: ${prompt}"),
+            )
+            [
+                openvein.router.MockRule {
+                    tool_calls: [openvein.core.ToolCall {
+                        id: "demo-c1",
+                        name: "write",
+                        arguments_json: write_args,
+                    }],
+                },
+                openvein.router.MockRule {
+                    tool_calls: [openvein.core.ToolCall {
+                        id: "demo-c2",
+                        name: "read",
+                        arguments_json: read_args,
+                    }],
+                },
+                openvein.router.MockRule {
+                    response_content: "Wrote and verified ${file_name} inside workspace.",
+                },
+            ]
+        }
+        .ReadOnly => [
+            openvein.router.MockRule {
+                tool_calls: [openvein.core.ToolCall {
+                    id: "demo-c1",
+                    name: "read",
+                    arguments_json: read_args,
+                }],
+            },
+            openvein.router.MockRule {
+                response_content: "Read ${file_name} inside workspace and summarized result.",
+            },
+        ]
+        .DirectReply => [
+            openvein.router.MockRule {
+                response_content: "Completed offline Pi demo for prompt: ${prompt}",
+            },
+        ]
+    }
+}
+
+priv fn stream_agent_event(e: openvein.pi.AgentEvent) -> bool needs { std.sys.Stdio } {
+    match e {
+        .TextDelta { text } => stream_event("text", text, "", .None)
+        .ToolCallStart { id: _, name } => stream_event("tool_start", "", name, .None)
+        .ToolCallEnd { id: _, name, ok } => stream_event("tool_end", "", name, .Some(ok))
+        _ => true
+    }
+}
+
+priv fn cli_agent_run(mut router: openvein.router.Router, opts: LiveOpts, cfg: openvein.pi.PiAgentConfig)
+    -> openvein.pi.PiAgentResult needs { std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+{
+    if opts.provider != .Mock {
+        if opts.delivery == .Stream {
+            return openvein.pi.run_agent_stream(
+                mut router, cfg, opts.prompt, openvein.pi.default_noop_host_tool, |e| { stream_agent_event(e) },
+            )
+        }
+        return openvein.pi.run_agent(mut router, cfg, opts.prompt, openvein.pi.default_noop_host_tool)
+    }
+    let scripted = openvein.router.MockProvider.new([])
+    if opts.schema.is_empty() {
+        let plan = select_demo_plan(opts.prompt, opts.mode)
+        let default_name = if plan == .WriteThenRead { "openvein-demo.txt" } else { "README.md" }
+        let file_name = find_demo_filename(opts.prompt, default_name)
+        scripted = openvein.router.MockProvider.from_script(build_demo_script(plan, file_name, opts.prompt))
+    }
+    if opts.delivery == .Stream {
+        return openvein.pi.run_agent_stream_with_mock(
+            mut router, cfg, opts.prompt, openvein.pi.default_noop_host_tool,
+            |target, req| { openvein.router.MockProvider.respond(mut scripted, target, req) }, |e| { stream_agent_event(e) },
+        )
+    }
+    openvein.pi.run_agent_with_mock(
+        mut router, cfg, opts.prompt, openvein.pi.default_noop_host_tool,
+        |target, req| { openvein.router.MockProvider.respond(mut scripted, target, req) },
+    )
+}
+
+priv fn build_agent_cfg(opts: LiveOpts) -> openvein.pi.PiAgentConfig {
+    openvein.pi.PiAgentConfig {
+        workspace_root: opts.workspace.clone(),
+        model: opts.model.clone(),
+        system_prompt: opts.system.clone(),
+        response_format: cli_response_format(opts.schema),
+        tool_access: opts.mode,
+        max_steps: opts.max_steps,
+        session_id: "openvein-cli-agent",
+    }
+}
+
+priv fn format_agent_reply(opts: LiveOpts, res: openvein.pi.PiAgentResult) -> (i32, str) {
+    let completed = res.stop_reason == .Completed
+    if res.error is .Some(err) {
+        let why = explain_local_error(opts.local_name, opts.base_url, err.code, err.message)
+        if why != err.message { return cli_err(1i32, err.code, why) }
+    }
+    let payload = AgentJson {
+        ok: completed,
+        stop_reason: openvein.pi.stop_reason_name(res.stop_reason),
+        steps: res.steps,
+        tool_calls_executed: res.tool_calls_executed,
+        tool_calls_rejected: res.tool_calls_rejected,
+        compactions: res.compactions,
+        final_text: res.final_text.clone(),
+        input_tokens: res.total_usage.input_tokens,
+        output_tokens: res.total_usage.output_tokens,
+    }
+    (if completed { 0i32 } else { 1i32 }, std.json.encode(payload))
+}
+
+priv fn run_agent_session_stateless(
+    mut router: openvein.router.Router,
+    opts: LiveOpts,
+    mut cfg: openvein.pi.PiAgentConfig,
+) -> Result<openvein.pi.PiAgentResult, (i32, str)>
+    needs { std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+{
+    let session = match prepare_session(opts.session, mut cfg) {
+        .Ok(s) => s
+        .Err(reason) => return .Err(cli_err(2i32, "session", reason))
+    }
+    let res = cli_agent_run(mut router, opts, cfg)
+    if res.stop_reason == .Completed && session is .Some(tree) {
+        if save_session(mut tree, opts.prompt, res) is .Err(reason) {
+            return .Err(cli_err(1i32, "session", reason))
+        }
+    }
+    .Ok(res)
+}
+
+priv fn cmd_agent_lite(args: [str]) -> (i32, str)
+    needs { std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+{
+    let opts = match parse_live_opts(args, true) {
+        .Ok(o) => o
+        .Err(msg) => return cli_err(2i32, "invalid_args", msg)
+    }
+    if !opts.trace_db.is_empty() || !opts.checkpoint.path.is_empty() {
+        return cli_err(2i32, "lite_unsupported", "--trace-db and --checkpoint-db require the full openvein binary (build openvein.cli.main)")
+    }
+    let router = match live_router(opts) {
+        .Ok(r) => r
+        .Err(msg) => return cli_err(1i32, "key_unavailable", msg)
+    }
+    let cfg = build_agent_cfg(opts)
+    match run_agent_session_stateless(mut router, opts, mut cfg) {
+        .Ok(res) => format_agent_reply(opts, res)
+        .Err(reply) => reply
+    }
+}
+
+priv fn cmd_agent(args: [str]) -> (i32, str)
+    needs { std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+{
+    let opts = match parse_live_opts(args, true) {
+        .Ok(o) => o
+        .Err(msg) => return cli_err(2i32, "invalid_args", msg)
+    }
+    let router = match live_router(opts) {
+        .Ok(r) => r
+        .Err(msg) => return cli_err(1i32, "key_unavailable", msg)
+    }
+    let cfg = build_agent_cfg(opts)
+    if !opts.trace_db.is_empty() && opts.trace_db == opts.session.path { return cli_err(2i32, "trace_db", "choose separate session and trace files") }
+    if !opts.checkpoint.path.is_empty() { return checkpoint_agent(mut router, opts, cfg) }
+    let res = match run_agent_session_stateless(mut router, opts, mut cfg) {
+        .Ok(r) => r
+        .Err(reply) => return reply
+    }
+    if !save_cli_trace(router, opts) { return cli_err(1i32, "trace_write", "run finished but trace could not be saved") }
+    format_agent_reply(opts, res)
+}

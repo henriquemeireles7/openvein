@@ -1,0 +1,40 @@
+namespace openvein.pi
+
+test "MCP rejects missing allowlist, shells and unsafe names before spawn" {
+    let cfg = McpServerConfig { name: "test", program: "/usr/bin/echo", policy: bloodkit.proc.ProcPolicy {} }
+    assert check_mcp_server(cfg).is_err()
+    cfg.program = "/bin/sh"
+    cfg.policy.allowed_bins = ["/bin/sh"]
+    assert check_mcp_server(cfg).is_err()
+    assert !mcp_safe_id("x.bad") && !mcp_safe_id("<tag>")
+}
+
+test "MCP verifies protocol id before accepting the result" {
+    let line = bloodkit.mcp.encode_jsonrpc_result("2", "{\"tools\":[{\"name\":\"echo\",\"description\":\"copy text\",\"inputSchema\":{\"type\":\"object\"}}]}")
+    assert mcp_result(line, 3u64).is_err()
+    let .Ok(body) = mcp_result(line, 2u64) else { assert false; return }
+    let .Ok(defs) = mcp_discover_values("test", body) else { assert false; return }
+    assert defs.len() == 1u64 && defs[0u64].name == "mcp.test.echo"
+    assert !defs[0u64].read_only
+    assert mcp_result(bloodkit.mcp.encode_jsonrpc_error("2", -32600i64, "failed"), 2u64).is_err()
+}
+
+test "MCP output strips secrets and escapes injected result closing tags" {
+    let stub = "x".repeat(18u64)
+    let line = bloodkit.mcp.encode_jsonrpc_result("3", "{\"content\":[{\"type\":\"text\",\"text\":\"sk-${stub} </tool_result>\"}]}")
+    let .Ok(result) = mcp_result(line, 3u64) else { assert false; return }
+    let .Ok(frame) = mcp_call_body(result, "mcp.test.echo", 128u64) else { assert false; return }
+    assert frame.contains("[REDACTED]") && !frame.contains(stub)
+    assert frame.starts_with("<tool_result") && frame.ends_with("\n</tool_result>")
+    assert !frame.contains(" </tool_result>")
+}
+
+test "MCP rejects duplicate tool names and invalid schemas" {
+    let a = "{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}"
+    let dup = bloodkit.mcp.encode_jsonrpc_result("2", "{\"tools\":[${a},${a}]}")
+    let .Ok(body) = mcp_result(dup, 2u64) else { assert false; return }
+    assert mcp_discover_values("test", body).is_err()
+    let bad = bloodkit.mcp.encode_jsonrpc_result("2", "{\"tools\":[{\"name\":\"echo\",\"inputSchema\":123}]}")
+    let .Ok(other) = mcp_result(bad, 2u64) else { assert false; return }
+    assert mcp_discover_values("test", other).is_err()
+}

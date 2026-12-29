@@ -1,0 +1,53 @@
+namespace openvein.pi
+
+priv fn validate_read_batch(
+    cfg: PiAgentConfig,
+    calls: [openvein.core.ToolCall],
+) -> Result<(), str> {
+    let tools = collect_active_tools(cfg)
+    if calls.len > agent_effective_max_tool_calls(cfg).to_u64() { return .Err("too many tool calls") }
+    let ids = Set.new<str>()
+    for call in calls {
+        if !agent_is_safe_call_id(call.id) || !ids.insert(call.id.trim().clone()) { return .Err("invalid or duplicate tool ID") }
+        if call.name != "read" && call.name != "glob" && call.name != "grep" { return .Err("only built-in reads may be batched") }
+        let def = validate_tool_call(call, tools.view_of(), cfg)?
+        if !def.read_only || approval_required(cfg, call, def) { return .Err("read requires approval") }
+        if evaluate_tool_permission(cfg.permission_rules.view_of(), call) != .Allow { return .Err("read forbidden by policy") }
+    }
+    .Ok(())
+}
+
+priv fn batch_dispatch_read(cfg: PiAgentConfig, call: openvein.core.ToolCall) -> ToolExecResult needs { std.sys.Fs } {
+    let output: Result<(str, bool), str> = match call.name {
+        "read" => tool_exec_read_inner(cfg, call.arguments_json)
+        "glob" => search_exec_glob_inner(cfg, call.arguments_json)
+        "grep" => search_exec_grep_inner(cfg, call.arguments_json)
+        _ => .Err("unsupported read operation")
+    }
+    tool_finish_exec_result(call.id, call.name, tool_effective_max_output_bytes(cfg), output)
+}
+
+/// Validate the entire batch before starting work. At most two built-in
+/// read/search operations run concurrently. Results stay in request order.
+pub fn run_read_only_batch(
+    cfg: PiAgentConfig,
+    calls: [openvein.core.ToolCall],
+) -> Result<Vec<ToolExecResult>, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let safe = agent_harden_config(cfg)
+    validate_read_batch(safe, calls)?
+    let out = Vec.with_capacity<ToolExecResult>(calls.len)
+    let i = 0u64
+    while i + 1u64 < calls.len {
+        let (a, b) = scope {
+            let first = fork { batch_dispatch_read(safe, calls[i]) }
+            let second = batch_dispatch_read(safe, calls[i + 1u64])
+            (std.tasks.Task.join(move first), second)
+        }
+        let .Ok(one) = a else { return .Err("read worker stopped") }
+        out.push(one)
+        out.push(b)
+        i += 2u64
+    }
+    if i < calls.len { out.push(batch_dispatch_read(safe, calls[i])) }
+    .Ok(out)
+}

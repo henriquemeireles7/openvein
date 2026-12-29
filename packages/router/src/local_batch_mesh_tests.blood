@@ -1,0 +1,285 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// P13 Pure Tests: private-mesh host policy (SSRF, obfuscated IPs, DNS, allowlist bypass),
+// node resolution / bearer shape, node picking, decoding-constraint wire bodies, telemetry.
+// ---------------------------------------------------------------------------
+
+priv fn mesh_policy(hosts: [str]) -> openvein.core.LocalBatchPolicy {
+    let v = Vec.with_capacity<str>(hosts.len)
+    for h in hosts { v.push(h.clone()) }
+    openvein.core.LocalBatchPolicy { allow_private_lan: true, allowed_hosts: move v }
+}
+
+priv fn url_refused(url: str, policy: openvein.core.LocalBatchPolicy) -> bool {
+    validate_local_node_url(url, policy) is .Err(_)
+}
+
+test "local_batch mesh policy: public, DNS, IPv6, and obfuscated hosts refused" {
+    let open_lan = mesh_policy(["8.8.8.8", "169.254.169.254", "10.0.0.5:8080", "0.0.0.0"])
+    let refused: Vec<str> = [
+        "http://api.openai.com/v1",
+        "http://api.openai.com:80/v1",
+        "https://127.0.0.1:8080/v1",
+        "http://8.8.8.8/v1",
+        "http://169.254.169.254/latest",
+        "http://0.0.0.0:8080/v1",
+        "http://172.32.0.1:8080/v1",
+        "http://100.128.0.1:8080/v1",
+        "http://[::1]:8080/v1",
+        "http://[::ffff:127.0.0.1]:8080/v1",
+        "http://[fd00::1]:8080/v1",
+        "http://2130706433/v1",
+        "http://0x7f000001/v1",
+        "http://0x7f.0.0.1/v1",
+        "http://127.1/v1",
+        "http://010.0.0.5:8080/v1",
+        "http://10.0.0.5.:8080/v1",
+        "http://10.0.0.5.nip.io:8080/v1",
+        "http://127.0.0.1.evil.example/v1",
+        "http://localhost.evil.example/v1",
+        "http://127.0.0.1:8080@evil.example/v1",
+        "http://evil.example#@127.0.0.1/v1",
+        "http://127.0.0.1%2f@evil.example/v1",
+        "http://127.0.0.1:8080\\@evil.example/v1",
+        "http://127.0.0.1:8080/v1?x=1",
+        "http://127.0.0.1 :8080/v1",
+        "http://127.0.0.1:0/v1",
+        "http://127.0.0.1:99999/v1",
+        "http://10.0.0.5:8080:9090/v1",
+        "http://",
+        "ftp://127.0.0.1/v1",
+    ]
+    for u in refused {
+        assert url_refused(u, open_lan)
+    }
+    // Allowlisting a public or link-local IP never opens it: the public check runs first.
+    let .Err(e1) = validate_local_node_url("http://8.8.8.8/v1", open_lan) else { assert false; return }
+    assert e1.contains("public hosts are forbidden")
+    let .Err(e2) = validate_local_node_url("http://api.openai.com/v1", open_lan) else { assert false; return }
+    assert e2.contains("DNS names")
+}
+
+test "local_batch mesh policy: private mesh needs allow_private_lan and an exact allowlist entry" {
+    let loopback_only = openvein.core.LocalBatchPolicy {}
+    assert validate_local_node_url("http://127.0.0.1:8080/v1", loopback_only) is .Ok(_)
+    assert validate_local_node_url("http://LOCALHOST:8080/v1", loopback_only) is .Ok(p) && p.host == "localhost" && p.port == 8080u16
+    assert url_refused("http://192.168.1.20:8080/v1", loopback_only)
+    assert url_refused("http://100.64.1.7:8080/v1", loopback_only)
+
+    let flag_only = openvein.core.LocalBatchPolicy { allow_private_lan: true }
+    let .Err(e) = validate_local_node_url("http://10.0.0.5:8080/v1", flag_only) else { assert false; return }
+    assert e.contains("allowed_hosts")
+
+    let no_flag = openvein.core.LocalBatchPolicy { allowed_hosts: ["10.0.0.5"] }
+    let .Err(e2) = validate_local_node_url("http://10.0.0.5:8080/v1", no_flag) else { assert false; return }
+    assert e2.contains("allow_private_lan")
+
+    let pol = mesh_policy([" 100.64.1.7:8080 ", "192.168.1.20", "10.0.0.0/8", "010.0.0.9", "172.16.0.1:notaport", "", "172.16.0.2:8080x"])
+    assert validate_local_node_url("http://100.64.1.7:8080/v1", pol) is .Ok(p1) && p1.ip_v4.addr == 0x6440_0107u32 && p1.path == "/v1"
+    assert validate_local_node_url("http://192.168.1.20:8000/v1", pol) is .Ok(_)
+    assert validate_local_node_url("http://192.168.1.20/v1", pol) is .Ok(p2) && p2.port == 80u16 && p2.host_header == "192.168.1.20"
+    assert validate_local_node_url("http://100.127.255.254:8080/v1", pol) is .Err(_)
+    assert url_refused("http://100.64.1.7:9090/v1", pol)
+    assert url_refused("http://10.1.2.3:8080/v1", pol)
+    assert url_refused("http://10.0.0.9:8080/v1", pol)
+    assert url_refused("http://172.16.0.1:8080/v1", pol)
+    assert url_refused("http://172.16.0.2:8080/v1", pol)
+    assert url_refused("http://192.168.1.21:8000/v1", pol)
+
+    let ip = std.sys.Ipv4Addr { addr: 0x0a00_0005u32 }
+    assert allowlist_entry_matches("10.0.0.5", ip, 1234u16)
+    assert allowlist_entry_matches("10.0.0.5:1234", ip, 1234u16)
+    assert !allowlist_entry_matches("10.0.0.5:1235", ip, 1234u16)
+    assert !allowlist_entry_matches("10.0.0.0/8", ip, 1234u16)
+    assert !allowlist_entry_matches("10.0.0.5:0", ip, 1234u16)
+    assert !allowlist_entry_matches("[10.0.0.5]", ip, 1234u16)
+    assert !allowlist_entry_matches("10.0.0.5:1234:1", ip, 1234u16)
+}
+
+test "local_batch mesh policy: private ranges are exactly RFC1918 plus 100.64.0.0/10" {
+    let yes: Vec<u32> = [0x0a00_0000u32, 0x0aff_ffffu32, 0xac10_0000u32, 0xac1f_ffffu32, 0xc0a8_0000u32, 0xc0a8_ffffu32, 0x6440_0000u32, 0x647f_ffffu32]
+    let no: Vec<u32> = [0x0900_0001u32, 0x0b00_0001u32, 0xac0f_ffffu32, 0xac20_0000u32, 0xc0a7_ffffu32, 0xc0a9_0000u32, 0x643f_ffffu32, 0x6480_0000u32, 0xa9fe_a9feu32, 0x7f00_0001u32]
+    for a in yes { assert is_private_mesh_ipv4(std.sys.Ipv4Addr { addr: a }) }
+    for b in no { assert !is_private_mesh_ipv4(std.sys.Ipv4Addr { addr: b }) }
+}
+
+priv fn mesh_target() -> openvein.core.RouteTarget {
+    openvein.core.RouteTarget { provider: .LlamaCpp, model: "mesh-model", base_url: "http://127.0.0.1:8080/v1" }
+}
+
+priv fn node_cfg(move nodes: Vec<openvein.core.LocalBatchNode>, policy: openvein.core.LocalBatchPolicy) -> openvein.core.LocalBatchConfig {
+    openvein.core.LocalBatchConfig { backend: .LlamaCpp, nodes: move nodes, policy: policy.clone() }
+}
+
+test "local_batch mesh nodes: allowlisted 100.64 / 192.168 nodes accepted, others refused at construction" {
+    let pol = mesh_policy(["100.64.1.7:8080", "192.168.1.20:8000"])
+    let ok_cfg = node_cfg([
+        openvein.core.LocalBatchNode { base_url: "http://100.64.1.7:8080/v1/", node_id: "ts-a", bearer_token: "mesh-test-bearer-1" },
+        openvein.core.LocalBatchNode { base_url: "http://192.168.1.20:8000/v1", node_id: "lan-b", max_slots: 99u32, weight: 0u32 },
+    ], pol)
+    assert LocalBatchRouter.new(mesh_target(), ok_cfg) is .Ok(_)
+    let .Ok(nodes) = resolve_batch_nodes(mesh_target(), ok_cfg) else { assert false; return }
+    assert nodes.len() == 2u64
+    assert nodes[0u64].base == "http://100.64.1.7:8080/v1"
+    assert nodes[0u64].bearer == "mesh-test-bearer-1"
+    assert nodes[1u64].max_slots == 16u32
+    assert nodes[1u64].weight == 1u32
+    assert nodes[1u64].lane_name == "gpu_metal"
+
+    let bad_hosts: Vec<str> = ["http://100.64.1.8:8080/v1", "http://192.168.1.20:8001/v1", "http://api.openai.com/v1", "http://8.8.4.4:8080/v1"]
+    for h in bad_hosts {
+        let cfg = node_cfg([openvein.core.LocalBatchNode { base_url: h.clone() }], pol)
+        assert LocalBatchRouter.new(mesh_target(), cfg) is .Err(e) && e.code == "invalid_base_url"
+    }
+    let lan_off = node_cfg([openvein.core.LocalBatchNode { base_url: "http://100.64.1.7:8080/v1" }], openvein.core.LocalBatchPolicy { allowed_hosts: ["100.64.1.7:8080"] })
+    assert LocalBatchRouter.new(mesh_target(), lan_off) is .Err(e) && e.code == "invalid_base_url"
+
+    let many = Vec.with_capacity<openvein.core.LocalBatchNode>(17u64)
+    let i: u64 = 0u64
+    while i < 17u64 {
+        many.push(openvein.core.LocalBatchNode { base_url: "http://127.0.0.1:${8000u64 + i}/v1" })
+        i += 1u64
+    }
+    assert LocalBatchRouter.new(mesh_target(), node_cfg(move many, pol)) is .Err(e) && e.code == "invalid_config"
+}
+
+test "local_batch mesh nodes: bearer and node metadata injection refused; bearer never on implicit node" {
+    let pol = openvein.core.LocalBatchPolicy {}
+    let bad_bearers: Vec<str> = ["tok en", "tok\r\nX-Evil: 1", "tok\tx", make_repeated_str('b', 513u64)]
+    for b in bad_bearers {
+        let cfg = node_cfg([openvein.core.LocalBatchNode { base_url: "http://127.0.0.1:8080/v1", bearer_token: b.clone() }], pol)
+        assert LocalBatchRouter.new(mesh_target(), cfg) is .Err(e) && e.code == "invalid_header"
+    }
+    let bad_id = node_cfg([openvein.core.LocalBatchNode { base_url: "http://127.0.0.1:8080/v1", node_id: "a\r\nInject: 1" }], pol)
+    assert LocalBatchRouter.new(mesh_target(), bad_id) is .Err(e) && e.code == "invalid_header"
+
+    let req = openvein.core.CompletionRequest { model: "mesh-model", messages: [openvein.core.msg_user("ping")] }
+    let pkey = openvein.core.compute_prefix_key("mesh-model", req.messages.view_of(), [], .Text)
+    let implicit = openvein.core.LocalBatchConfig { backend: .LlamaCpp }
+    let .Ok(plan) = build_local_batch_http_plan(mesh_target(), implicit, req, pkey, 0i32) else { assert false; return }
+    for h in plan.headers { assert h.name != "Authorization" }
+    let with_bearer = node_cfg([openvein.core.LocalBatchNode { base_url: "http://127.0.0.1:8080/v1", bearer_token: "mesh-test-bearer-2" }], pol)
+    let .Ok(plan2) = build_local_batch_http_plan(mesh_target(), with_bearer, req, pkey, 0i32) else { assert false; return }
+    let found = false
+    for h in plan2.headers {
+        if h.name == "Authorization" && h.value == "Bearer mesh-test-bearer-2" { found = true }
+    }
+    assert found
+}
+
+priv fn node_n(slots: u32, weight: u32) -> ResolvedBatchNode {
+    ResolvedBatchNode { base: "http://127.0.0.1:1/v1", node_id: "n", lane_name: "l", max_slots: slots, weight: weight }
+}
+
+test "local_batch mesh nodes: pick_batch_node balances free slots and keeps warm prefixes" {
+    let nodes: Vec<ResolvedBatchNode> = [node_n(4u32, 1u32), node_n(4u32, 1u32), node_n(8u32, 1u32)]
+    assert pick_batch_node(nodes.view_of(), [0u64, 0u64, 0u64], .None) == 0u64
+    assert pick_batch_node(nodes.view_of(), [4u64, 0u64, 0u64], .None) == 1u64
+    assert pick_batch_node(nodes.view_of(), [4u64, 4u64, 4u64], .None) == 2u64
+    // Warm node within one slot-round of the least loaded wins.
+    assert pick_batch_node(nodes.view_of(), [4u64, 0u64, 0u64], .Some(0u64)) == 0u64
+    // Warm node more than one round busier yields to free slots (no hot-node starvation).
+    assert pick_batch_node(nodes.view_of(), [12u64, 0u64, 0u64], .Some(0u64)) == 1u64
+    assert pick_batch_node(nodes.view_of(), [0u64, 0u64, 0u64], .Some(9u64)) == 0u64
+}
+
+priv fn plan_body(cfg: openvein.core.LocalBatchConfig, req: openvein.core.CompletionRequest) -> str {
+    let pkey = openvein.core.compute_prefix_key("mesh-model", req.messages.view_of(), [], req.response_format)
+    match build_local_batch_http_plan(mesh_target(), cfg, req, pkey, 1i32) {
+        .Ok(p) => p.body_json.clone()
+        .Err(e) => "ERR:${e.code}"
+    }
+}
+
+priv fn schema_fmt() -> openvein.core.ResponseFormat {
+    openvein.core.ResponseFormat.JsonSchema { name: "tag", schema_json: "{\"type\":\"object\"}", strict: true }
+}
+
+test "local_batch wire: llama.cpp grammar pass-through and choice GBNF with escaping" {
+    let req = openvein.core.CompletionRequest { model: "mesh-model", messages: [openvein.core.msg_user("rate it")] }
+    let g = plan_body(openvein.core.LocalBatchConfig { backend: .LlamaCpp, grammar: "root ::= \"yes\" | \"no\"" }, req)
+    assert g.contains("\"grammar\":\"root ::= \\\"yes\\\" | \\\"no\\\"\"")
+    assert g.contains("\"cache_prompt\":true") && g.contains("\"id_slot\":1")
+    let c = plan_body(openvein.core.LocalBatchConfig { backend: .BloodCpp, guided_choice: ["yes", "no"] }, req)
+    assert c.contains("\"grammar\":\"root ::= \\\"yes\\\" | \\\"no\\\"\"")
+    assert c.contains("\"shared_prefix\":true")
+    assert choice_gbnf_grammar(["a\"b", "c\\d", "e"]) == "root ::= \"a\\\"b\" | \"c\\\\d\" | \"e\""
+    let plain = plan_body(openvein.core.LocalBatchConfig { backend: .LlamaCpp }, req)
+    assert !plain.contains("grammar")
+    let js = plan_body(openvein.core.LocalBatchConfig { backend: .LlamaCpp }, openvein.core.CompletionRequest { model: "mesh-model", messages: [openvein.core.msg_user("j")], response_format: schema_fmt() })
+    assert js.contains("\"response_format\"") && !js.contains("grammar")
+}
+
+test "local_batch wire: vLLM structured_outputs and legacy guided_* fields" {
+    let req = openvein.core.CompletionRequest { model: "mesh-model", messages: [openvein.core.msg_user("rate it")] }
+    let sreq = openvein.core.CompletionRequest { model: "mesh-model", messages: [openvein.core.msg_user("j")], response_format: schema_fmt() }
+    let jreq = openvein.core.CompletionRequest { model: "mesh-model", messages: [openvein.core.msg_user("j")], response_format: .JsonObject }
+    let vg = plan_body(openvein.core.LocalBatchConfig { backend: .Vllm, grammar: "root ::= \"a\"" }, req)
+    assert vg.contains("\"structured_outputs\":{\"grammar\":\"root ::= \\\"a\\\"\"}")
+    assert !vg.contains("cache_prompt") && !vg.contains("id_slot") && !vg.contains("prompt_cache_key")
+    let vj = plan_body(openvein.core.LocalBatchConfig { backend: .Vllm }, sreq)
+    assert vj.contains("\"structured_outputs\":{\"json\":{\"type\":\"object\"}}")
+    assert !vj.contains("response_format")
+    let vo = plan_body(openvein.core.LocalBatchConfig { backend: .Vllm }, jreq)
+    assert vo.contains("\"response_format\":{\"type\":\"json_object\"}") && !vo.contains("structured_outputs")
+    let lc = plan_body(openvein.core.LocalBatchConfig { backend: .Vllm, vllm_guided_api: .LegacyGuided, guided_choice: ["x", "y"] }, req)
+    assert lc.contains("\"guided_choice\":[\"x\",\"y\"]") && !lc.contains("structured_outputs")
+    let lj = plan_body(openvein.core.LocalBatchConfig { backend: .Vllm, vllm_guided_api: .LegacyGuided }, sreq)
+    assert lj.contains("\"guided_json\":{\"type\":\"object\"}")
+    let lg = plan_body(openvein.core.LocalBatchConfig { backend: .Vllm, vllm_guided_api: .LegacyGuided, grammar: "root ::= \"a\"" }, req)
+    assert lg.contains("\"guided_grammar\":")
+    let none = plan_body(openvein.core.LocalBatchConfig { backend: .Vllm }, req)
+    assert !none.contains("structured_outputs") && !none.contains("guided_")
+}
+
+test "local_batch wire: conflicting or unsupported constraints fail closed" {
+    let req = openvein.core.CompletionRequest { model: "mesh-model", messages: [openvein.core.msg_user("x")] }
+    let sreq = openvein.core.CompletionRequest { model: "mesh-model", messages: [openvein.core.msg_user("x")], response_format: schema_fmt() }
+    let treq = openvein.core.CompletionRequest { model: "mesh-model", messages: [openvein.core.msg_user("x")], tools: [openvein.core.ToolDef { name: "t", description: "d" }] }
+    assert plan_body(openvein.core.LocalBatchConfig { backend: .LlamaCpp, grammar: "root ::= \"a\"", guided_choice: ["a"] }, req) == "ERR:invalid_constraint"
+    assert plan_body(openvein.core.LocalBatchConfig { backend: .LlamaCpp, grammar: "root ::= \"a\"" }, sreq) == "ERR:invalid_constraint"
+    assert plan_body(openvein.core.LocalBatchConfig { backend: .Vllm, guided_choice: ["a"] }, sreq) == "ERR:invalid_constraint"
+    assert plan_body(openvein.core.LocalBatchConfig { backend: .LlamaCpp, guided_choice: ["a"] }, treq) == "ERR:invalid_constraint"
+    let ollama_t = openvein.core.RouteTarget { provider: .Ollama, model: "mesh-model", base_url: "http://127.0.0.1:11434" }
+    let pkey = openvein.core.compute_prefix_key("mesh-model", req.messages.view_of(), [], .Text)
+    assert build_local_batch_http_plan(ollama_t, openvein.core.LocalBatchConfig { backend: .Ollama, grammar: "root ::= \"a\"" }, req, pkey, 0i32) is .Err(e) && e.code == "invalid_constraint"
+    assert LocalBatchRouter.new(mesh_target(), openvein.core.LocalBatchConfig { guided_choice: ["ok", "bad\nchoice"] }) is .Err(e) && e.code == "invalid_constraint"
+    assert LocalBatchRouter.new(mesh_target(), openvein.core.LocalBatchConfig { guided_choice: [""] }) is .Err(e) && e.code == "invalid_constraint"
+    assert LocalBatchRouter.new(mesh_target(), openvein.core.LocalBatchConfig { grammar: make_repeated_str('g', 65_537u64) }) is .Err(e) && e.code == "invalid_constraint"
+    let many = Vec.with_capacity<str>(65u64)
+    let i: u64 = 0u64
+    while i < 65u64 {
+        many.push("c${i}")
+        i += 1u64
+    }
+    assert LocalBatchRouter.new(mesh_target(), openvein.core.LocalBatchConfig { guided_choice: move many }) is .Err(e) && e.code == "invalid_constraint"
+}
+
+test "local_batch metrics: telemetry parsing, percentiles, kv ratio, schedule names" {
+    let llama = parse_batch_telemetry("{\"usage\":{\"prompt_tokens\":90,\"prompt_tokens_details\":{\"cached_tokens\":40}},\"timings\":{\"cache_n\":60,\"prompt_n\":30,\"predicted_n\":18,\"predicted_ms\":36.9}}")
+    assert llama.has_timings && llama.decode_ms == 36u64 && llama.reported_cached == 60u64
+    let vllm = parse_batch_telemetry("{\"usage\":{\"prompt_tokens\":90,\"prompt_tokens_details\":{\"cached_tokens\":80}}}")
+    assert !vllm.has_timings && vllm.reported_cached == 80u64
+    let ollama = parse_batch_telemetry("{\"eval_count\":16,\"eval_duration\":48000000}")
+    assert ollama.has_timings && ollama.decode_ms == 48u64 && ollama.reported_cached == 0u64
+    let hostile = parse_batch_telemetry("{\"timings\":{\"predicted_ms\":-5.0,\"cache_n\":\"x\"},\"usage\":[1]}")
+    assert !hostile.has_timings && hostile.reported_cached == 0u64
+    assert !parse_batch_telemetry("not json").has_timings
+    assert parse_batch_telemetry("{\"timings\":{\"predicted_ms\":1e300}}").decode_ms == 1_000_000_000_000u64
+
+    let lat: Vec<u64> = [100u64, 10u64, 90u64, 20u64, 80u64, 30u64, 70u64, 40u64, 60u64, 50u64]
+    assert openvein.core.latency_percentile(lat.view_of(), 50u32) == 50u64
+    assert openvein.core.latency_percentile(lat.view_of(), 95u32) == 100u64
+    assert openvein.core.latency_percentile(lat.view_of(), 0u32) == 10u64
+    assert openvein.core.latency_percentile([], 50u32) == 0u64
+    assert openvein.core.latency_percentile([7u64], 95u32) == 7u64
+    assert openvein.core.kv_hit_ratio(50u64, 100u64) == 0.5
+    assert openvein.core.kv_hit_ratio(500u64, 100u64) == 1.0
+    assert openvein.core.kv_hit_ratio(5u64, 0u64) == 0.0
+    assert openvein.core.parse_batch_schedule("Wave") is .Some(s1) && s1 == .Wave
+    assert openvein.core.parse_batch_schedule(" refill ") is .Some(s2) && s2 == .Continuous
+    assert openvein.core.parse_batch_schedule("bogus") is .None
+    assert openvein.core.batch_schedule_name(.Continuous) == "continuous"
+    assert openvein.core.parse_local_batch_backend("vLLM") is .Some(b) && b == .Vllm
+}

@@ -1,0 +1,160 @@
+namespace openvein.core
+
+// ---------------------------------------------------------------------------
+// Pure bounds checks for multimodal parts and extended request params (caps: [])
+// ---------------------------------------------------------------------------
+
+pub const MAX_STOP_SEQUENCES: u64 = 16u64
+pub const MAX_STOP_SEQUENCE_BYTES: u64 = 256u64
+pub const MAX_PARTS_PER_MESSAGE: u64 = 64u64
+pub const MAX_MEDIA_BYTES_PER_REQUEST: u64 = 33_554_432u64
+pub const MAX_IMAGE_URL_BYTES: u64 = 8_192u64
+pub const MAX_METADATA_ENTRIES: u64 = 16u64
+pub const MAX_METADATA_KEY_BYTES: u64 = 64u64
+pub const MAX_METADATA_VALUE_BYTES: u64 = 512u64
+
+@inline
+priv fn rc_is_b64_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        || b == '+' || b == '/' || b == '=' || b == '-' || b == '_'
+}
+
+/// True when `s` is non-empty and only uses standard or URL-safe base64 bytes.
+pub fn is_base64_payload(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len == 0u64 { return false }
+    for b in bs {
+        if !rc_is_b64_byte(b) { return false }
+    }
+    true
+}
+
+priv fn rc_has_ctl(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+pub fn is_allowed_image_media_type(mt: str) -> bool {
+    match mt {
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" => true
+        _ => false
+    }
+}
+
+pub fn is_allowed_document_media_type(mt: str) -> bool {
+    match mt {
+        "application/pdf" | "text/plain" => true
+        _ => false
+    }
+}
+
+/// Splits `data:<media>;base64,<payload>` into `(media, payload)`.
+pub fn split_data_url(url: str) -> Option<(str, str)> {
+    if !url.starts_with("data:") { return .None }
+    let marker_opt: Option<u64> = try { .Some(url.find(";base64,")?) } catch { std.NotFound { .. } => .None }
+    let .Some(marker) = marker_opt else { return .None }
+    let media = url[5u64..marker].clone()
+    let payload = url[(marker + 8u64)..url.len()].clone()
+    .Some((media, payload))
+}
+
+priv fn rc_check_image_url(url: str, detail: str) -> Result<u64, str> {
+    if rc_has_ctl(url) || url.contains(" ") { return .Err("image url contains whitespace or control bytes") }
+    match detail {
+        "" | "auto" | "low" | "high" => ()
+        _ => return .Err("image detail must be auto, low or high")
+    }
+    if split_data_url(url) is .Some((media, payload)) {
+        if !is_allowed_image_media_type(media) { return .Err("image data url media type is not allowed") }
+        if !is_base64_payload(payload) { return .Err("image data url payload is not base64") }
+        return .Ok(payload.len())
+    }
+    if !url.starts_with("https://") { return .Err("image url must be https:// or data:image/*;base64") }
+    if url.len() > MAX_IMAGE_URL_BYTES { return .Err("image url exceeds 8192 bytes") }
+    .Ok(0u64)
+}
+
+priv fn rc_check_part(p: ContentPart) -> Result<u64, str> {
+    match p {
+        .Text { text: _ } => .Ok(0u64)
+        .ImageUrl { url, detail } => rc_check_image_url(url, detail)
+        .ImageBase64 { media_type, data } => {
+            if !is_allowed_image_media_type(media_type) { return .Err("image media type is not allowed") }
+            if !is_base64_payload(data) { return .Err("image data is not base64") }
+            .Ok(data.len())
+        }
+        .DocumentBase64 { media_type, data, title } => {
+            if !is_allowed_document_media_type(media_type) { return .Err("document media type is not allowed") }
+            if !is_base64_payload(data) { return .Err("document data is not base64") }
+            if rc_has_ctl(title) { return .Err("document title contains control bytes") }
+            .Ok(data.len())
+        }
+    }
+}
+
+priv fn rc_check_parts(msgs: [Message]) -> Result<bool, str> {
+    let media_bytes: u64 = 0u64
+    for m in msgs {
+        if m.parts.is_empty() { continue }
+        if m.parts.len() > MAX_PARTS_PER_MESSAGE { return .Err("message exceeds 64 content parts") }
+        for p in m.parts {
+            media_bytes += rc_check_part(p)?
+            if media_bytes > MAX_MEDIA_BYTES_PER_REQUEST { return .Err("request media exceeds 32 MiB") }
+        }
+    }
+    .Ok(true)
+}
+
+priv fn rc_check_stop(stop: [str]) -> Result<bool, str> {
+    if stop.len > MAX_STOP_SEQUENCES { return .Err("at most 16 stop sequences are allowed") }
+    for s in stop {
+        if s.is_empty() || s.len() > MAX_STOP_SEQUENCE_BYTES { return .Err("stop sequence must be 1..=256 bytes") }
+    }
+    .Ok(true)
+}
+
+priv fn rc_check_tool_choice(choice: ToolChoice, tools: [ToolDef]) -> Result<bool, str> {
+    match choice {
+        .Auto | .None => .Ok(true)
+        .Required => if tools.len == 0u64 { .Err("tool_choice required needs at least one tool") } else { .Ok(true) }
+        .Named { name } => {
+            for t in tools {
+                if t.name == name { return .Ok(true) }
+            }
+            .Err("tool_choice names a tool that is not in tools")
+        }
+    }
+}
+
+priv fn rc_check_metadata(entries: [MetaEntry]) -> Result<bool, str> {
+    if entries.len > MAX_METADATA_ENTRIES { return .Err("at most 16 metadata entries are allowed") }
+    for e in entries {
+        if e.key.is_empty() || e.key.len() > MAX_METADATA_KEY_BYTES { return .Err("metadata key must be 1..=64 bytes") }
+        if e.value.len() > MAX_METADATA_VALUE_BYTES { return .Err("metadata value exceeds 512 bytes") }
+        if rc_has_ctl(e.key) || rc_has_ctl(e.value) { return .Err("metadata contains control bytes") }
+    }
+    .Ok(true)
+}
+
+priv fn rc_check_sampling(req: CompletionRequest) -> Result<bool, str> {
+    if req.top_p is .Some(p) {
+        if !std.f64.is_finite(p) || p <= 0.0 || p > 1.0 { return .Err("top_p must be in (0, 1]") }
+    }
+    .Ok(true)
+}
+
+/// Fail-closed bounds check for parts, stop, top_p, tool_choice and metadata.
+/// Plain text requests with default params take the early return.
+pub fn validate_request_params(req: CompletionRequest) -> Result<bool, str> {
+    let _ = rc_check_parts(req.messages.view_of())?
+    if req.stop.is_empty() && req.top_p is .None && req.tool_choice == .Auto && req.metadata.is_empty() {
+        return .Ok(true)
+    }
+    let _ = rc_check_stop(req.stop.view_of())?
+    let _ = rc_check_sampling(req)?
+    let _ = rc_check_tool_choice(req.tool_choice, req.tools.view_of())?
+    rc_check_metadata(req.metadata.view_of())
+}

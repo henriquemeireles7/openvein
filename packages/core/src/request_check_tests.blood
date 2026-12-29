@@ -1,0 +1,106 @@
+namespace openvein.core
+
+// parse_model_spec, ContentPart defaults and validate_request_params bounds.
+
+test "parse_model_spec splits provider:model and fails closed" {
+    let .Ok((p, m)) = parse_model_spec("anthropic:claude-sonnet-4") else { assert false; return }
+    assert p == .Anthropic && m == "claude-sonnet-4"
+    let .Ok((p2, m2)) = parse_model_spec("  openrouter:meta/llama-3:free ") else { assert false; return }
+    assert p2 == .OpenRouter && m2 == "meta/llama-3:free"
+    let .Ok((p3, _)) = parse_model_spec("claude:x") else { assert false; return }
+    assert p3 == .Anthropic
+    assert parse_model_spec("").is_err()
+    assert parse_model_spec("anthropic").is_err()
+    assert parse_model_spec("anthropic:").is_err()
+    assert parse_model_spec(":model").is_err()
+    assert parse_model_spec("nope:model").is_err()
+    assert parse_model_spec("openai:gpt 4").is_err()
+    assert parse_model_spec("openai:gpt\n4").is_err()
+    let long = "openai:${"m".repeat(300u64)}"
+    assert parse_model_spec(long).is_err()
+}
+
+test "new request params default to the legacy behaviour" {
+    let req = CompletionRequest { model: "m", messages: [msg_user("hi")] }
+    assert req.stop.is_empty()
+    assert req.top_p is .None
+    assert req.seed is .None
+    assert req.tool_choice == .Auto
+    assert req.reasoning_effort == .None
+    assert req.cache_control == .None
+    assert req.metadata.is_empty()
+    assert req.messages[0u64].parts.is_empty()
+    assert validate_request_params(req) == .Ok(true)
+    assert reasoning_budget_tokens(.High) == 16384u32
+    assert reasoning_effort_name(.Low) == "low"
+}
+
+test "multimodal parts validate media types, base64 and urls" {
+    let ok = CompletionRequest {
+        model: "m",
+        messages: [msg_user_parts("look", [
+            .ImageBase64 { media_type: "image/png", data: "aGVsbG8=" },
+            .ImageUrl { url: "https://img.example.test/a.png", detail: "low" },
+            .ImageUrl { url: "data:image/webp;base64,AAAA", detail: "" },
+            .DocumentBase64 { media_type: "application/pdf", data: "JVBERi0x", title: "spec" },
+        ])],
+    }
+    assert validate_request_params(ok).is_ok()
+    assert estimate_messages_tokens(ok.messages.view_of()) > 3u64 * 765u64
+
+    let bad_cases: Vec<ContentPart> = [
+        .ImageBase64 { media_type: "image/svg+xml", data: "AAAA" },
+        .ImageBase64 { media_type: "image/png", data: "not base64!" },
+        .ImageUrl { url: "http://plain.example.test/a.png", detail: "" },
+        .ImageUrl { url: "file:///etc/passwd", detail: "" },
+        .ImageUrl { url: "https://img.example.test/a.png", detail: "ultra" },
+        .ImageUrl { url: "data:text/html;base64,AAAA", detail: "" },
+        .DocumentBase64 { media_type: "application/x-sh", data: "AAAA", title: "" },
+        .DocumentBase64 { media_type: "text/plain", data: "AAAA", title: "a\nb" },
+    ]
+    for part in bad_cases {
+        let req = CompletionRequest { model: "m", messages: [msg_user_parts("x", [part.clone()])] }
+        assert validate_request_params(req).is_err()
+    }
+}
+
+test "stop, top_p, tool_choice and metadata bounds" {
+    let tool = ToolDef { name: "t1", description: "d", parameters_schema_json: "{}" }
+    let base = CompletionRequest { model: "m", messages: [msg_user("hi")], tools: [tool] }
+
+    let r1 = base.clone()
+    r1.stop = ["END", "STOP"]
+    r1.top_p = .Some(0.5)
+    r1.tool_choice = .Named { name: "t1" }
+    r1.metadata = [MetaEntry { key: "user_id", value: "u-1" }]
+    assert validate_request_params(r1).is_ok()
+
+    let r2 = base.clone()
+    r2.stop = [""]
+    assert validate_request_params(r2).is_err()
+    let r3 = base.clone()
+    r3.top_p = .Some(1.5)
+    assert validate_request_params(r3).is_err()
+    let r4 = base.clone()
+    r4.top_p = .Some(0.0)
+    assert validate_request_params(r4).is_err()
+    let r5 = base.clone()
+    r5.tool_choice = .Named { name: "missing" }
+    assert validate_request_params(r5).is_err()
+    let r6 = CompletionRequest { model: "m", messages: [msg_user("hi")], tool_choice: .Required }
+    assert validate_request_params(r6).is_err()
+    let r7 = base.clone()
+    r7.metadata = [MetaEntry { key: "", value: "v" }]
+    assert validate_request_params(r7).is_err()
+    let r8 = base.clone()
+    let many: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 17u64 {
+        many.push("s${i}")
+        i += 1u64
+    }
+    r8.stop = many
+    assert validate_request_params(r8).is_err()
+    assert meta_value(r1.metadata.view_of(), "user_id") == "u-1"
+    assert meta_value(r1.metadata.view_of(), "absent") == ""
+}

@@ -1,0 +1,100 @@
+namespace openvein.core
+
+@derive(std.Json, Eq, Show)
+pub struct TraceContext {
+    pub trace_id: str
+    pub span_id: str
+    pub parent_span_id: str = ""
+}
+
+pub fn trace_digest(text: str) -> str {
+    std.enc.hex_32(std.hash.blake3(text))
+}
+
+/// Hash the trace identity, parent and occurrence to distinguish repeated siblings.
+pub fn trace_context(trace_id: str, parent: str, ordinal: u64) -> TraceContext {
+    let digest = trace_digest("${trace_id}/${parent}/${ordinal}")
+    TraceContext {
+        trace_id: trace_id.clone(),
+        span_id: digest[0u64..16u64].clone(),
+        parent_span_id: parent.clone(),
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TraceSpan {
+    pub context: TraceContext
+    pub name: str
+    pub started_us: u64
+    pub duration_us: u64 = 0u64
+    pub cost_usd_micros: u64 = 0u64
+    pub ok: bool = false
+    pub payload: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PromptTemplate {
+    pub name: str
+    pub version: str
+    pub label: str
+    pub body: str
+}
+
+pub fn valid_prompt_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 96u64 { return false }
+    let bytes: [u8] = name
+    for b in bytes {
+        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !alnum && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+pub fn PromptTemplate.new(name: str, label: str, body: str) -> Result<PromptTemplate, str> {
+    if !valid_prompt_name(name) { return .Err("invalid prompt name") }
+    if label != "prod" && label != "staging" { return .Err("expected prod or staging label") }
+    if body.trim().is_empty() || body.len() > 131_072u64 { return .Err("empty or oversized prompt template") }
+    .Ok(PromptTemplate {
+        name: name.clone(), version: trace_digest(body), label: label.clone(), body: body.clone(),
+    })
+}
+
+priv fn prompt_pair(bs: [u8], start: u64, b: u8) -> u64 {
+    let i = start
+    while i + 1u64 < bs.len {
+        if bs[i] == b && bs[i + 1u64] == b { return i }
+        i += 1u64
+    }
+    bs.len
+}
+
+/// Substitute once, without interpreting braces in values, paths or directives.
+pub fn PromptTemplate.render(template: PromptTemplate, vars: [MetaEntry]) -> Result<str, str> {
+    if vars.len > 128u64 || template.body.len() > 131_072u64 { return .Err("prompt input too large") }
+    let values: Map<str, u64> = Map.new()
+    let i = 0u64
+    for entry in vars {
+        if !valid_prompt_name(entry.key) || values.lookup_str(entry.key) is .Some(_) {
+            return .Err("invalid or duplicate variable name")
+        }
+        values.insert_str_view(entry.key, i)
+        i += 1u64
+    }
+    let text = template.body
+    let out = ""
+    let pos = 0u64
+    while pos < text.len() {
+        let begin = prompt_pair(text, pos, '{')
+        if out.len() + (begin - pos) > 524_288u64 { return .Err("rendered prompt too large") }
+        out.push(text[pos..begin])
+        if begin == text.len() { break }
+        let end = prompt_pair(text, begin + 2u64, '}')
+        if end == text.len() { return .Err("unterminated prompt variable") }
+        let key = text[begin + 2u64..end].trim()
+        let .Some(idx) = values.lookup_str(key) else { return .Err("missing or invalid prompt variable") }
+        if vars[idx].value.len() > 524_288u64 - out.len() { return .Err("rendered prompt too large") }
+        out.push(vars[idx].value)
+        pos = end + 2u64
+    }
+    .Ok(move out)
+}

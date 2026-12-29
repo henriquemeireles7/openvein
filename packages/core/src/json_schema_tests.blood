@@ -1,0 +1,454 @@
+namespace openvein.core
+
+priv fn scenes_schema() -> str {
+    "{\"type\":\"object\",\"required\":[\"scenes\"],\"properties\":{\"scenes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"title\",\"duration\"],\"properties\":{\"title\":{\"type\":\"string\"},\"duration\":{\"type\":\"integer\"}}}}}}"
+}
+
+priv fn expect_invalid(raw: str, schema: str) -> ValidationError {
+    match validate_json_schema(raw, schema) {
+        .Ok(_) => {
+            assert false
+            ValidationError {}
+        }
+        .Err(e) => e
+    }
+}
+
+priv fn nested_object_schema(levels: u64) -> str {
+    let s = "{\"type\":\"integer\"}"
+    let i: u64 = 0u64
+    while i < levels {
+        s = "{\"type\":\"object\",\"properties\":{\"n\":${s}}}"
+        i += 1u64
+    }
+    s
+}
+
+test "array item mismatch reports the exact JSON pointer" {
+    let raw = "{\"scenes\":[{\"title\":\"a\",\"duration\":3},{\"title\":\"b\",\"duration\":\"long\"}]}"
+    let e = expect_invalid(raw, scenes_schema())
+    assert e.pointer == "$$.scenes[1].duration"
+    assert e.expected == "integer"
+    assert validation_error_text(e) == "$$.scenes[1].duration: expected integer"
+    assert e.detail == "field 'scenes[1].duration' does not match expected type 'integer'"
+
+    let ok = "{\"scenes\":[{\"title\":\"a\",\"duration\":3}]}"
+    assert validate_json_schema(ok, scenes_schema()) == .Ok(ok)
+}
+
+test "missing nested required field points at the missing property" {
+    let e = expect_invalid("{\"scenes\":[{\"duration\":3}]}", scenes_schema())
+    assert e.pointer == "$$.scenes[0].title"
+    assert e.expected == "required property"
+    assert e.detail == "missing required JSON field 'scenes[0].title'"
+}
+
+test "three-level nested objects validate leaf types" {
+    let schema = nested_object_schema(3u64)
+    assert validate_json_schema("{\"n\":{\"n\":{\"n\":7}}}", schema).is_ok()
+    let e = expect_invalid("{\"n\":{\"n\":{\"n\":\"7\"}}}", schema)
+    assert e.pointer == "$$.n.n.n"
+    assert e.expected == "integer"
+    let e2 = expect_invalid("{\"n\":{\"n\":[1]}}", schema)
+    assert e2.pointer == "$$.n.n"
+    assert e2.expected == "object"
+}
+
+test "enum rejects values outside the list for strings and numbers" {
+    let schema = "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\",\"enum\":[\"draft\",\"final\"]},\"level\":{\"enum\":[1,2,3]}}}"
+    assert validate_json_schema("{\"status\":\"final\",\"level\":2}", schema).is_ok()
+    let e = expect_invalid("{\"status\":\"other\"}", schema)
+    assert e.pointer == "$$.status"
+    assert e.expected == "one of [\"draft\", \"final\"]"
+    let e2 = expect_invalid("{\"level\":4}", schema)
+    assert e2.pointer == "$$.level"
+    assert e2.expected == "one of [1, 2, 3]"
+    assert expect_invalid("{\"status\":\"dr\\u0061ft!\"}", schema).pointer == "$$.status"
+    assert validate_json_schema("{\"status\":\"dr\\u0061ft\"}", schema).is_ok()
+}
+
+test "additionalProperties false and schema-valued additionalProperties" {
+    let closed = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"additionalProperties\":false}"
+    assert validate_json_schema("{\"a\":1}", closed).is_ok()
+    let e = expect_invalid("{\"a\":1,\"extra\":true}", closed)
+    assert e.pointer == "$$.extra"
+    assert e.expected == "no additional properties"
+    let odd = expect_invalid("{\"a\":1,\"two words\":0}", closed)
+    assert odd.pointer == "$$[\"two words\"]"
+
+    let typed = "{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}}"
+    assert validate_json_schema("{\"x\":\"1\",\"y\":\"2\"}", typed).is_ok()
+    assert expect_invalid("{\"x\":\"1\",\"y\":2}", typed).pointer == "$$.y"
+}
+
+test "schema depth cap is 16 and deeper schemas are refused" {
+    assert check_json_schema(nested_object_schema(16u64)).is_ok()
+    assert check_json_schema(nested_object_schema(17u64)).is_err()
+    let deep = "{\"n\":{\"n\":{\"n\":{\"n\":{\"n\":{\"n\":{\"n\":{\"n\":{\"n\":{\"n\":{\"n\":{\"n\":{\"n\":{\"n\":{\"n\":{\"n\":5}}}}}}}}}}}}}}}}"
+    assert validate_json_schema(deep, nested_object_schema(16u64)).is_ok()
+    let e = expect_invalid("{}", nested_object_schema(17u64))
+    assert e.expected == "valid JSON schema"
+}
+
+test "string length counts characters and numeric bounds apply" {
+    let schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3},\"age\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":130},\"tags\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":2}}}"
+    assert validate_json_schema("{\"name\":\"\u{e9}\u{e9}\u{e9}\",\"age\":30,\"tags\":[1]}", schema).is_ok()
+    assert expect_invalid("{\"name\":\"a\"}", schema).expected == "string of at least 2 characters"
+    assert expect_invalid("{\"name\":\"abcd\"}", schema).expected == "string of at most 3 characters"
+    assert expect_invalid("{\"age\":-1}", schema).pointer == "$$.age"
+    assert expect_invalid("{\"age\":131}", schema).pointer == "$$.age"
+    assert expect_invalid("{\"age\":30.5}", schema).expected == "integer"
+    assert expect_invalid("{\"tags\":[]}", schema).expected == "at least 1 items"
+    assert expect_invalid("{\"tags\":[1,2,3]}", schema).expected == "at most 2 items"
+}
+
+test "anyOf takes the first match and oneOf demands exactly one" {
+    let any = "{\"type\":\"object\",\"properties\":{\"v\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]}}}"
+    assert validate_json_schema("{\"v\":\"x\"}", any).is_ok()
+    assert validate_json_schema("{\"v\":3}", any).is_ok()
+    let e = expect_invalid("{\"v\":true}", any)
+    assert e.pointer == "$$.v"
+    assert e.expected.starts_with("a value matching at least one anyOf branch")
+
+    let one = "{\"type\":\"object\",\"properties\":{\"v\":{\"oneOf\":[{\"type\":\"integer\"},{\"type\":\"number\"}]}}}"
+    assert validate_json_schema("{\"v\":2.5}", one).is_ok()
+    assert expect_invalid("{\"v\":2}", one).expected == "exactly one oneOf branch to match (2 matched)"
+}
+
+test "type unions and nullable fields" {
+    let schema = "{\"type\":\"object\",\"properties\":{\"note\":{\"type\":[\"string\",\"null\"]}}}"
+    assert validate_json_schema("{\"note\":null}", schema).is_ok()
+    assert validate_json_schema("{\"note\":\"hi\"}", schema).is_ok()
+    assert expect_invalid("{\"note\":1}", schema).expected == "string or null"
+}
+
+test "required set wider than 64 properties tracks every field" {
+    let props: Vec<str> = []
+    let req: Vec<str> = []
+    let fields: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 70u64 {
+        props.push("\"k${i}\":{\"type\":\"integer\"}")
+        req.push("\"k${i}\"")
+        if i != 68u64 { fields.push("\"k${i}\":${i}") }
+        i += 1u64
+    }
+    let schema = "{\"type\":\"object\",\"properties\":{${std.text.join(props, ",")}},\"required\":[${std.text.join(req, ",")}]}"
+    let e = expect_invalid("{${std.text.join(fields, ",")}}", schema)
+    assert e.pointer == "$$.k68"
+    fields.push("\"k68\":1")
+    fields.push("\"k0\":0")
+    assert validate_json_schema("{${std.text.join(fields, ",")}}", schema).is_ok()
+}
+
+test "hardening: huge arrays validate linearly and report the failing index" {
+    let schema = "{\"type\":\"object\",\"properties\":{\"xs\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}}}"
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"xs\":[")
+    let i: u64 = 0u64
+    while i < 100_000u64 {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_u64(i)
+        i += 1u64
+    }
+    let good_len = b.len()
+    b.push_str("]}")
+    let good = b.to_str() ?? ""
+    assert validate_json_schema(good, schema).is_ok()
+    b.truncate(good_len)
+    b.push_str(",\"x\"]}")
+    let bad = b.to_str() ?? ""
+    assert expect_invalid(bad, schema).pointer == "$$.xs[100000]"
+}
+
+test "hardening: deeply nested candidates are bounded, not recursive" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"a\":")
+    let i: u64 = 0u64
+    while i < 1_000_000u64 {
+        b.push_byte('[')
+        i += 1u64
+    }
+    let raw = b.to_str() ?? ""
+    let schema = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\"}}}"
+    assert expect_invalid(raw, schema).expected == "valid JSON"
+    let items = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"array\"}}}}}"
+    assert expect_invalid(raw, items).expected == "valid JSON"
+}
+
+test "hardening: malformed and truncated candidates are invalid JSON" {
+    let schema = scenes_schema()
+    assert expect_invalid("{\"scenes\":[", schema).expected == "valid JSON"
+    assert expect_invalid("{\"scenes\":[]}}", schema).expected == "valid JSON"
+    assert expect_invalid("{\"scenes\":[{\"title\":\"a\",\"duration\":1,}]}", schema).expected == "valid JSON"
+    assert expect_invalid("", schema).expected == "valid JSON"
+    assert expect_invalid("{not json", schema).expected == "valid JSON"
+    assert expect_invalid("not json", schema).expected == "object"
+    assert expect_invalid("[]", schema).expected == "object"
+}
+
+test "complete_partial_json closes streamed prefixes at the last safe point" {
+    assert complete_partial_json("") == ""
+    assert complete_partial_json("Sure, here") == ""
+    assert complete_partial_json("{") == "{}"
+    assert complete_partial_json("{\"ti") == "{}"
+    assert complete_partial_json("{\"title\"") == "{}"
+    assert complete_partial_json("{\"title\":") == "{}"
+    assert complete_partial_json("{\"title\":\"Hel") == "{\"title\":\"Hel\"}"
+    assert complete_partial_json("{\"a\":1,") == "{\"a\":1}"
+    assert complete_partial_json("{\"a\":12") == "{\"a\":12}"
+    assert complete_partial_json("{\"a\":1.") == "{}"
+    assert complete_partial_json("{\"a\":tru") == "{}"
+    assert complete_partial_json("{\"a\":true") == "{\"a\":true}"
+    assert complete_partial_json("{\"a\":[1,{\"b\":\"x") == "{\"a\":[1,{\"b\":\"x\"}]}"
+    assert complete_partial_json("[1,[2,") == "[1,[2]]"
+    assert complete_partial_json("```json\n{\"a\":null}\n```") == "{\"a\":null}"
+}
+
+test "complete_partial_json drops unfinished escapes and multibyte characters" {
+    assert complete_partial_json("{\"s\":\"ab\\") == "{\"s\":\"ab\"}"
+    assert complete_partial_json("{\"s\":\"ab\\u00") == "{\"s\":\"ab\"}"
+    assert complete_partial_json("{\"s\":\"ab\\u00e9") == "{\"s\":\"ab\\u00e9\"}"
+    assert complete_partial_json("{\"s\":\"a\\ud83d") == "{\"s\":\"a\"}"
+    assert complete_partial_json("{\"s\":\"a\\ud83d\\ude00") == "{\"s\":\"a\\ud83d\\ude00\"}"
+    assert complete_partial_json("{\"s\":\"\u{e9}\"") == "{\"s\":\"\u{e9}\"}"
+    let cut: str = "{\"s\":\"x\u{e9}"
+    let bs: [u8] = cut
+    let partial = std.bytes.Bytes.new()
+    partial.push_bytes(bs[0u64..bs.len - 1u64])
+    assert complete_partial_json(partial.into_str_lossy()).starts_with("{\"s\":\"x")
+}
+
+test "complete_partial_json output always parses as JSON" {
+    let full = "{\"scenes\":[{\"title\":\"Intro \\\"one\\\"\",\"duration\":12,\"ok\":false},{\"title\":\"b\",\"duration\":-3.5e2,\"x\":null}]}"
+    let bs: [u8] = full
+    let cut: u64 = 1u64
+    while cut <= bs.len {
+        let out = complete_partial_json(full[0u64..cut])
+        if !out.is_empty() { assert extract_json_payload(out).is_ok() }
+        cut += 1u64
+    }
+    assert complete_partial_json(full) == full
+}
+
+test "hardening: complete_partial_json caps nesting depth" {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 100_000u64 {
+        b.push_byte('[')
+        i += 1u64
+    }
+    let out = complete_partial_json(b.to_str() ?? "")
+    assert out.len() == JSON_PARTIAL_MAX_DEPTH * 2u64
+    assert extract_json_payload(out).is_ok()
+}
+
+test "hardening: complete_partial_json never emits malformed numbers" {
+    assert complete_partial_json("{\"a\":1-2,\"b\":3}") == "{}"
+    assert complete_partial_json("{\"a\":01,") == "{}"
+    assert complete_partial_json("{\"a\":-") == "{}"
+    assert complete_partial_json("{\"a\":1e") == "{}"
+    assert complete_partial_json("{\"a\":1e+5") == "{\"a\":1e+5}"
+    assert complete_partial_json("{\"a\":-0.25,\"b\":") == "{\"a\":-0.25}"
+}
+
+test "hardening: enum on objects and arrays compares compact JSON" {
+    let schema = "{\"type\":\"object\",\"properties\":{\"pt\":{\"enum\":[{\"x\":1},[1,2]]}}}"
+    assert validate_json_schema("{\"pt\":{\"x\":1}}", schema).is_ok()
+    assert validate_json_schema("{\"pt\":[1,2]}", schema).is_ok()
+    assert expect_invalid("{\"pt\":{\"x\":2}}", schema).pointer == "$$.pt"
+    assert expect_invalid("{\"pt\":[2,1]}", schema).pointer == "$$.pt"
+}
+
+test "hardening: anyOf inside array items reports the failing element" {
+    let schema = "{\"type\":\"object\",\"properties\":{\"xs\":{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"object\",\"required\":[\"id\"]}]}}}}"
+    assert validate_json_schema("{\"xs\":[1,{\"id\":2},3]}", schema).is_ok()
+    let e = expect_invalid("{\"xs\":[1,{\"name\":2}]}", schema)
+    assert e.pointer == "$$.xs[1]"
+    assert e.expected.contains("anyOf")
+}
+
+test "schema constraints reject invalid bounds, unknown types and empty alternatives" {
+    assert check_json_schema("{\"type\":\"text\"}").is_err()
+    assert check_json_schema("{\"type\":[\"string\",true]}").is_err()
+    assert check_json_schema("{\"items\":7}").is_err()
+    assert check_json_schema("{\"minLength\":-1}").is_err()
+    assert check_json_schema("{\"anyOf\":[]}").is_err()
+    assert check_json_schema("{\"enum\":[]}").is_err()
+    assert check_json_schema("{\"properties\":[]}").is_err()
+    assert validate_json_schema("{}", "{\"enum\":[{}],\"required\":[\"a\"]}").is_err()
+    let prefix = std.text.repeat("[", 18u64)
+    let suffix = std.text.repeat("]", 18u64)
+    assert validate_json_schema("${prefix}0${suffix}", "{\"type\":\"array\"}").is_err()
+    assert validate_json_schema("{\"v\":\"${prefix}0${suffix}\"}", "{}").is_ok()
+}
+
+test "indexed properties (>16) match escaped keys, duplicates, additionalProperties, and required order" {
+    let props: Vec<str> = []
+    let req: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 20u64 {
+        props.push("\"k${i}\":{\"type\":\"integer\"}")
+        req.push("\"k${i}\"")
+        i += 1u64
+    }
+    props.push("\"a\\\"b\\\\c\":{\"type\":\"string\"}")
+    props.push("\"u\\u00e9\":{\"type\":\"string\"}")
+    props.push("\"\":{\"type\":\"boolean\"}")
+    req.push("\"a\\\"b\\\\c\"")
+    req.push("\"u\\u00e9\"")
+    req.push("\"\"")
+    // Also test duplicate schema property + duplicate required entry in >16 mode.
+    props.push("\"k2\":{\"type\":\"integer\"}")
+    req.push("\"k2\"")
+    let schema = "{\"type\":\"object\",\"properties\":{${std.text.join(props, ",")}},\"required\":[${std.text.join(req, ",")}],\"additionalProperties\":false}"
+
+    let fields: Vec<str> = []
+    let j: u64 = 0u64
+    while j < 20u64 {
+        if j == 5u64 {
+            fields.push("\"k\\u0035\":5")
+        } else {
+            fields.push("\"k${j}\":${j}")
+        }
+        j += 1u64
+    }
+    fields.push("\"a\\u0022b\\u005cc\":\"ok\"")
+    fields.push("\"u\u{e9}\":\"yes\"")
+    fields.push("\"\":true")
+    // Duplicate key in candidate JSON must validate both occurrences without double-counting required.
+    let valid_dup = "{${std.text.join(fields, ",")},\"k0\":99}"
+    assert validate_json_schema(valid_dup, schema).is_ok()
+
+    let bad_dup = "{${std.text.join(fields, ",")},\"k0\":\"bad\"}"
+    let edup = expect_invalid(bad_dup, schema)
+    assert edup.pointer == "$$.k0"
+    assert edup.expected == "integer"
+
+    // Missing two required fields must report the earlier one in schema order (k4 before k18).
+    let miss_fields: Vec<str> = []
+    let m: u64 = 0u64
+    while m < 20u64 {
+        if m != 4u64 && m != 18u64 { miss_fields.push("\"k${m}\":${m}") }
+        m += 1u64
+    }
+    miss_fields.push("\"a\\\"b\\\\c\":\"ok\"")
+    miss_fields.push("\"u\u{e9}\":\"yes\"")
+    miss_fields.push("\"\":true")
+    let em = expect_invalid("{${std.text.join(miss_fields, ",")}}", schema)
+    assert em.pointer == "$$.k4"
+    assert em.expected == "required property"
+
+    // Duplicate present key cannot satisfy another missing required key.
+    let dup_miss = "{${std.text.join(miss_fields, ",")},\"k0\":0,\"k1\":1}"
+    assert expect_invalid(dup_miss, schema).pointer == "$$.k4"
+
+    // Escaped extra key rejected by additionalProperties: false.
+    let eextra = expect_invalid("{${std.text.join(fields, ",")},\"ext\\u0072a\":1}", schema)
+    assert eextra.pointer == "$$.extra"
+    assert eextra.expected == "no additional properties"
+}
+
+test "indexed properties handle required-before-properties, required-only, and threshold boundary 16 vs 17" {
+    let req: Vec<str> = []
+    let props: Vec<str> = []
+    let fields: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 17u64 {
+        req.push("\"r${i}\"")
+        props.push("\"r${i}\":{\"type\":\"integer\"}")
+        if i != 16u64 { fields.push("\"r${i}\":${i}") }
+        i += 1u64
+    }
+    // required declared before properties (>16)
+    let req_first = "{\"type\":\"object\",\"required\":[${std.text.join(req, ",")}],\"properties\":{${std.text.join(props, ",")}}}"
+    assert expect_invalid("{${std.text.join(fields, ",")}}", req_first).pointer == "$$.r16"
+    assert validate_json_schema("{${std.text.join(fields, ",")},\"r16\":16}", req_first).is_ok()
+    assert expect_invalid("{${std.text.join(fields, ",")},\"r16\":\"x\"}", req_first).pointer == "$$.r16"
+
+    // required-only schema with 17 fields and no properties block
+    let req_only = "{\"type\":\"object\",\"required\":[${std.text.join(req, ",")}]}"
+    assert expect_invalid("{${std.text.join(fields, ",")}}", req_only).pointer == "$$.r16"
+    assert validate_json_schema("{${std.text.join(fields, ",")},\"r16\":\"any\"}", req_only).is_ok()
+
+    // Boundary 16 (linear path) vs 17 (indexed path) with schema-valued additionalProperties
+    let p16: Vec<str> = []
+    let k: u64 = 0u64
+    while k < 16u64 {
+        p16.push("\"p${k}\":{\"type\":\"integer\"}")
+        k += 1u64
+    }
+    let s16 = "{\"type\":\"object\",\"properties\":{${std.text.join(p16, ",")}},\"additionalProperties\":{\"type\":\"string\"}}"
+    p16.push("\"p16\":{\"type\":\"integer\"}")
+    let s17 = "{\"type\":\"object\",\"properties\":{${std.text.join(p16, ",")}},\"additionalProperties\":{\"type\":\"string\"}}"
+    assert validate_json_schema("{\"p0\":1,\"p15\":2,\"extra\":\"ok\"}", s16).is_ok()
+    assert expect_invalid("{\"p0\":1,\"extra\":2}", s16).pointer == "$$.extra"
+    assert validate_json_schema("{\"p0\":1,\"p16\":2,\"extra\":\"ok\"}", s17).is_ok()
+    assert expect_invalid("{\"p0\":1,\"extra\":2}", s17).pointer == "$$.extra"
+}
+
+test "indexed enums (>16) preserve exact string, escaped, numeric, bool, null, container, and error ordering" {
+    let vals: Vec<str> = []
+    vals.push("\"first\"")
+    vals.push("\"first\"")
+    let i: u64 = 0u64
+    while i < 16u64 {
+        vals.push("\"s${i}\"")
+        i += 1u64
+    }
+    vals.push("\"\"")
+    vals.push("\"q\\\"w\\\\z\"")
+    vals.push("\"1\"")
+    vals.push("1")
+    vals.push("\"true\"")
+    vals.push("true")
+    vals.push("\"null\"")
+    vals.push("null")
+    vals.push("{\"x\":1}")
+    vals.push("[1,2]")
+    let schema = "{\"type\":\"object\",\"properties\":{\"v\":{\"enum\":[${std.text.join(vals, ",")}]}}}"
+
+    assert validate_json_schema("{\"v\":\"first\"}", schema).is_ok()
+    assert validate_json_schema("{\"v\":\"s\\u0039\"}", schema).is_ok()
+    assert validate_json_schema("{\"v\":\"\"}", schema).is_ok()
+    assert validate_json_schema("{\"v\":\"q\\u0022w\\u005cz\"}", schema).is_ok()
+    assert validate_json_schema("{\"v\":\"1\"}", schema).is_ok()
+    assert validate_json_schema("{\"v\":1}", schema).is_ok()
+    assert validate_json_schema("{\"v\":\"true\"}", schema).is_ok()
+    assert validate_json_schema("{\"v\":true}", schema).is_ok()
+    assert validate_json_schema("{\"v\":\"null\"}", schema).is_ok()
+    assert validate_json_schema("{\"v\":null}", schema).is_ok()
+    assert validate_json_schema("{\"v\":{\"x\":1}}", schema).is_ok()
+    assert validate_json_schema("{\"v\":[1,2]}", schema).is_ok()
+
+    // Raw numeric equivalence must match original raw-byte semantics (1 != 1.0, 1 != 1e0).
+    let e_float = expect_invalid("{\"v\":1.0}", schema)
+    assert e_float.pointer == "$$.v"
+    assert e_float.expected == "one of [\"first\", \"first\", \"s0\", \"s1\", \"s2\", \"s3\", \"s4\", \"s5\", ...]"
+    assert expect_invalid("{\"v\":1e0}", schema).expected == e_float.expected
+    assert expect_invalid("{\"v\":false}", schema).expected == e_float.expected
+    assert expect_invalid("{\"v\":{\"x\":2}}", schema).expected == e_float.expected
+    assert expect_invalid("{\"v\":[2,1]}", schema).expected == e_float.expected
+    assert expect_invalid("{\"v\":\"missing\"}", schema).expected == e_float.expected
+}
+
+test "sibling and nested indexed schemas do not share or collide hash ranges" {
+    let p_a: Vec<str> = []
+    let p_b: Vec<str> = []
+    let e_a: Vec<str> = []
+    let e_b: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 20u64 {
+        p_a.push("\"a${i}\":{\"type\":\"integer\"}")
+        p_b.push("\"b${i}\":{\"type\":\"string\"}")
+        e_a.push("\"ea${i}\"")
+        e_b.push("\"eb${i}\"")
+        i += 1u64
+    }
+    let schema = "{\"type\":\"object\",\"properties\":{\"left\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{${std.text.join(p_a, ",")},\"tag\":{\"enum\":[${std.text.join(e_a, ",")}]}}},\"right\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{${std.text.join(p_b, ",")},\"tag\":{\"enum\":[${std.text.join(e_b, ",")}]}}}}}"
+    assert validate_json_schema("{\"left\":{\"a19\":1,\"tag\":\"ea19\"},\"right\":{\"b19\":\"ok\",\"tag\":\"eb19\"}}", schema).is_ok()
+    assert expect_invalid("{\"left\":{\"b0\":1}}", schema).pointer == "$$.left.b0"
+    assert expect_invalid("{\"left\":{\"tag\":\"eb0\"}}", schema).pointer == "$$.left.tag"
+    assert expect_invalid("{\"right\":{\"a0\":\"x\"}}", schema).pointer == "$$.right.a0"
+    assert expect_invalid("{\"right\":{\"tag\":\"ea0\"}}", schema).pointer == "$$.right.tag"
+}

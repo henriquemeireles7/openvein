@@ -1,0 +1,24 @@
+namespace openvein.cli
+
+test "cli models: empty result names every probed backend, URL and state" {
+    let notes: Vec<ProbeNote> = [
+        ProbeNote { backend: "ollama", base: "http://127.0.0.1:11434", reach: .Unreachable },
+        ProbeNote { backend: "llamacpp", base: "http://127.0.0.1:8080", reach: .Reached },
+    ]
+    let hint = discover_hint(notes.view_of(), false)
+    assert hint.starts_with("no models; probed ollama at http://127.0.0.1:11434 (not reachable), llamacpp at http://127.0.0.1:8080 (up, no models).")
+    assert hint.contains("--provider <name> --base-url <url>")
+    let ps = discover_hint(notes.view_of(), true)
+    assert ps.starts_with("no running models;") && ps.contains("(up, no model loaded)")
+}
+
+test "cli models: stdout stays a bare JSON array when nothing answers" {
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["models", "--provider", "llamacpp", "--base-url", closed_loopback_url()]
+        let (code, out) = run_cli(args.view_of())
+        assert code == 0i32 && out == "[]"
+        let ps: Vec<str> = ["ps", "--provider", "ollama", "--base-url", closed_loopback_url(), "--json"]
+        let (pcode, pout) = run_cli(ps.view_of())
+        assert pcode == 0i32 && pout == "[]"
+    }
+}

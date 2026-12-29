@@ -1,0 +1,274 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Anthropic Messages API Wire Adapter (/messages)
+// ---------------------------------------------------------------------------
+
+priv const ANTHROPIC_API_VERSION: str = "2023-06-01"
+
+priv fn build_anthropic_headers(api_key: str) -> Vec<bloodkit.http.HttpHeader> {
+    let headers: Vec<bloodkit.http.HttpHeader> = [
+        wire_header("Content-Type", "application/json"),
+        wire_header("anthropic-version", ANTHROPIC_API_VERSION),
+    ]
+    let clean_key = wire_strip_header_ctl(api_key.trim())
+    if !clean_key.is_empty() {
+        headers.push(wire_header("x-api-key", clean_key))
+    }
+    headers
+}
+
+priv fn write_anthropic_assistant_blocks(mut w: std.json.Writer, m: openvein.core.Message) {
+    w.key("content")
+    w.begin_array()
+    if !m.content.is_empty() {
+        w.begin_object()
+        w.field_str("type", "text")
+        w.field_str("text", m.content)
+        w.end_object()
+    }
+    for tc in m.tool_calls {
+        w.begin_object()
+        w.field_str("type", "tool_use")
+        w.field_str("id", tc.id)
+        w.field_str("name", tc.name)
+        write_raw_object_field(mut w, "input", tc.arguments_json)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_anthropic_tool_result(mut w: std.json.Writer, m: openvein.core.Message, cache_here: bool) {
+    w.begin_object()
+    w.field_str("role", "user")
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "tool_result")
+    w.field_str("tool_use_id", m.tool_call_id)
+    w.field_str("content", message_text(m))
+    if cache_here { write_cache_control_ephemeral(mut w) }
+    w.end_object()
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_anthropic_message(mut w: std.json.Writer, m: openvein.core.Message, cache_here: bool) {
+    match m.role {
+        .System => ()
+        .User => {
+            w.begin_object()
+            w.field_str("role", "user")
+            write_anthropic_user_content(mut w, m, cache_here)
+            w.end_object()
+        }
+        .Assistant => {
+            w.begin_object()
+            w.field_str("role", "assistant")
+            if m.tool_calls.is_empty() {
+                w.field_str("content", m.content)
+            } else {
+                write_anthropic_assistant_blocks(mut w, m)
+            }
+            w.end_object()
+        }
+        .Tool => write_anthropic_tool_result(mut w, m, cache_here)
+    }
+}
+
+priv fn write_anthropic_tools(mut w: std.json.Writer, tools: [openvein.core.ToolDef], cache: bool) {
+    w.key("tools")
+    w.begin_array()
+    let i: u64 = 0u64
+    for t in tools {
+        i += 1u64
+        w.begin_object()
+        w.field_str("name", t.name)
+        w.field_str("description", t.description)
+        write_raw_schema_field(mut w, "input_schema", t.parameters_schema_json)
+        if cache && i == tools.len { write_cache_control_ephemeral(mut w) }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Index of the last user/tool message (the third cache breakpoint), or `len` when none.
+priv fn anthropic_cache_index(msgs: [openvein.core.Message]) -> u64 {
+    let i = msgs.len
+    while i > 0u64 {
+        i -= 1u64
+        let role = msgs[i].role
+        if role == .User || role == .Tool { return i }
+    }
+    msgs.len
+}
+
+priv const EXTRACTION_TOOL: str = "__openvein_extract"
+
+/// Only the request that introduced the hidden tool can consume it. A caller
+/// registering a real tool with the same name must still receive its tool call.
+priv fn unwrap_anthropic_extraction(mut resp: openvein.core.CompletionResponse) -> Result<bool, openvein.core.RouterError> {
+    if resp.tool_calls.len() != 1u64 || resp.tool_calls[0].name != EXTRACTION_TOOL {
+        return .Err(wire_parse_error(.Anthropic, resp.raw_status, "expected exactly one schema extraction"))
+    }
+    resp.content = resp.tool_calls[0].arguments_json.clone()
+    resp.tool_calls.clear()
+    if resp.finish_reason == .ToolCalls { resp.finish_reason = .Stop }
+    .Ok(true)
+}
+
+pub fn build_anthropic_plan(
+    target: openvein.core.RouteTarget,
+    req: openvein.core.CompletionRequest,
+    api_key: str,
+) -> ProviderHttpPlan {
+    if req.tools.is_empty() && req.response_format is .JsonSchema { name: _, schema_json, strict: _ } {
+        let forced = req.clone()
+        forced.tools.push(openvein.core.ToolDef {
+            name: EXTRACTION_TOOL,
+            description: "Return the answer as JSON conforming to the input schema.",
+            parameters_schema_json: schema_json.clone(),
+        })
+        forced.tool_choice = .Named { name: EXTRACTION_TOOL }
+        return anthropic_plan_body(target, forced, api_key)
+    }
+    anthropic_plan_body(target, req, api_key)
+}
+
+priv fn anthropic_plan_body(
+    target: openvein.core.RouteTarget,
+    req: openvein.core.CompletionRequest,
+    api_key: str,
+) -> ProviderHttpPlan {
+    let base = resolve_base_url(target)
+    let url = "${base}/messages"
+    let headers = build_anthropic_headers(api_key)
+    let model = resolve_model(target, req)
+    let system_prompt = join_system_messages(req.messages.view_of())
+    let cache = req.cache_control == .Ephemeral
+    let think_budget = anthropic_thinking_budget(req)
+    // Thinking tokens count against max_tokens, so the budget is added on top of the answer cap.
+    let max_out = req.max_tokens.to_i64() + think_budget.to_i64()
+    let cache_idx = if cache { anthropic_cache_index(req.messages.view_of()) } else { req.messages.len() }
+
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_str("model", model)
+    w.field_i64("max_tokens", max_out)
+    if think_budget == 0u32 {
+        w.field_f64("temperature", wire_safe_f64(req.temperature))
+    }
+    w.field_bool("stream", req.stream)
+    write_anthropic_system(mut w, system_prompt, cache)
+    w.key("messages")
+    w.begin_array()
+    let idx: u64 = 0u64
+    for m in req.messages {
+        write_anthropic_message(mut w, m, idx == cache_idx)
+        idx += 1u64
+    }
+    w.end_array()
+    if !req.tools.is_empty() {
+        write_anthropic_tools(mut w, req.tools.view_of(), cache)
+    }
+    write_anthropic_extras(mut w, req, think_budget)
+    w.end_object()
+
+    ProviderHttpPlan {
+        url: url,
+        headers: headers,
+        body_json: w.finish(),
+        is_local: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Anthropic Response Decoding
+// ---------------------------------------------------------------------------
+
+priv fn map_anthropic_stop_reason(raw: str, has_tools: bool) -> openvein.core.FinishReason {
+    match raw {
+        "end_turn" | "stop_sequence" => .Stop
+        "max_tokens" => .Length
+        "tool_use" => .ToolCalls
+        "refusal" => .ContentFilter
+        _ => if has_tools { .ToolCalls } else { .Stop }
+    }
+}
+
+priv fn parse_anthropic_block(
+    block: std.json.Cursor,
+    mut text_buf: std.bytes.Bytes,
+    mut think_buf: std.bytes.Bytes,
+    mut tool_calls: Vec<openvein.core.ToolCall>,
+) {
+    let kind = cursor_str_or(block, "type", "")
+    match kind {
+        "text" => text_buf.push_str(cursor_str_or(block, "text", ""))
+        "thinking" => think_buf.push_str(cursor_str_or(block, "thinking", ""))
+        "tool_use" => {
+            let id_raw = cursor_str_or(block, "id", "")
+            let id = if id_raw.is_empty() { "call_${tool_calls.len()}" } else { id_raw }
+            let name = cursor_str_or(block, "name", "")
+            let args = match cursor_field_opt(block, "input") {
+                .Some(ic) => cursor_args_json(ic)
+                .None => "{}"
+            }
+            if !name.is_empty() {
+                tool_calls.push(openvein.core.ToolCall { id: id, name: name, arguments_json: args })
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn parse_anthropic_usage(root: std.json.Cursor) -> openvein.core.Usage {
+    let .Some(u) = cursor_field_opt(root, "usage") else { return openvein.core.Usage {} }
+    openvein.core.Usage {
+        input_tokens: cursor_u64_or(u, "input_tokens", 0u64),
+        output_tokens: cursor_u64_or(u, "output_tokens", 0u64),
+        cached_tokens: cursor_u64_or(u, "cache_read_input_tokens", 0u64),
+        cache_write_tokens: cursor_u64_or(u, "cache_creation_input_tokens", 0u64),
+    }
+}
+
+pub fn parse_anthropic_response(
+    model: str,
+    status: u16,
+    body: str,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    if status < 200u16 || status >= 300u16 {
+        return .Err(wire_http_error(.Anthropic, status, body))
+    }
+    let root = parse_json_object_root(.Anthropic, status, body)?
+    let resp_model = cursor_str_or(root, "model", model)
+    let final_model = if resp_model.is_empty() { model.clone() } else { resp_model }
+
+    let .Some(content_cur) = cursor_field_opt(root, "content") else {
+        return .Err(wire_parse_error(.Anthropic, status, "Anthropic response missing content array"))
+    }
+    let text_buf = std.bytes.Bytes.new()
+    let think_buf = std.bytes.Bytes.new()
+    let tool_calls: Vec<openvein.core.ToolCall> = []
+    let arr = content_cur
+    loop {
+        let next = try { arr.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(block) = next else { break }
+        parse_anthropic_block(block, mut text_buf, mut think_buf, mut tool_calls)
+    }
+
+    let stop_raw = cursor_str_or(root, "stop_reason", "end_turn")
+    let finish_reason = map_anthropic_stop_reason(stop_raw, !tool_calls.is_empty())
+    let usage = parse_anthropic_usage(root)
+
+    .Ok(openvein.core.CompletionResponse {
+        provider: .Anthropic,
+        model: final_model,
+        content: std.bytes.Bytes.into_str_lossy(move text_buf),
+        reasoning: std.bytes.Bytes.into_str_lossy(move think_buf),
+        tool_calls: tool_calls,
+        finish_reason: finish_reason,
+        usage: usage,
+        raw_status: status,
+    })
+}

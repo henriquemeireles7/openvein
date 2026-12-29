@@ -1,0 +1,279 @@
+namespace openvein.pi
+
+// ---------------------------------------------------------------------------
+// Tool Definitions, Fail-Closed Call Validation, Injection Scan & Budgets
+// ---------------------------------------------------------------------------
+
+priv const VAL_READ_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"path\"],\"properties\":{\"path\":{\"type\":\"string\"},\"offset_line\":{\"type\":\"integer\"},\"max_lines\":{\"type\":\"integer\"}}}"
+priv const VAL_WRITE_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"path\",\"content\"],\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}}}"
+priv const VAL_EDIT_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"path\",\"old_text\",\"new_text\"],\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\"}}}"
+priv const VAL_EXEC_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"program\"],\"properties\":{\"program\":{\"type\":\"string\"},\"args\":{\"type\":\"array\"}}}"
+
+priv const VAL_GLOB_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"pattern\"],\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"}}}"
+priv const VAL_GREP_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"pattern\"],\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"},\"ignore_case\":{\"type\":\"boolean\"},\"files_only\":{\"type\":\"boolean\"},\"max_results\":{\"type\":\"integer\"}}}"
+
+priv const VAL_MAX_CALL_ID_BYTES: u64 = 128u64
+priv const VAL_MAX_TOOL_NAME_BYTES: u64 = 64u64
+
+priv fn val_read_tool_def() -> openvein.core.ToolDef {
+    openvein.core.ToolDef {
+        name: "read",
+        description: "Read UTF-8 text from a file within the workspace.",
+        parameters_schema_json: VAL_READ_SCHEMA,
+        read_only: true,
+    }
+}
+
+priv fn val_write_tool_def() -> openvein.core.ToolDef {
+    openvein.core.ToolDef {
+        name: "write",
+        description: "Write UTF-8 text content to a file within the workspace.",
+        parameters_schema_json: VAL_WRITE_SCHEMA,
+        read_only: false,
+    }
+}
+
+priv fn val_edit_tool_def() -> openvein.core.ToolDef {
+    openvein.core.ToolDef {
+        name: "edit",
+        description: "Replace exact text inside an existing file within the workspace.",
+        parameters_schema_json: VAL_EDIT_SCHEMA,
+        read_only: false,
+    }
+}
+
+priv fn val_exec_tool_def() -> openvein.core.ToolDef {
+    openvein.core.ToolDef {
+        name: "exec",
+        description: "Run an allowlisted command inside the workspace.",
+        parameters_schema_json: VAL_EXEC_SCHEMA,
+        read_only: false,
+    }
+}
+
+priv fn val_glob_tool_def() -> openvein.core.ToolDef {
+    openvein.core.ToolDef {
+        name: "glob",
+        description: "List workspace files matching a glob (*, ?, **); no '/' matches names at any depth.",
+        parameters_schema_json: VAL_GLOB_SCHEMA,
+        read_only: true,
+    }
+}
+
+priv fn val_grep_tool_def() -> openvein.core.ToolDef {
+    openvein.core.ToolDef {
+        name: "grep",
+        description: "Search workspace text files for a literal string; returns path:line:text.",
+        parameters_schema_json: VAL_GREP_SCHEMA,
+        read_only: true,
+    }
+}
+
+/// Returns true if `name` is one of the 6 built-in Pi core tools.
+pub fn is_core_tool_name(name: str) -> bool {
+    match name {
+        "read" | "write" | "edit" | "exec" | "glob" | "grep" => true
+        _ => false
+    }
+}
+
+/// Returns the built-in tool definitions enabled for `access`.
+pub fn builtin_tool_defs(access: ToolAccessMode) -> Vec<openvein.core.ToolDef> {
+    match access {
+        .Disabled => []
+        .ReadOnly => [val_read_tool_def(), val_glob_tool_def(), val_grep_tool_def()]
+        .ReadWrite => [
+            val_read_tool_def(),
+            val_write_tool_def(),
+            val_edit_tool_def(),
+            val_glob_tool_def(),
+            val_grep_tool_def(),
+        ]
+        .FullWithExec => [
+            val_read_tool_def(),
+            val_write_tool_def(),
+            val_edit_tool_def(),
+            val_exec_tool_def(),
+            val_glob_tool_def(),
+            val_grep_tool_def(),
+        ]
+    }
+}
+
+priv fn val_is_tool_name_byte(b: u8) -> bool {
+    let lower = b >= 'a' && b <= 'z'
+    let upper = b >= 'A' && b <= 'Z'
+    let digit = b >= '0' && b <= '9'
+    let punct = b == '_' || b == '.' || b == '-'
+    lower || upper || digit || punct
+}
+
+/// Validates a tool name: 1..=64 ASCII bytes matching `[a-zA-Z0-9_.-]`.
+pub fn is_valid_tool_name(name: str) -> bool {
+    let bs: [u8] = name
+    if bs.len == 0u64 || bs.len > VAL_MAX_TOOL_NAME_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < bs.len {
+        if !val_is_tool_name_byte(bs[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn val_custom_tool_allowed(access: ToolAccessMode, def: openvein.core.ToolDef) -> bool {
+    match access {
+        .Disabled => false
+        .ReadOnly => def.read_only
+        .ReadWrite | .FullWithExec => true
+    }
+}
+
+priv fn val_has_tool_name(tools: [openvein.core.ToolDef], name: str) -> bool {
+    for t in tools {
+        if t.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Collects built-in tools plus allowed, valid, non-shadowing, non-duplicate custom tools.
+pub fn collect_active_tools(cfg: PiAgentConfig) -> Vec<openvein.core.ToolDef> {
+    let out = builtin_tool_defs(cfg.tool_access)
+    if cfg.tool_access == .Disabled {
+        return out
+    }
+    for t in cfg.custom_tools {
+        if !is_valid_tool_name(t.name) || is_core_tool_name(t.name) {
+            continue
+        }
+        if !val_custom_tool_allowed(cfg.tool_access, t) {
+            continue
+        }
+        if val_has_tool_name(out.view_of(), t.name) {
+            continue
+        }
+        out.push(t.clone())
+    }
+    out
+}
+
+/// Looks up a tool definition by exact name.
+pub fn find_tool_def(tools: [openvein.core.ToolDef], name: str) -> Option<openvein.core.ToolDef> {
+    for t in tools {
+        if t.name == name {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+priv fn val_effective_max_args_bytes(cfg: PiAgentConfig) -> u64 {
+    if cfg.max_tool_args_bytes == 0u64 {
+        DEFAULT_MAX_TOOL_ARGS_BYTES
+    } else {
+        cfg.max_tool_args_bytes
+    }
+}
+
+priv fn val_has_nul_byte(text: str) -> bool {
+    let bs: [u8] = text
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn val_check_call_envelope(call: openvein.core.ToolCall, cfg: PiAgentConfig) -> Result<bool, str> {
+    if call.id.trim().is_empty() || call.id.len() > VAL_MAX_CALL_ID_BYTES {
+        return .Err("invalid tool call id")
+    }
+    if !is_valid_tool_name(call.name) {
+        return .Err("invalid tool name")
+    }
+    let max_args = val_effective_max_args_bytes(cfg)
+    if call.arguments_json.len() > max_args {
+        return .Err("tool arguments exceed maximum byte limit")
+    }
+    if val_has_nul_byte(call.arguments_json) {
+        return .Err("tool arguments contain NUL byte")
+    }
+    .Ok(true)
+}
+
+priv fn val_check_tool_access(access: ToolAccessMode, def: openvein.core.ToolDef) -> Result<bool, str> {
+    if access == .Disabled {
+        return .Err("tool access is disabled")
+    }
+    if access == .ReadOnly && !def.read_only {
+        return .Err("tool '${def.name}' is blocked in read-only mode")
+    }
+    if def.name == "exec" && !tool_access_allows_exec(access) {
+        return .Err("tool 'exec' requires FullWithExec access")
+    }
+    if (def.name == "write" || def.name == "edit") && !tool_access_allows_write(access) {
+        return .Err("tool '${def.name}' requires write access")
+    }
+    .Ok(true)
+}
+
+/// Fail-closed validation for a model-emitted tool call against active tools and config.
+pub fn validate_tool_call(
+    call: openvein.core.ToolCall,
+    tools: [openvein.core.ToolDef],
+    cfg: PiAgentConfig,
+) -> Result<openvein.core.ToolDef, str> {
+    let _ = val_check_call_envelope(call, cfg)?
+    let def_opt = find_tool_def(tools, call.name)
+    let .Some(def) = def_opt else {
+        return .Err("unknown tool '${call.name}'")
+    }
+    let _ = val_check_tool_access(cfg.tool_access, def)?
+    let schema_fmt = openvein.core.ResponseFormat.JsonSchema {
+        name: def.name.clone(),
+        schema_json: def.parameters_schema_json.clone(),
+        strict: true,
+    }
+    let _ = openvein.core.validate_structured_output(call.arguments_json, schema_fmt)?
+    .Ok(def)
+}
+
+pub fn detect_prompt_injection_markers(text: str) -> Option<str> {
+    openvein.core.detect_prompt_injection_markers(text)
+}
+
+priv fn val_token_budget_hit(max_tokens: u64, usage: openvein.core.Usage) -> bool {
+    if max_tokens == 0u64 {
+        return false
+    }
+    if usage.input_tokens >= max_tokens || usage.output_tokens >= max_tokens {
+        return true
+    }
+    (usage.input_tokens + usage.output_tokens) >= max_tokens
+}
+
+/// Checks hard budget ceilings in strict priority order: cost -> tokens -> steps.
+pub fn check_budget_ceilings(
+    cfg: PiAgentConfig,
+    completed_steps: u32,
+    usage: openvein.core.Usage,
+) -> Option<AgentStopReason> {
+    if cfg.max_cost_usd_micros > 0u64 && usage.cost_usd_micros >= cfg.max_cost_usd_micros {
+        return .Some(.CostBudgetExceeded)
+    }
+    if val_token_budget_hit(cfg.max_total_tokens, usage) {
+        return .Some(.TokenBudgetExceeded)
+    }
+    if completed_steps >= effective_max_steps(cfg) {
+        return .Some(.MaxStepsReached)
+    }
+    .None
+}

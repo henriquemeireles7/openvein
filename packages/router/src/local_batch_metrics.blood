@@ -1,0 +1,291 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Local Batch Response Finalization, Server Telemetry & Metrics Aggregation
+// llama.cpp: `timings.{prompt_ms,predicted_ms,predicted_n,cache_n}` and
+// `usage.prompt_tokens_details.cached_tokens`; vLLM: the same usage field;
+// Ollama: `prompt_eval_duration` / `eval_duration` (nanoseconds).
+// ---------------------------------------------------------------------------
+
+priv const LOCAL_BATCH_U64_MAX: u64 = 18_446_744_073_709_551_615u64
+
+@inline
+priv fn u64_sat_add(a: u64, b: u64) -> u64 {
+    if a > LOCAL_BATCH_U64_MAX - b { LOCAL_BATCH_U64_MAX } else { a + b }
+}
+
+/// Server-reported per-request telemetry (all zero when the server reports none).
+@derive(Copy, Eq, Show)
+pub struct BatchTelemetry {
+    pub has_timings: bool = false
+    pub decode_ms: u64 = 0u64
+    pub reported_cached: u64 = 0u64
+}
+
+@inline
+priv fn ms_from_f64(v: f64) -> u64 {
+    if !std.f64.is_finite(v) || v <= 0.0 { return 0u64 }
+    if v >= 1.0e12 { return 1_000_000_000_000u64 }
+    v.to_u64()
+}
+
+priv fn cursor_f64_or(c: std.json.Cursor, key: str, def: f64) -> f64 {
+    try { c.f64_or(key, def)? } catch { std.json.Bad { .. } => def }
+}
+
+priv fn parse_llama_timings(root: std.json.Cursor, mut t: BatchTelemetry) {
+    let .Some(tm) = cursor_field_opt(root, "timings") else { return }
+    let predicted_ms = cursor_f64_or(tm, "predicted_ms", -1.0)
+    if predicted_ms >= 0.0 {
+        t.has_timings = true
+        t.decode_ms = ms_from_f64(predicted_ms)
+    }
+    t.reported_cached = std.num.max(t.reported_cached, cursor_u64_or(tm, "cache_n", 0u64))
+}
+
+priv fn parse_ollama_durations(root: std.json.Cursor, mut t: BatchTelemetry) {
+    let eval_ns = cursor_u64_or(root, "eval_duration", 0u64)
+    if eval_ns > 0u64 {
+        t.has_timings = true
+        t.decode_ms = eval_ns / 1_000_000u64
+    }
+}
+
+/// Extracts server timings and the server-reported cached prompt tokens from a raw body.
+pub fn parse_batch_telemetry(body: str) -> BatchTelemetry {
+    let t = BatchTelemetry {}
+    let bs: [u8] = body
+    if bs.len == 0u64 || bs[0u64] != '{' { return t }
+    let root = std.json.Cursor.new(bs)
+    if cursor_field_opt(root, "usage") is .Some(u) {
+        if cursor_field_opt(u, "prompt_tokens_details") is .Some(det) {
+            t.reported_cached = cursor_u64_or(det, "cached_tokens", 0u64)
+        }
+    }
+    parse_llama_timings(root, mut t)
+    if !t.has_timings { parse_ollama_durations(root, mut t) }
+    t
+}
+
+priv fn compute_local_batch_usage(
+    req: openvein.core.CompletionRequest,
+    key: openvein.core.PrefixKey,
+    content: str,
+    raw: openvein.core.Usage,
+    cache_warm: bool,
+) -> openvein.core.Usage {
+    let in_toks = if raw.input_tokens > 0u64 { raw.input_tokens } else { openvein.core.estimate_messages_tokens(req.messages.view_of()) }
+    let out_toks = if raw.output_tokens > 0u64 { raw.output_tokens } else { openvein.core.estimate_tokens(content) }
+    let raw_or_warm_cached = if cache_warm && raw.cached_tokens == 0u64 && key.system_tokens > 0u64 {
+        key.system_tokens
+    } else {
+        raw.cached_tokens
+    }
+    let cached_toks = std.num.min(raw_or_warm_cached, in_toks)
+    openvein.core.Usage { input_tokens: in_toks, output_tokens: out_toks, cached_tokens: cached_toks, cost_usd_micros: 0u64 }
+}
+
+priv fn content_matches_choice(content: str, choices: [str]) -> bool {
+    let c = content.trim()
+    for ch in choices {
+        if c == ch { return true }
+    }
+    false
+}
+
+priv fn finalize_local_batch_response(
+    req: openvein.core.CompletionRequest,
+    key: openvein.core.PrefixKey,
+    move raw_resp: openvein.core.CompletionResponse,
+    cache_warm: bool,
+    choices: [str],
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    let resp = move raw_resp
+    if resp.tool_calls.is_empty() && !(req.response_format is .Text) {
+        let clean = match openvein.core.validate_structured_output_repaired(resp.content, req.response_format) {
+            .Ok(v) => v
+            .Err(e) => return .Err(openvein.core.make_router_err("invalid_structured_output", redact_text(e.detail), resp.provider, resp.raw_status, false))
+        }
+        resp.content = move clean.content
+        resp.structured_repairs = move clean.coercions
+    }
+    if choices.len > 0u64 && !content_matches_choice(resp.content, choices) {
+        return .Err(openvein.core.make_router_err("invalid_structured_output", "local node reply is not one of guided_choice", resp.provider, resp.raw_status, false))
+    }
+    resp.usage = compute_local_batch_usage(req, key, resp.content, resp.usage, cache_warm)
+    .Ok(resp)
+}
+
+priv fn make_batch_item_from_result(
+    req_idx: u64,
+    prefix_hex: str,
+    slot_id: i32,
+    cache_warm: bool,
+    move res: Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> openvein.core.BatchItemResult {
+    match move res {
+        .Ok(resp) => openvein.core.BatchItemResult { index: req_idx, prefix_hash: prefix_hex.clone(), slot_id: slot_id, cache_warm: cache_warm, response: .Some(move resp), error: .None }
+        .Err(err) => openvein.core.BatchItemResult { index: req_idx, prefix_hash: prefix_hex.clone(), slot_id: slot_id, cache_warm: cache_warm, response: .None, error: .Some(move err) }
+    }
+}
+
+/// Context shared by every converted HTTP item of one batch run.
+priv struct BatchConvertCtx {
+    prov: openvein.core.ProviderKind
+    target: openvein.core.RouteTarget
+    choices: Vec<str>
+}
+
+priv fn scrub_batch_error(err: openvein.core.RouterError, api_key: str, bearer: str) -> openvein.core.RouterError {
+    scrub_router_error(scrub_router_error(err, api_key), bearer)
+}
+
+priv fn parse_batch_http_response(
+    cx: BatchConvertCtx,
+    req: openvein.core.CompletionRequest,
+    key: openvein.core.PrefixKey,
+    cache_warm: bool,
+    http_item: LocalBatchHttpItem,
+    bearer: str,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    let model = target_model_name(cx.target, req)
+    match parse_provider_response(cx.prov, model, http_item.status, http_item.body) {
+        .Ok(resp) => {
+            let out = resp
+            out.raw_status = http_item.status
+            if out.latency_ms == 0u64 { out.latency_ms = http_item.elapsed_ms }
+            match finalize_local_batch_response(req, key, move out, cache_warm, cx.choices.view_of()) {
+                .Ok(done) => .Ok(move done)
+                .Err(fe) => .Err(scrub_batch_error(fe, cx.target.api_key_inline, bearer))
+            }
+        }
+        .Err(e) => .Err(scrub_batch_error(e, cx.target.api_key_inline, bearer))
+    }
+}
+
+priv fn convert_http_batch_item(
+    cx: BatchConvertCtx,
+    req: openvein.core.CompletionRequest,
+    key: openvein.core.PrefixKey,
+    req_idx: u64,
+    slot_id: i32,
+    cache_warm: bool,
+    http_item: LocalBatchHttpItem,
+    node: ResolvedBatchNode,
+) -> openvein.core.BatchItemResult {
+    if !http_item.ok {
+        let msg = redact_with_key(redact_with_key(http_item.error, cx.target.api_key_inline), node.bearer)
+        let err = openvein.core.make_router_err("transport_error", msg, cx.prov, 0u16, true)
+        let failed = make_batch_item_from_result(req_idx, key.hex, slot_id, cache_warm, .Err(move err))
+        failed.node_id = node.node_id.clone()
+        return failed
+    }
+    let parsed = parse_batch_http_response(cx, req, key, cache_warm, http_item, node.bearer)
+    let item = make_batch_item_from_result(req_idx, key.hex, slot_id, cache_warm, move parsed)
+    let tel = parse_batch_telemetry(http_item.body)
+    item.node_id = node.node_id.clone()
+    item.has_timings = tel.has_timings
+    item.decode_ms = tel.decode_ms
+    item.reported_cached_tokens = tel.reported_cached
+    item.ttft_ms = if tel.has_timings && tel.decode_ms <= http_item.elapsed_ms { http_item.elapsed_ms - tel.decode_ms } else { http_item.elapsed_ms }
+    item
+}
+
+priv fn init_batch_results(n: u64) -> Vec<openvein.core.BatchItemResult> {
+    let out = Vec.with_capacity<openvein.core.BatchItemResult>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(openvein.core.BatchItemResult { index: i, prefix_hash: "", slot_id: -1i32, cache_warm: false })
+        i += 1u64
+    }
+    out
+}
+
+priv struct BatchRunAcc {
+    warmup_calls: u64 = 0u64
+    peak_in_flight: u32 = 0u32
+    saved_prefill_tokens: u64 = 0u64
+}
+
+@inline
+priv fn update_peak_in_flight(mut acc: BatchRunAcc, observed: u32) {
+    if observed > acc.peak_in_flight { acc.peak_in_flight = observed }
+}
+
+priv struct LatencyAcc {
+    ttfts: Vec<u64>
+    decode_ms: u64 = 0u64
+    decode_toks: u64 = 0u64
+    reported_cached: u64 = 0u64
+    nodes: Vec<str>
+}
+
+priv fn note_item_latency(mut la: LatencyAcc, item: openvein.core.BatchItemResult, resp: openvein.core.CompletionResponse) {
+    la.ttfts.push(item.ttft_ms)
+    la.reported_cached = u64_sat_add(la.reported_cached, std.num.min(item.reported_cached_tokens, resp.usage.input_tokens))
+    if item.has_timings && resp.usage.output_tokens > 0u64 {
+        la.decode_ms = u64_sat_add(la.decode_ms, item.decode_ms)
+        la.decode_toks = u64_sat_add(la.decode_toks, resp.usage.output_tokens)
+    }
+    if !item.node_id.is_empty() && !la.nodes.contains(item.node_id) { la.nodes.push(item.node_id.clone()) }
+}
+
+priv fn apply_latency_metrics(mut m: openvein.core.LocalBatchMetrics, la: LatencyAcc) {
+    m.ttft_p50_ms = openvein.core.latency_percentile(la.ttfts.view_of(), 50u32)
+    m.ttft_p95_ms = openvein.core.latency_percentile(la.ttfts.view_of(), 95u32)
+    m.tpot_ms = if la.decode_toks > 0u64 { la.decode_ms.to_f64() / la.decode_toks.to_f64() } else { 0.0 }
+    m.reported_cached_tokens = la.reported_cached
+    m.actual_kv_hit_ratio = openvein.core.kv_hit_ratio(la.reported_cached, m.total_input_tokens)
+    m.nodes_used = la.nodes.len().to_u32()
+}
+
+priv fn build_batch_metrics(
+    plan: openvein.core.BatchPlan,
+    items: [openvein.core.BatchItemResult],
+    acc: BatchRunAcc,
+    wall_ms: u64,
+    lane: openvein.core.LocalBatchLane,
+) -> openvein.core.LocalBatchMetrics {
+    let m = openvein.core.LocalBatchMetrics {
+        total_items: items.len,
+        prefix_groups: plan.groups.len(),
+        warmup_calls: acc.warmup_calls,
+        estimated_saved_prefill_tokens: acc.saved_prefill_tokens,
+        total_cost_usd_micros: 0u64,
+        wall_ms: wall_ms,
+        peak_in_flight: acc.peak_in_flight,
+        lane_name: lane.lane_name.clone(),
+        node_id: lane.node_id.clone(),
+    }
+    let la = LatencyAcc { ttfts: Vec.with_capacity<u64>(items.len), nodes: [] }
+    for item in items {
+        if item.response is .Some(resp) && item.error is .None {
+            m.succeeded += 1u64
+            if item.cache_warm { m.prefix_cache_hits += 1u64 }
+            m.total_input_tokens = u64_sat_add(m.total_input_tokens, resp.usage.input_tokens)
+            m.total_output_tokens = u64_sat_add(m.total_output_tokens, resp.usage.output_tokens)
+            m.total_cached_tokens = u64_sat_add(m.total_cached_tokens, resp.usage.cached_tokens)
+            note_item_latency(mut la, item, resp)
+        } else {
+            m.failed += 1u64
+        }
+    }
+    m.output_tok_per_sec = if wall_ms > 0u64 { (m.total_output_tokens.to_f64() * 1000.0) / wall_ms.to_f64() } else { 0.0 }
+    m.total_tok_per_sec = if wall_ms > 0u64 { (u64_sat_add(m.total_input_tokens, m.total_output_tokens).to_f64() * 1000.0) / wall_ms.to_f64() } else { 0.0 }
+    apply_latency_metrics(mut m, la)
+    m
+}
+
+priv fn finish_local_batch_run(
+    mut r: LocalBatchRouter,
+    plan: openvein.core.BatchPlan,
+    move items: Vec<openvein.core.BatchItemResult>,
+    acc: BatchRunAcc,
+    t0_ns: u64,
+) -> openvein.core.LocalBatchResult needs { std.sys.Clock } {
+    r.total_batches += 1u64
+    r.total_items_dispatched += plan.total_items
+    let wall_ms = batch_elapsed_ms(t0_ns)
+    let metrics = build_batch_metrics(plan, items.view_of(), acc, wall_ms, r.config.lane)
+    openvein.core.LocalBatchResult { items: move items, metrics: metrics }
+}

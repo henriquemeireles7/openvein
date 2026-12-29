@@ -1,0 +1,108 @@
+namespace openvein.router
+
+priv fn gov_response(reason: str, remaining: i64) -> bloodkit.http.HttpResponse {
+    if reason == "rate_limit_exceeded" {
+        let reply = bloodkit.http.json_response(429u16,"{\"error\":{\"code\":\"rate_limit_exceeded\",\"retry_after_s\":60}}")
+        gw_header(mut reply,"Retry-After","60")
+        return reply
+    }
+    if reason == "budget_exceeded" {
+        return bloodkit.http.json_response(429u16,"{\"error\":{\"code\":\"budget_exceeded\",\"scope\":\"key\",\"remaining_micros\":${remaining}}}")
+    }
+    if reason == "unauthorized" { return bloodkit.http.error_response(401u16,reason) }
+    if reason == "model_forbidden" { return bloodkit.http.error_response(403u16,reason) }
+    bloodkit.http.error_response(503u16,"accounting unavailable")
+}
+
+priv fn gov_remaining(mut l: UsageLedger, token: str, ts: i64) -> i64 needs { std.sys.Fs } {
+    let .Ok(k) = gov_find(mut l,token) else { return 0i64 }
+    let since = gov_window(k.policy.budget_window,ts)
+    let .Ok(used) = try UsageLedger.window_spend_micros(mut l,k.key_id,since) else { return 0i64 }
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(k.key_id)]
+    let .Ok(rs) = try l.db.query_params("SELECT COALESCE(SUM(cost),0) FROM reservations WHERE key_id=?1",params.view_of()) else { return 0i64 }
+    let held = bloodkit.sqlite.row_i64(rs.rows[0u64],0u64)
+    let left = k.policy.max_budget_micros - used
+    if left > held { left - held } else { 0i64 }
+}
+
+priv fn gov_estimate(cfg: RouterConfig, model: str, input: u64, output: u64) -> Option<i64> {
+    let t = cfg.targets[0u64]
+    if openvein.core.is_local_provider(t.provider) { return .Some(0i64) }
+    let .Some(price) = lookup_model_price(t.provider,model,cfg.custom_prices.view_of()) else { return .None }
+    let usage = openvein.core.Usage { input_tokens:input, output_tokens:output }
+    let cost = openvein.core.compute_cost_micros(usage,price)
+    if cost > 9223372036854775804u64 { return .None }
+    .Some(cost.to_i64() + 2i64)
+}
+
+priv fn gov_dispatch(mut l: UsageLedger, mut cache: ResponseCache, mut r: Router, req: bloodkit.http.HttpRequest, id: str, token: str)
+    -> bloodkit.http.HttpResponse needs { std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+{
+    let t = r.config.targets[0u64]
+    let .Ok(q) = gw_request(req,t.model) else { return bloodkit.http.error_response(400u16,"invalid request") }
+    let model = target_model_name(t,q)
+    if q.model != model || model.contains("ovk_") || redact_text(model) != model { return gov_response("model_forbidden",0i64) }
+    let input = req.body.len() + 32u64 * q.messages.len() + 64u64
+    let output = q.max_tokens.to_u64()
+    let .Some(cost) = gov_estimate(r.config,model,input,output) else { return gov_response("price_unavailable",0i64) }
+    let now = cache_wall_ms()
+    let h = match UsageLedger.reserve(mut l,token,model,(input+output).to_i64(),cost,now) {
+        .Ok(v) => v
+        .Err(reason) => {
+            let left = if reason == "budget_exceeded" { gov_remaining(mut l,token,now) } else { 0i64 }
+            return gov_response(reason,left)
+        }
+    }
+    let record = UsageRecord { key_id:h.key_id.clone(), session_id:gov_tag(q.session_id), user_tag:gov_tag(q.user_tag), provider:openvein.core.provider_name(t.provider), model:model }
+    let res = gw_complete(mut cache,mut r,req,id,mut record,q,std.sys.Clock.now())
+    record.status = res.status
+    // Upstream errors may be billable. Charge the bound if no usage came back.
+    if res.status >= 500u16 || (res.status == 200u16 && record.input_tokens == 0u64 && record.output_tokens == 0u64 && !gw_was_hit(res)) {
+        record.cost_usd_micros = cost.to_u64()
+        record.input_tokens = input
+        record.output_tokens = output
+    }
+    if !UsageLedger.settle(mut l,h,record) { return gov_response("ledger_unavailable",0i64) }
+    res
+}
+
+priv fn gov_tag(value: str) -> str {
+    if value.contains("ovk_") || value.len() > 256u64 { return "" }
+    redact_text(value)
+}
+
+priv fn gw_was_hit(res: bloodkit.http.HttpResponse) -> bool {
+    for h in res.extra_headers {
+        if h.name == "X-Openvein-Cache" && h.value == "HIT" { return true }
+    }
+    false
+}
+
+priv fn gov_handle(mut l: UsageLedger, mut cache: ResponseCache, mut r: Router, req: bloodkit.http.HttpRequest, id: str)
+    -> bloodkit.http.HttpResponse needs { std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+{
+    if !req.auth_header.starts_with("Bearer ") { return gov_response("unauthorized",0i64) }
+    let token = req.auth_header[7u64..]
+    if req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/messages") {
+        return gov_dispatch(mut l,mut cache,mut r,req,id,token)
+    }
+    if gov_find(mut l,token) is .Err(_) { return gov_response("unauthorized",0i64) }
+    if req.method != "GET" { return bloodkit.http.error_response(403u16,"metering unavailable for endpoint") }
+    gw_info(req,r.config.targets[0u64].model,cache.stats)
+}
+
+priv fn gov_serve(listener: std.os.Fd, server: bloodkit.http.ServerConfig, cfg: GatewayConfig, mut cache: ResponseCache, mut r: Router)
+    -> Result<u64,str> needs { std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+{
+    let .Ok(l) = try UsageLedger.open(cfg.keys_path) else { return .Err("cannot open key ledger") }
+    defer UsageLedger.close(move l)
+    let seq = 0u64
+    let boot = std.sys.Clock.now()
+    let n = provide { std.sys.Poll.Live } {
+        bloodkit.http.serve_loop(listener,server,cfg.max_requests,|req| {
+            seq += 1u64
+            gov_handle(mut l,mut cache,mut r,req,"ov-${boot}-${seq}")
+        })
+    }
+    .Ok(n)
+}

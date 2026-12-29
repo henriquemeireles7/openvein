@@ -1,0 +1,383 @@
+namespace openvein.cli
+
+const CLI_TOOLCHAIN: str = "0.0.23"
+const BENCH_DEFAULT_ITERS: u64 = 200u64
+const BENCH_MIN_ITERS: u64 = 1u64
+const BENCH_MAX_ITERS: u64 = 5000u64
+
+@derive(std.Json, Eq, Show)
+priv struct CliErrorJson {
+    ok: bool = false
+    code: str
+    error: str
+    @std.Json(omit_empty)
+    usage: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct DoctorJson {
+    ok: bool
+    version: str
+    infra_packages: Vec<str>
+    default_prices_count: u64
+    pi_prompt_words: u64
+    rss_kb: u64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct CompleteJson {
+    ok: bool
+    provider: str
+    model: str
+    content: str
+    input_tokens: u64
+    output_tokens: u64
+    cost_usd_micros: u64
+    latency_ms: u64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct AgentJson {
+    ok: bool
+    stop_reason: str
+    steps: u32
+    tool_calls_executed: u32
+    tool_calls_rejected: u32
+    compactions: u32
+    final_text: str
+    input_tokens: u64
+    output_tokens: u64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct BenchJson {
+    ok: bool
+    iters: u64
+    router_dispatch_us: u64
+    router_dispatch_mean_us: f64
+    sse_parse_us: u64
+    sse_parse_mean_us: f64
+    compaction_us: u64
+    compaction_mean_us: f64
+    json_schema_us: u64
+    json_schema_mean_us: f64
+    local_batch_us: u64
+    local_batch_mean_us: f64
+    rss_kb: u64
+    hwm_kb: u64
+}
+
+@derive(Copy, Eq)
+priv enum DeliveryMode {
+    Unary,
+    Stream,
+}
+
+@derive(Copy, Eq)
+priv enum DemoPlan {
+    WriteThenRead,
+    ReadOnly,
+    DirectReply,
+}
+
+priv fn cli_err(exit_code: i32, code: str, msg: str) -> (i32, str) {
+    (exit_code, std.json.encode(CliErrorJson {
+        ok: false,
+        code: code.clone(),
+        error: msg.clone(),
+    }))
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    let bs: [u8] = s.trim()
+    if bs.len == 0u64 || bs.len > 18u64 { return .None }
+    let acc: u64 = 0u64
+    for b in bs {
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn next_flag_val(args: [str], i: u64, flag: str) -> Result<str, str> {
+    if i + 1u64 >= args.len {
+        return .Err("missing value for ${flag}")
+    }
+    .Ok(args[i + 1u64].clone())
+}
+
+priv fn single_target_router(
+    provider: openvein.core.ProviderKind,
+    model: str,
+    base_url: str,
+) -> openvein.router.Router {
+    openvein.router.Router.new(openvein.router.RouterConfig {
+        targets: [openvein.core.RouteTarget {
+            provider: provider,
+            model: model.clone(),
+            base_url: base_url.clone(),
+            max_retries: 0u32,
+        }],
+        retry_sleep_enabled: false,
+    })
+}
+
+priv fn cli_noop_chunk(_c: openvein.core.StreamChunk) -> bool {
+    true
+}
+
+priv fn cmd_doctor(args: [str]) -> (i32, str) needs { std.sys.Fs } {
+    for arg in args {
+        if arg != "--json" {
+            return cli_err(2i32, "invalid_args", "unknown flag for doctor: ${arg}")
+        }
+    }
+    let payload = DoctorJson {
+        ok: true,
+        version: openvein.core.version(),
+        infra_packages: infra_packages(),
+        default_prices_count: openvein.router.default_price_table().len(),
+        pi_prompt_words: openvein.pi.count_words(openvein.pi.DEFAULT_PI_SYSTEM_PROMPT),
+        rss_kb: bloodkit.proc.self_rss_kb(),
+    }
+    (0i32, std.json.encode(payload))
+}
+
+priv fn parse_cli_provider(raw: str) -> Result<openvein.core.ProviderKind, str> {
+    match openvein.core.parse_provider_kind(raw) {
+        .Some(.Mock) => .Ok(.Mock)
+        .Some(.Ollama) => .Ok(.Ollama)
+        .Some(.LlamaCpp) => .Ok(.LlamaCpp)
+        _ => .Err("unsupported provider '${raw}' (expected mock|${openvein.core.local_preset_names()})")
+    }
+}
+
+priv fn default_cli_model(p: openvein.core.ProviderKind) -> str {
+    match p {
+        .Ollama => "llama3.2"
+        .LlamaCpp => "local-model"
+        _ => "mock-local"
+    }
+}
+
+priv fn parse_bench_iters(args: [str]) -> Result<u64, str> {
+    let iters = BENCH_DEFAULT_ITERS
+    let i: u64 = 0u64
+    while i < args.len {
+        let a = args[i]
+        if a != "--iters" {
+            return .Err("unknown flag for bench: ${a}")
+        }
+        let raw = next_flag_val(args, i, a)?
+        let .Some(parsed) = parse_u64_strict(raw) else {
+            return .Err("invalid --iters integer: ${raw}")
+        }
+        iters = if parsed < BENCH_MIN_ITERS {
+            BENCH_MIN_ITERS
+        } else if parsed > BENCH_MAX_ITERS {
+            BENCH_MAX_ITERS
+        } else {
+            parsed
+        }
+        i += 2u64
+    }
+    .Ok(iters)
+}
+
+priv fn elapsed_us_since(t0: u64) -> u64 needs { std.sys.Clock } {
+    let t1 = std.sys.Clock.now()
+    if t1 > t0 { (t1 - t0) / 1_000u64 } else { 0u64 }
+}
+
+priv fn build_bench_sse_stream() -> str {
+    let buf = std.bytes.Bytes.with_capacity(2560u64)
+    let i: u64 = 0u64
+    while i < 18u64 {
+        buf.push_str("data: {\"id\":\"cmpl-bench\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tok_${i} \"}}]}\n\n")
+        i += 1u64
+    }
+    buf.push_str("data: {\"id\":\"cmpl-bench\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":18}}\n\n")
+    buf.push_str("data: [DONE]\n\n")
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+priv fn build_bench_compaction_messages() -> Vec<openvein.core.Message> {
+    let msgs = Vec.with_capacity<openvein.core.Message>(40u64)
+    msgs.push(openvein.core.msg_system("You are Pi, a minimalist coding agent."))
+    let i: u64 = 0u64
+    while i < 13u64 {
+        msgs.push(openvein.core.msg_user("Inspect step ${i} file notes_${i}.txt and verify the invariant summary."))
+        let call = openvein.core.ToolCall {
+            id: "tc_${i}",
+            name: "read",
+            arguments_json: "{\"path\":\"notes_${i}.txt\"}",
+        }
+        msgs.push(openvein.core.msg_assistant_tools("Reading file ${i}", [call]))
+        msgs.push(openvein.core.msg_tool("tc_${i}", "read", "<tool_result name=\"read\" status=\"ok\">\nObserved content line for item ${i}.\n</tool_result>"))
+        i += 1u64
+    }
+    msgs
+}
+
+priv fn bench_router_dispatch(iters: u64) -> u64
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let router = single_target_router(.Mock, "mock-bench", "")
+    let req = openvein.core.CompletionRequest {
+        model: "mock-bench",
+        messages: [openvein.core.msg_user("benchmark prompt payload")],
+    }
+    let t0 = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < iters {
+        let _ = openvein.router.Router.complete_with_mock(mut router, req, cli_noop_chunk, openvein.router.deterministic_mock_reply)
+        i += 1u64
+    }
+    elapsed_us_since(t0)
+}
+
+priv fn time_pure_us(iters: u64, body: () -> ()) -> u64 needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < iters {
+        body()
+        i += 1u64
+    }
+    elapsed_us_since(t0)
+}
+
+priv fn bench_sse_parse(iters: u64) -> u64 needs { std.sys.Clock } {
+    let stream_body = build_bench_sse_stream()
+    time_pure_us(iters, || {
+        let _ = openvein.router.parse_stream_body(.OpenAI, "gpt-4o-mini", stream_body, cli_noop_chunk)
+    })
+}
+
+priv fn bench_compaction(iters: u64) -> u64 needs { std.sys.Clock } {
+    let msgs = build_bench_compaction_messages()
+    let view = msgs.view_of()
+    time_pure_us(iters, || {
+        let _ = openvein.pi.compact_context(view, 120u64, 6u64)
+    })
+}
+
+priv fn bench_json_schema(iters: u64) -> u64 needs { std.sys.Clock } {
+    let raw = "```json\n{\"title\":\"Draft\",\"score\":92,\"approved\":true,\"tags\":[\"fast\",\"pure-blood\"]}\n```"
+    let fmt = openvein.core.ResponseFormat.JsonSchema {
+        name: "bench_schema",
+        schema_json: "{\"type\":\"object\",\"required\":[\"title\",\"score\",\"approved\"],\"properties\":{\"title\":{\"type\":\"string\"},\"score\":{\"type\":\"integer\"},\"approved\":{\"type\":\"boolean\"}}}",
+        strict: true,
+    }
+    time_pure_us(iters, || {
+        let _ = openvein.core.validate_structured_output(raw, fmt)
+    })
+}
+
+priv fn mean_us(total_us: u64, iters: u64) -> f64 {
+    if iters == 0u64 { 0.0 } else { total_us.to_f64() / iters.to_f64() }
+}
+
+priv fn cmd_bench(args: [str]) -> (i32, str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let iters = match parse_bench_iters(args) {
+        .Ok(n) => n
+        .Err(msg) => return cli_err(2i32, "invalid_args", msg)
+    }
+    let r_us = bench_router_dispatch(iters)
+    let s_us = bench_sse_parse(iters)
+    let c_us = bench_compaction(iters)
+    let j_us = bench_json_schema(iters)
+    let b_us = bench_local_batch(iters)
+    let payload = BenchJson {
+        ok: true,
+        iters: iters,
+        router_dispatch_us: r_us,
+        router_dispatch_mean_us: mean_us(r_us, iters),
+        sse_parse_us: s_us,
+        sse_parse_mean_us: mean_us(s_us, iters),
+        compaction_us: c_us,
+        compaction_mean_us: mean_us(c_us, iters),
+        json_schema_us: j_us,
+        json_schema_mean_us: mean_us(j_us, iters),
+        local_batch_us: b_us,
+        local_batch_mean_us: mean_us(b_us, iters),
+        rss_kb: bloodkit.proc.self_rss_kb(),
+        hwm_kb: bloodkit.proc.self_hwm_kb(),
+    }
+    (0i32, std.json.encode(payload))
+}
+
+/// Runs the `openvein` CLI with parsed arguments and returns `(exit_code, output)`.
+pub fn run_cli(args: [str]) -> (i32, str)
+    needs { std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+{
+    if args.is_empty() {
+        return (0i32, usage_text())
+    }
+    match help_reply(args) {
+        .Some(reply) => return reply
+        .None => {}
+    }
+    help_on_bad_args(args, move dispatch_cmd(args[0u64], args[1u64..]))
+}
+
+priv fn dispatch_cmd(cmd: str, rest: [str]) -> (i32, str)
+    needs { std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+{
+    if dispatch_stateless_cmd(cmd, rest) is .Some(reply) { return reply }
+    match cmd {
+        "help" | "--help" | "-h" => (0i32, usage_text())
+        "version" | "--version" | "-V" => (0i32, "openvein ${openvein.core.version()} (Blood ${CLI_TOOLCHAIN})")
+        "complete" => cmd_complete(rest)
+        "agent" => cmd_agent(rest)
+        "keys" => cmd_keys_check(rest)
+        "config" => cmd_config_validate(rest)
+        "experiments" => cmd_experiments(rest)
+        "eval" => cmd_eval(rest)
+        "trace" => cmd_trace(rest)
+        _ => cli_err(2i32, "unknown_command", "unknown command '${cmd}'. Run 'openvein --help' for usage.")
+    }
+}
+
+/// `serve` and key admin need capabilities `run_cli` does not take; everything else goes through it.
+priv fn route_main(args: [str]) -> (i32, str)
+    needs { std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+{
+    if !args.is_empty() && args[0u64] == "serve" { return cmd_serve(args[1u64..]) }
+    if args.len >= 2u64 && args[0u64] == "keys" && args[1u64] != "check" { return key_admin(args[1u64], args[2u64..]) }
+    if !args.is_empty() && args[0u64] == "usage" { return key_admin("usage", args[1u64..]) }
+    run_cli(args)
+}
+
+/// What the binary prints for `args`: a usage block when help is asked for, else the command's reply.
+priv fn cli_reply(args: [str]) -> (i32, str)
+    needs { std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+{
+    match help_reply(args) {
+        .Some(reply) => reply
+        .None => help_on_bad_args(args, move route_main(args))
+    }
+}
+
+/// Writes `output` to stdout (`code == 0`) or stderr and maps exit code into `[0, 255]`.
+pub fn emit_cli_reply(code: i32, output: str) -> u8 needs { std.sys.Stdio } {
+    if !output.is_empty() {
+        let line = "${output}\n"
+        if code == 0i32 {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line))
+        } else {
+            let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(line))
+        }
+    }
+    if code < 0i32 { 1u8 } else if code > 255i32 { 255u8 } else { code.to_u8() }
+}
+
+/// Standalone native binary entry point for `openvein.cli`.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let (code, output) = cli_reply(args.view_of())
+        emit_cli_reply(code, output)
+    }
+}

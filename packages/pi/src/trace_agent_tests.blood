@@ -1,0 +1,48 @@
+namespace openvein.pi
+
+test "trace: subagents isolate steps and cancellation closes every open span" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-trace-sub-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let router = mock_router_single()
+        router.config.trace_enabled = true
+        let cfg = PiAgentConfig { workspace_root: dir.path().clone(), model: "mock-pi" }
+        let usage = openvein.core.Usage {}
+        let res = run_subagent_with_mock(
+            mut router, cfg, SubagentSpec {}, "hi", mut usage, default_noop_host_tool, openvein.router.deterministic_mock_reply,
+        )
+        assert res.stop_reason == .Completed
+        let chain = router.trace.spans
+        assert chain.len() == 4u64
+        assert chain[0].name == "subagent.run" && chain[1].name == "agent.run"
+        assert chain[2].name == "agent.step" && chain[3].name == "llm.completion"
+        assert chain[3].context.parent_span_id == chain[2].context.span_id
+        let cancelled = run_agent_stream_with_mock(
+            mut router, cfg, "test", default_noop_host_tool, openvein.router.deterministic_mock_reply, |_e| { false },
+        )
+        assert cancelled.stop_reason == .Cancelled
+        assert !router.trace.spans[4].ok
+        let next = openvein.router.Router.start_span(mut router, "agent.run")
+        openvein.router.Router.end_span(mut router, next, true, 0u64)
+        let spans = router.trace.spans
+        assert spans[spans.len() - 1u64].context.parent_span_id.is_empty()
+    }
+}
+
+test "trace: approval resume starts a new root and nests the deferred tool under a step" {
+    provide { std.sys.Host } {
+        let cfg = appr_cfg()
+        let router = hk_sub_router()
+        router.config.trace_enabled = true
+        let paused = run_agent_with_mock(mut router, cfg, "test", default_noop_host_tool, appr_first)
+        assert paused.stop_reason == .NeedsApproval
+        let deny = openvein.core.ToolApprovalDecision { tool_call_id: "one", approved: false, reason: "declined" }
+        let denied = resume_agent_with_mock(mut router, cfg, mut paused, [deny], default_noop_host_tool, appr_final)
+        assert denied.stop_reason == .Completed
+        let spans = router.trace.spans
+        assert spans.len() == 8u64
+        assert spans[0].ok && spans[3].name == "agent.run" && spans[3].context.parent_span_id.is_empty()
+        assert spans[3].context.trace_id != spans[0].context.trace_id
+        assert spans[5].name == "tool.exec" && spans[5].context.parent_span_id == spans[4].context.span_id
+    }
+}

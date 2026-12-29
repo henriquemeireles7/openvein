@@ -1,0 +1,55 @@
+namespace openvein.router
+
+priv const AB_TEST: str = "[providers.local]\nkind='mock'\nmodel='mock'\n[functions.answer.variants.a]\ntarget='local'\nweight=80\n[functions.answer.variants.b]\ntarget='local'\nweight=20"
+
+test "sticky 80/20 split across two hundred sessions" {
+    let .Ok(config) = openvein.core.parse_openvein_config(AB_TEST) else { assert false; return }
+    let f = config.functions[0u64]
+    let i = 0u64
+    let a = 0u64
+    while i < 200u64 {
+        let .Some(v) = select_variant(f,"session-${i}") else { assert false; return }
+        let .Some(again) = select_variant(f,"session-${i}") else { assert false; return }
+        assert v.name == again.name
+        if v.name == "a" { a += 1u64 }
+        i += 1u64
+    }
+    assert a >= 150u64 && a <= 170u64
+    assert select_variant(f,"") is .None
+}
+
+test "configuration refuses secrets, negative weights and undefined targets" {
+    let base = "[providers.a]\nkind='ollama'\nmodel='test'\nbase_url="
+    assert openvein.core.parse_openvein_config("[providers.a]\nkind='openai'\nmodel='test'\nvault_key_label='ovk_example'") is .Err(_)
+    assert openvein.core.parse_openvein_config("${base}'http://127.0.0.1:11434'") is .Ok(_)
+    assert openvein.core.parse_openvein_config("${base}'http://localhost:9000@other'") is .Err(_)
+    assert openvein.core.parse_openvein_config("${base}'http://localhost:99999'") is .Err(_)
+    assert openvein.core.parse_openvein_config("${AB_TEST}\napi_key='invalid'") is .Err(_)
+    assert openvein.core.parse_openvein_config("${AB_TEST}\n[functions.b.variants.v]\nweight=-1\ntarget='local'") is .Err(_)
+    assert openvein.core.parse_openvein_config("${AB_TEST}\n[functions.b.variants.v]\nweight=1\ntarget='unknown'") is .Err(_)
+    assert openvein.core.parse_openvein_config("[providers.a]\nkind='openai'\nmodel='test'\napi_key='invalid'") is .Err(_)
+    assert openvein.core.parse_openvein_config("[providers.a]\nkind='openai'\nmodel='test'\nvault_key_label='provider'\n[guardrails]\nlocal_only=true") is .Err(_)
+}
+
+test "feedback cannot be replayed and p95 uses nearest rank" {
+    provide { std.sys.Host } {
+        let db = UsageLedger.open_memory()?
+        defer UsageLedger.close(move db)
+        let r = Router.new(RouterConfig {targets:[openvein.core.RouteTarget {provider:.Mock, model:"mock"}]})
+        let i = 1u64
+        while i <= 20u64 {
+            let digest = gov_hash("test-${i}")
+            let id = "inf_${digest}"
+            let e = FeedbackEvent {inference_id:id.clone(),score:0.75}
+            assert !Router.record_feedback(r,mut db,e)
+            UsageLedger.record(mut db,UsageRecord {session_id:"s",provider:"mock",model:"mock",function_name:"answer",variant_name:"a",inference_id:id,latency_ms:i,cost_usd_micros:i})?
+            assert Router.record_feedback(r,mut db,e)
+            assert !Router.record_feedback(r,mut db,e)
+            i += 1u64
+        }
+        let rows = UsageLedger.variant_leaderboard(mut db,"answer")?
+        assert rows.len() == 1u64
+        assert rows[0u64].ratings == 20i64 && rows[0u64].p95_latency_ms == 19i64
+        assert rows[0u64].mean_score == 0.75 && rows[0u64].mean_cost_micros == 10.5
+    }
+}

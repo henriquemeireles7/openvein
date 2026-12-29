@@ -1,0 +1,110 @@
+namespace openvein.cli
+
+priv struct TraceOpts {
+    action: str
+    db: str = "openvein.db"
+    id: str = ""
+    output: str = ""
+    json: bool = false
+}
+
+priv fn parse_trace_opts(args: [str]) -> Result<TraceOpts, str> {
+    if args.is_empty() { return .Err("expected trace list, show or export") }
+    let opts = TraceOpts { action: args[0].clone() }
+    let i = 1u64
+    while i < args.len {
+        let a = args[i]
+        if a == "--json" { opts.json = true; i += 1u64; continue }
+        if opts.action == "show" && !a.starts_with("-") && opts.id.is_empty() {
+            opts.id = a.clone()
+            i += 1u64
+            continue
+        }
+        let val = next_flag_val(args, i, a)?
+        match a {
+            "--db" => opts.db = val.clone()
+            "--trace" => opts.id = val.clone()
+            "--out" => opts.output = val.clone()
+            _ => return .Err("unknown trace option")
+        }
+        i += 2u64
+    }
+    if opts.action != "list" && opts.action != "show" && opts.action != "export" {
+        return .Err("expected trace list, show or export")
+    }
+    if opts.action == "list" && !opts.id.is_empty() { return .Err("list takes no trace id") }
+    if opts.action != "list" && opts.id.len() != 32u64 { return .Err("expected a trace id from trace list") }
+    if opts.action == "export" && opts.output.is_empty() { return .Err("export requires --out <new file>") }
+    .Ok(opts)
+}
+
+priv fn bounded_bar(value: u64, total: u64) -> u64 {
+    let n = std.num.min(value, total)
+    std.num.min(32u64, std.u64.saturating_mul(n, 32u64) / std.num.max(1u64, total))
+}
+
+priv fn trace_waterfall(spans: [openvein.core.TraceSpan]) -> str {
+    if spans.is_empty() { return "" }
+    let depths: Map<str, u64> = Map.new()
+    let out = ""
+    let total = spans[0].duration_us
+    for span in spans {
+        let depth = std.num.min(depths.lookup_str(span.context.parent_span_id) ?? 0u64, 24u64)
+        depths.insert_str_view(span.context.span_id, depth + 1u64)
+        let offset = std.u64.saturating_sub(span.started_us, spans[0].started_us)
+        let start = bounded_bar(offset, total)
+        let width = std.num.min(33u64 - start, std.num.max(1u64, bounded_bar(span.duration_us, total)))
+        let space = std.text.repeat(" ", start)
+        let bar = std.text.repeat("#", width)
+        let right = std.text.repeat(" ", 33u64 - start - width)
+        let indent = std.text.repeat("  ", depth)
+        let status = if span.ok { "ok" } else { "failed" }
+        let name = match span.name {
+            "agent.run" | "agent.step" | "subagent.run" | "tool.exec" | "llm.completion" => span.name.clone()
+            _ => "custom"
+        }
+        out.push("|${space}${bar}${right}| ${indent}${name}  ${span.duration_us} us  ${span.cost_usd_micros} microUSD  ${status}\n")
+    }
+    out
+}
+
+priv fn export_trace(path: str, spans: [openvein.core.TraceSpan]) -> (i32, str) needs { std.sys.Fs } {
+    let result = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0x180u32)
+    let .Ok(fd) = move result else { return cli_err(1i32, "trace_export", "expected a new writable output file") }
+    let success = true
+    for span in spans {
+        let line = "${std.json.encode(span)}\n"
+        let wr = try std.sys.Fs.write_all(fd, std.bytes.of_str(line))
+        if wr is .Err(_) { success = false; break }
+    }
+    let cl = try std.sys.Fs.close(move fd)
+    if !success || cl is .Err(_) {
+        let _ = try std.sys.Fs.remove(path)
+        return cli_err(1i32, "trace_export", "cannot write trace export")
+    }
+    (0i32, "{\"ok\":true,\"spans\":${spans.len}}")
+}
+
+priv fn cmd_trace(args: [str]) -> (i32, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let opts = match parse_trace_opts(args) {
+        .Ok(v) => v
+        .Err(reason) => return cli_err(2i32, "invalid_args", reason)
+    }
+    let spans = match openvein.router.load_traces(opts.db, opts.id) {
+        .Ok(v) => v
+        .Err(reason) => return cli_err(1i32, "trace_read", reason)
+    }
+    if opts.action == "list" { return (0i32, std.json.encode(spans)) }
+    if spans.is_empty() { return cli_err(1i32, "missing_trace", "trace not found") }
+    if opts.action == "export" { return export_trace(opts.output, spans.view_of()) }
+    if opts.json { return (0i32, std.json.encode(spans)) }
+    (0i32, trace_waterfall(spans.view_of()))
+}
+
+priv fn save_cli_trace(router: openvein.router.Router, opts: LiveOpts) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    if opts.trace_db.is_empty() { return true }
+    let saved = openvein.router.save_traces(opts.trace_db, router.trace.spans.view_of())
+    saved is .Ok(n) && n == router.trace.spans.len() && router.trace.dropped == 0u64
+}

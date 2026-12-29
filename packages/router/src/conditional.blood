@@ -1,0 +1,152 @@
+namespace openvein.router
+
+/// The first matching rule pins one eligible target. A rejected target
+/// cannot fall through to a provider outside the condition.
+@derive(Eq, Show)
+pub struct ConditionRule {
+    pub target_index: u64
+    pub user_tag: str = ""
+    pub metadata_key: str = ""
+    pub metadata_value: str = ""
+    pub min_input_tokens: u64 = 0u64
+}
+
+priv fn condition_matches(rule: ConditionRule, req: openvein.core.CompletionRequest, tokens: u64) -> bool {
+    if tokens < rule.min_input_tokens { return false }
+    if !rule.user_tag.is_empty() && req.user_tag != rule.user_tag { return false }
+    if rule.metadata_key.is_empty() { return rule.metadata_value.is_empty() }
+    for entry in req.metadata {
+        if entry.key == rule.metadata_key { return entry.value == rule.metadata_value }
+    }
+    false
+}
+
+priv fn restrict_conditions(mut order: Vec<u64>, rules: [ConditionRule], req: openvein.core.CompletionRequest) {
+    if rules.is_empty() { return }
+    let tokens = openvein.core.estimate_messages_tokens(req.messages.view_of())
+    for rule in rules {
+        if !condition_matches(rule, req, tokens) { continue }
+        let eligible = false
+        for i in order {
+            if i == rule.target_index { eligible = true }
+        }
+        order.clear()
+        if eligible { order.push(rule.target_index) }
+        return
+    }
+}
+
+priv fn hedge_error() -> openvein.core.RouterError {
+    openvein.core.make_router_err("invalid_hedge", "requires two eligible local targets, unary text and no tools", .Mock, 400u16, false)
+}
+
+priv fn hedge_connect(t: openvein.core.RouteTarget, req: openvein.core.CompletionRequest)
+    -> Result<(std.os.Fd, i64), openvein.core.RouterError> needs { std.sys.Net }
+{
+    let plan = build_provider_plan(t, req, "")?
+    match move connect_and_send_local_post(plan.url, plan.headers.view_of(), plan.body_json, t.timeout_ms) {
+        .Ok(pair) => .Ok(move pair)
+        .Err(_) => .Err(hedge_error())
+    }
+}
+
+priv struct HedgeRead {
+    buf: std.bytes.Bytes
+    deadline: i64
+    done: bool = false
+}
+
+priv fn hedge_poll(fd: std.os.Fd, mut rd: HedgeRead, cap: u64, t: openvein.core.RouteTarget, req: openvein.core.CompletionRequest)
+    -> Option<openvein.core.CompletionResponse> needs { std.sys.Net, std.sys.Clock }
+{
+    if rd.done { return .None }
+    if now_ms() >= rd.deadline || rd.buf.len() >= cap {
+        rd.done = true
+        return .None
+    }
+    let want = std.num.min(32_768u64, cap - rd.buf.len())
+    match try std.sys.Net.recv_upto(fd, mut rd.buf, want) {
+        .Ok(n) => { if n > 0u64 { return .None } }
+        .Err(std.sys.IoError { kind, .. }) => {
+            if !(kind is .WouldBlock) { rd.done = true }
+            return .None
+        }
+    }
+    rd.done = true
+    let .Ok(reply) = bloodkit.http.parse_client_response_bytes(rd.buf.view_of(), cap) else { return .None }
+    if !is_2xx_status(reply.status) { return .None }
+    let .Ok(resp) = parse_provider_response(t.provider, target_model_name(t, req), reply.status, reply.body) else { return .None }
+    .Some(resp)
+}
+
+priv fn hedge_finish(fd: std.os.Fd, mut rd: HedgeRead, cap: u64, target: openvein.core.RouteTarget, req: openvein.core.CompletionRequest, idx: u64)
+    -> Result<(openvein.core.CompletionResponse, u64), openvein.core.RouterError> needs { std.sys.Net, std.sys.Clock }
+{
+    while !rd.done {
+        if hedge_poll(fd, mut rd, cap, target, req) is .Some(resp) { return .Ok((resp, idx)) }
+        std.time.sleep(std.time.nanos(200_000u64))
+    }
+    .Err(openvein.core.make_router_err("hedge_failed", "both local requests failed", .Mock, 503u16, true))
+}
+
+priv fn hedge_backup(b: openvein.core.RouteTarget, req: openvein.core.CompletionRequest, cap: u64)
+    -> Result<(openvein.core.CompletionResponse, u64), openvein.core.RouterError> needs { std.sys.Net, std.sys.Clock }
+{
+    if b.provider == .Mock { return .Ok((deterministic_mock_reply(b, req)?, 1u64)) }
+    let (fd, timeout) = hedge_connect(b, req)?
+    defer std.sys.Net.close_quiet(move fd)
+    let rd = HedgeRead { buf: std.bytes.Bytes.with_capacity(4096u64), deadline: now_ms() + timeout }
+    hedge_finish(fd, mut rd, cap, b, req, 1u64)
+}
+
+priv fn hedge_race(cfg: RouterConfig, req: openvein.core.CompletionRequest, delay: u64)
+    -> Result<(openvein.core.CompletionResponse, u64), openvein.core.RouterError> needs { std.sys.Net, std.sys.Clock }
+{
+    let a = cfg.targets[0u64]
+    let b = cfg.targets[1u64]
+    if a.provider == .Mock { return .Ok((deterministic_mock_reply(a, req)?, 0u64)) }
+    let cap = if cfg.max_response_bytes == 0u64 { DEFAULT_MAX_RESPONSE_BYTES } else { cfg.max_response_bytes }
+    let conn = hedge_connect(a, req)
+    let .Ok((fd, timeout)) = move conn else { return hedge_backup(b, req, cap) }
+    defer std.sys.Net.close_quiet(move fd)
+    let primary = HedgeRead { buf: std.bytes.Bytes.with_capacity(4096u64), deadline: now_ms() + timeout }
+    let backup_at = now_ms() + delay.to_i64()
+    while !primary.done && now_ms() < backup_at {
+        if hedge_poll(fd, mut primary, cap, a, req) is .Some(resp) { return .Ok((resp, 0u64)) }
+        std.time.sleep(std.time.nanos(200_000u64))
+    }
+    if b.provider == .Mock { return .Ok((deterministic_mock_reply(b, req)?, 1u64)) }
+    let second = hedge_connect(b, req)
+    let .Ok((other, second_timeout)) = move second else { return hedge_finish(fd, mut primary, cap, a, req, 0u64) }
+    defer std.sys.Net.close_quiet(move other)
+    let backup = HedgeRead { buf: std.bytes.Bytes.with_capacity(4096u64), deadline: now_ms() + second_timeout }
+    while !primary.done || !backup.done {
+        if hedge_poll(fd, mut primary, cap, a, req) is .Some(resp) { return .Ok((resp, 0u64)) }
+        if hedge_poll(other, mut backup, cap, b, req) is .Some(resp) { return .Ok((resp, 1u64)) }
+        std.time.sleep(std.time.nanos(200_000u64))
+    }
+    .Err(openvein.core.make_router_err("hedge_failed", "both local requests failed", .Mock, 503u16, true))
+}
+
+/// Speculate only with two policy-eligible, stateless loopback targets.
+/// Close both sockets on every exit, including a rejected response.
+pub fn complete_hedged(config: RouterConfig, req: openvein.core.CompletionRequest, hedge_after_ms: u64)
+    -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> needs { std.sys.Net, std.sys.Clock }
+{
+    if config.targets.len() != 2u64 || req.stream || !req.tools.is_empty() || !(req.response_format is .Text) { return .Err(hedge_error()) }
+    if !config.conditions.is_empty() || hedge_after_ms > 60_000u64 || openvein.core.has_route_suffix(req.model) { return .Err(hedge_error()) }
+    for t in config.targets {
+        if !target_is_loopback(t) || t.timeout_ms > 120_000i64 { return .Err(hedge_error()) }
+    }
+    if openvein.core.validate_request_params(req).is_err() { return .Err(hedge_error()) }
+    let r = Router.new(config)
+    let work = req.clone()
+    if !guard_before(config.guardrails, mut work, mut r.guard_events) { return .Err(guard_error()) }
+    let sel = Router.select_ordered_targets(r, work, config.route_policy)
+    if sel.order.len() != 2u64 { return .Err(hedge_error()) }
+    let started = now_ms()
+    let (raw, idx) = hedge_race(config, work, hedge_after_ms)?
+    let resp = finalize_response(config, r.routing.catalog, config.targets[idx], work, move raw, started, 1u32 + idx.to_u32(), idx != 0u64)?
+    if !guard_after(config.guardrails, mut resp, mut r.guard_events) { return .Err(guard_error()) }
+    .Ok(move resp)
+}

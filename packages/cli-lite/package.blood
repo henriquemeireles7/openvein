@@ -1,0 +1,10 @@
+Package {
+    name: "openvein.cli_lite"
+    version: "0.1.0"
+    entry: "openvein.cli_lite.main"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "openvein.cli", caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler] }
+    ]
+}

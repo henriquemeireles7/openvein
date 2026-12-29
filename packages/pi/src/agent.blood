@@ -1,0 +1,497 @@
+namespace openvein.pi
+
+// ---------------------------------------------------------------------------
+// Minimalist Pi Agent Loop: Tool Validation, Compaction & Hard Budget Ceilings
+// ---------------------------------------------------------------------------
+
+const AGENT_MAX_INVALID_TOOL_STREAK: u32 = 3u32
+priv const AGENT_MAX_U64: u64 = 18_446_744_073_709_551_615u64
+priv const AGENT_MAX_CALL_ID_BYTES: u64 = 128u64
+
+@inline
+priv fn agent_sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > AGENT_MAX_U64 - a { AGENT_MAX_U64 } else { a + b }
+}
+
+pub fn default_noop_host_tool(call: openvein.core.ToolCall) -> Result<str, str> {
+    .Err("no host tool handler registered for '${call.name}'")
+}
+
+priv fn agent_add_usage(mut total: openvein.core.Usage, add: openvein.core.Usage) {
+    total.input_tokens = agent_sat_add_u64(total.input_tokens, add.input_tokens)
+    total.output_tokens = agent_sat_add_u64(total.output_tokens, add.output_tokens)
+    total.cached_tokens = agent_sat_add_u64(total.cached_tokens, add.cached_tokens)
+    total.cache_write_tokens = agent_sat_add_u64(total.cache_write_tokens, add.cache_write_tokens)
+    total.cost_usd_micros = agent_sat_add_u64(total.cost_usd_micros, add.cost_usd_micros)
+}
+
+priv fn agent_harden_config(cfg: PiAgentConfig) -> PiAgentConfig {
+    let safe_cfg = cfg.clone()
+    safe_cfg.exec_policy.allow_path_traversal = false
+    safe_cfg
+}
+
+priv fn agent_is_safe_call_id(id: str) -> bool {
+    let trimmed = id.trim()
+    if trimmed.is_empty() || id.len() > AGENT_MAX_CALL_ID_BYTES {
+        return false
+    }
+    let bs: [u8] = id
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn agent_has_seen_id(seen: [str], id: str) -> bool {
+    for s in seen {
+        if s == id { return true }
+    }
+    false
+}
+
+priv fn agent_effective_max_tool_calls(cfg: PiAgentConfig) -> u32 {
+    if cfg.max_tool_calls_per_step == 0u32 {
+        DEFAULT_MAX_TOOL_CALLS_PER_STEP
+    } else {
+        cfg.max_tool_calls_per_step
+    }
+}
+
+priv fn agent_append_tool_message(
+    mut messages: Vec<openvein.core.Message>,
+    call: openvein.core.ToolCall,
+    ok: bool,
+    raw_output: str,
+    max_output_bytes: u64,
+) {
+    let (framed, _trunc) = frame_tool_result(call.name, ok, raw_output, max_output_bytes)
+    messages.push(openvein.core.msg_tool(call.id, call.name, framed))
+}
+
+priv fn agent_exec_single_call(
+    cfg: PiAgentConfig,
+    active_tools: [openvein.core.ToolDef],
+    call: openvein.core.ToolCall,
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+    mut messages: Vec<openvein.core.Message>,
+    mut executed: u32,
+    mut rejected: u32,
+    decisions: [openvein.core.ToolApprovalDecision],
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match validate_tool_call(call, active_tools, cfg) {
+        .Err(reason) => {
+            rejected += 1u32
+            agent_append_tool_message(
+                mut messages,
+                call,
+                false,
+                "validation failed: ${reason}",
+                cfg.max_tool_output_bytes,
+            )
+            false
+        }
+        .Ok(def) => {
+            let needs_approval = approval_required(cfg, call, def)
+            if needs_approval && approval_rejection(decisions, call.id) is .Some(reason) {
+                rejected += 1u32
+                agent_append_tool_message(mut messages, call, false, reason, cfg.max_tool_output_bytes)
+                return false
+            }
+            let res = if needs_approval {
+                dispatch_tool_call_hooked(cfg, call, host_handler, |_ev| .Allow)
+            } else {
+                dispatch_tool_call(cfg, call, host_handler)
+            }
+            executed += 1u32
+            let body = if res.ok {
+                res.output
+            } else if !res.blocked_reason.is_empty() {
+                res.blocked_reason
+            } else {
+                res.output
+            }
+            agent_append_tool_message(
+                mut messages,
+                call,
+                res.ok,
+                body,
+                cfg.max_tool_output_bytes,
+            )
+            true
+        }
+    }
+}
+
+/// Rejection message for a call that must not run, or `.None` when it may proceed.
+priv fn agent_precheck_call(call: openvein.core.ToolCall, idx: u32, max_per_step: u32, seen_ids: [str]) -> Option<str> {
+    if idx >= max_per_step {
+        return .Some("blocked: exceeded max_tool_calls_per_step (${max_per_step})")
+    }
+    if !agent_is_safe_call_id(call.id) {
+        return .Some("validation failed: invalid tool call id")
+    }
+    let norm_id = call.id.trim()
+    if agent_has_seen_id(seen_ids, norm_id) {
+        return .Some("blocked: duplicate tool_call_id '${norm_id}'")
+    }
+    .None
+}
+
+/// Runs a step's tool calls in order, emitting ToolCallStart/ToolCallEnd. Returns
+/// (valid calls, cancelled). After a cancel the remaining calls get a
+/// "cancelled" tool result so the transcript stays well-formed.
+priv fn agent_process_tool_calls(
+    mut router: openvein.router.Router,
+    cfg: PiAgentConfig,
+    active_tools: [openvein.core.ToolDef],
+    calls: [openvein.core.ToolCall],
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+    mut messages: Vec<openvein.core.Message>,
+    mut executed: u32,
+    mut rejected: u32,
+    on_event: (AgentEvent) -> bool,
+    decisions: [openvein.core.ToolApprovalDecision],
+) -> (u32, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let max_per_step = agent_effective_max_tool_calls(cfg)
+    let seen_ids: Vec<str> = []
+    let step_valid: u32 = 0u32
+    let idx: u32 = 0u32
+    let cancelled = false
+    for call in calls {
+        if cancelled || !on_event(.ToolCallStart { id: call.id.clone(), name: call.name.clone() }) {
+            cancelled = true
+            agent_append_tool_message(mut messages, call, false, "cancelled: run stopped by caller", cfg.max_tool_output_bytes)
+            continue
+        }
+        let tool_span = openvein.router.Router.start_span(mut router, "tool.exec")
+        let ok = match agent_precheck_call(call, idx, max_per_step, seen_ids.view_of()) {
+            .Some(reason) => {
+                rejected += 1u32
+                agent_append_tool_message(mut messages, call, false, reason, cfg.max_tool_output_bytes)
+                false
+            }
+            .None => {
+                seen_ids.push(call.id.trim().clone())
+                agent_exec_single_call(cfg, active_tools, call, host_handler, mut messages, mut executed, mut rejected, decisions)
+            }
+        }
+        openvein.router.Router.end_span(mut router, tool_span, ok, 0u64)
+        if ok { step_valid += 1u32 }
+        idx += 1u32
+        if !on_event(.ToolCallEnd { id: call.id.clone(), name: call.name.clone(), ok: ok }) { cancelled = true }
+    }
+    (step_valid, cancelled)
+}
+
+priv fn agent_build_result(
+    stop_reason: AgentStopReason,
+    final_text: str,
+    steps: u32,
+    executed: u32,
+    rejected: u32,
+    compactions: u32,
+    total_usage: openvein.core.Usage,
+    move messages: Vec<openvein.core.Message>,
+    err: Option<openvein.core.RouterError>,
+) -> PiAgentResult {
+    PiAgentResult {
+        stop_reason: stop_reason,
+        final_text: final_text.clone(),
+        steps: steps,
+        tool_calls_executed: executed,
+        tool_calls_rejected: rejected,
+        compactions: compactions,
+        total_usage: total_usage.clone(),
+        messages: move messages,
+        error: err.clone(),
+    }
+}
+
+priv fn agent_step_request(
+    cfg: PiAgentConfig,
+    messages: [openvein.core.Message],
+    active_tools: [openvein.core.ToolDef],
+    stream: bool,
+) -> openvein.core.CompletionRequest {
+    let req_msgs = Vec.with_capacity<openvein.core.Message>(messages.len)
+    for m in messages { req_msgs.push(m.clone()) }
+    let req_tools = Vec.with_capacity<openvein.core.ToolDef>(active_tools.len)
+    for t in active_tools { req_tools.push(t.clone()) }
+    openvein.core.CompletionRequest {
+        model: cfg.model.clone(),
+        messages: move req_msgs,
+        tools: move req_tools,
+        temperature: cfg.temperature,
+        response_format: cfg.response_format.clone(),
+        max_tokens: cfg.max_response_tokens,
+        stream: stream,
+        session_id: cfg.session_id.clone(),
+        user_tag: cfg.user_tag.clone(),
+    }
+}
+
+priv fn agent_maybe_compact(
+    cfg: PiAgentConfig,
+    mut messages: Vec<openvein.core.Message>,
+    mut compactions: u32,
+) -> bool {
+    if cfg.max_context_tokens == 0u64 || messages.len() <= cfg.keep_recent_messages { return false }
+    if openvein.core.estimate_messages_tokens(messages.view_of()) <= cfg.max_context_tokens { return false }
+    let comp = compact_context(messages.view_of(), cfg.max_context_tokens, cfg.keep_recent_messages)
+    if comp.compacted {
+        messages = move comp.messages
+        compactions += 1u32
+    }
+    comp.compacted
+}
+
+priv struct AgentLoopState {
+    pending: Vec<openvein.core.ToolCall> = []
+    steering: SteeringInbox = SteeringInbox {}
+    trace_step: Option<u64> = .None
+    messages: Vec<openvein.core.Message>
+    total_usage: openvein.core.Usage = openvein.core.Usage {}
+    steps: u32 = 0u32
+    executed: u32 = 0u32
+    rejected: u32 = 0u32
+    compactions: u32 = 0u32
+    invalid_streak: u32 = 0u32
+    last_text: str = ""
+}
+
+/// Builds the result and emits the terminal Completed/Cancelled event.
+priv fn agent_finish(
+    move st: AgentLoopState,
+    stop_reason: AgentStopReason,
+    err: Option<openvein.core.RouterError>,
+    on_event: (AgentEvent) -> bool,
+) -> PiAgentResult {
+    let s = move st
+    let _ = if stop_reason == .Cancelled {
+        on_event(.Cancelled { step: s.steps })
+    } else {
+        on_event(.Completed { stop_reason: stop_reason, final_text: s.last_text.clone() })
+    }
+    let result = agent_build_result(
+        stop_reason, s.last_text, s.steps, s.executed, s.rejected, s.compactions, s.total_usage, move s.messages, err,
+    )
+    result.pending_approvals = move s.pending
+    result.steering_cursor = s.steering.cursor
+    result
+}
+
+/// Forwards stream deltas as events; false means the caller cancelled.
+priv fn agent_forward_chunk(ch: openvein.core.StreamChunk, on_event: (AgentEvent) -> bool) -> bool {
+    if !ch.reasoning_delta.is_empty() && !on_event(.ReasoningDelta { text: ch.reasoning_delta.clone() }) {
+        return false
+    }
+    if !ch.delta_text.is_empty() && !on_event(.TextDelta { text: ch.delta_text.clone() }) {
+        return false
+    }
+    true
+}
+
+priv fn agent_dispatch_step(
+    mut router: openvein.router.Router,
+    req: openvein.core.CompletionRequest,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+    on_event: (AgentEvent) -> bool,
+    mut cancelled: bool,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    openvein.router.Router.complete_with_mock(mut router, req, |ch| {
+        if cancelled { return false }
+        if agent_forward_chunk(ch, on_event) { return true }
+        cancelled = true
+        false
+    }, mock_fn)
+}
+
+/// Applies a step's tool calls; returns the stop reason when the loop must end.
+priv fn agent_apply_tools(
+    mut router: openvein.router.Router,
+    cfg: PiAgentConfig,
+    active_tools: [openvein.core.ToolDef],
+    resp: openvein.core.CompletionResponse,
+    host_handler: (u32, openvein.core.ToolCall) -> Result<str, str>,
+    mut st: AgentLoopState,
+    on_event: (AgentEvent) -> bool,
+) -> Option<AgentStopReason> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if check_budget_ceilings(cfg, st.steps, st.total_usage) is .Some(stop_reason) { return .Some(stop_reason) }
+    st.messages.push(openvein.core.msg_assistant_tools(resp.content, resp.tool_calls))
+    st.pending = approvals_for_step(cfg, active_tools, resp.tool_calls.view_of())
+    if !st.pending.is_empty() { return .Some(.NeedsApproval) }
+    let step = st.steps
+    let (step_valid, cancelled) = agent_process_tool_calls(
+        mut router, cfg, active_tools, resp.tool_calls.view_of(), |call| { host_handler(step, call) }, mut st.messages, mut st.executed, mut st.rejected, on_event, [],
+    )
+    if cancelled { return .Some(.Cancelled) }
+    if step_valid > 0u32 {
+        st.invalid_streak = 0u32
+        return .None
+    }
+    st.invalid_streak += 1u32
+    if st.invalid_streak >= AGENT_MAX_INVALID_TOOL_STREAK { .Some(.InvalidToolLoop) } else { .None }
+}
+
+priv fn agent_before_step(
+    cfg: PiAgentConfig,
+    mut st: AgentLoopState,
+    on_event: (AgentEvent) -> bool,
+) -> Option<(AgentStopReason, Option<openvein.core.RouterError>)> needs { std.sys.Fs } {
+    if check_budget_ceilings(cfg, st.steps, st.total_usage) is .Some(stop_reason) { return .Some((stop_reason, .None)) }
+    if !on_event(.StepStart { step: st.steps + 1u32 }) { return .Some((.Cancelled, .None)) }
+    if agent_steer(mut st) is .Err(reason) {
+        return .Some((.ProviderError, .Some(openvein.core.make_router_err("steering", reason, .Mock, 0u16, false))))
+    }
+    if agent_maybe_compact(cfg, mut st.messages, mut st.compactions) && !on_event(.Compacted { messages: st.messages.len() }) {
+        return .Some((.Cancelled, .None))
+    }
+    .None
+}
+
+/// One model step per iteration until a stop reason is reached.
+priv fn agent_loop_steps(
+    mut router: openvein.router.Router,
+    cfg: PiAgentConfig,
+    active_tools: [openvein.core.ToolDef],
+    host_handler: (u32, openvein.core.ToolCall) -> Result<str, str>,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+    stream: bool,
+    mut st: AgentLoopState,
+    on_event: (AgentEvent) -> bool,
+) -> (AgentStopReason, Option<openvein.core.RouterError>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    loop {
+        if agent_before_step(cfg, mut st, on_event) is .Some(stop) { return stop }
+        st.trace_step = openvein.router.Router.start_span(mut router, "agent.step")
+        let req = agent_step_request(cfg, st.messages.view_of(), active_tools, stream)
+        let cancelled = false
+        let call_res = agent_dispatch_step(mut router, req, mock_fn, on_event, mut cancelled)
+        if cancelled {
+            if call_res is .Ok(partial) { agent_add_usage(mut st.total_usage, partial.usage) }
+            return (.Cancelled, .None)
+        }
+        let resp = match move call_res {
+            .Ok(r) => move r
+            .Err(e) => {
+                return (.ProviderError, .Some(e))
+            }
+        }
+        agent_add_usage(mut st.total_usage, resp.usage)
+        st.steps += 1u32
+        if resp.tool_calls.is_empty() || !resp.content.is_empty() { st.last_text = resp.content.clone() }
+        if !on_event(.StepFinish { step: st.steps, tool_calls: resp.tool_calls.len(), usage: resp.usage.clone() }) {
+            return (.Cancelled, .None)
+        }
+        if resp.tool_calls.is_empty() {
+            st.messages.push(openvein.core.msg_assistant(resp.content))
+            return (.Completed, .None)
+        }
+        if agent_apply_tools(mut router, cfg, active_tools, resp, host_handler, mut st, on_event) is .Some(stop_reason) {
+            return (stop_reason, .None)
+        }
+        openvein.router.Router.end_span(mut router, st.trace_step, true, 0u64)
+        st.trace_step = .None
+    }
+}
+
+priv fn agent_run_loop(
+    mut router: openvein.router.Router,
+    cfg: PiAgentConfig,
+    user_prompt: str,
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+    respond: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+    stream: bool,
+    on_event: (AgentEvent) -> bool,
+) -> PiAgentResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    let root_span = openvein.router.Router.start_span(mut router, "agent.run")
+    let safe_cfg = agent_harden_config(cfg)
+    let active_tools = collect_active_tools(safe_cfg)
+    let sys_prompt = build_system_prompt(safe_cfg, active_tools.view_of())
+    let st = AgentLoopState {
+        messages: agent_start_messages(sys_prompt, safe_cfg.history.view_of(), user_prompt),
+        steering: safe_cfg.steering.clone(),
+    }
+    let (reason, err) = agent_loop_steps(
+        mut router, safe_cfg, active_tools.view_of(), |_step, call| { host_handler(call) }, respond, stream, mut st, on_event,
+    )
+    finish_agent_trace(mut router, st, reason, root_span)
+    agent_finish(move st, reason, err, on_event)
+}
+
+priv fn agent_noop_event(_e: AgentEvent) -> bool {
+    true
+}
+
+priv fn agent_unused_mock(
+    target: openvein.core.RouteTarget,
+    _req: openvein.core.CompletionRequest,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    .Err(openvein.core.make_router_err("mock_unconfigured", "mock not used", target.provider, 0u16, false))
+}
+
+/// Runs the minimalist Pi agent loop using `router` against configured real/local providers.
+pub fn run_agent(
+    mut router: openvein.router.Router,
+    cfg: PiAgentConfig,
+    user_prompt: str,
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+) -> PiAgentResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    agent_run_loop(mut router, cfg, user_prompt, host_handler, agent_unused_mock, false, agent_noop_event)
+}
+
+/// Runs the minimalist Pi agent loop using a deterministic mock provider callback.
+pub fn run_agent_with_mock(
+    mut router: openvein.router.Router,
+    cfg: PiAgentConfig,
+    user_prompt: str,
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> PiAgentResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    agent_run_loop(mut router, cfg, user_prompt, host_handler, mock_fn, false, agent_noop_event)
+}
+
+/// Streaming agent loop: requests stream from the provider and `on_event` sees
+/// StepStart, Compacted, TextDelta/ReasoningDelta, ToolCallStart/ToolCallEnd and
+/// StepFinish per step, then Completed or Cancelled. Returning `false` from
+/// `on_event` stops the run with `AgentStopReason.Cancelled`.
+pub fn run_agent_stream(
+    mut router: openvein.router.Router,
+    cfg: PiAgentConfig,
+    user_prompt: str,
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+    on_event: (AgentEvent) -> bool,
+) -> PiAgentResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    agent_run_loop(mut router, cfg, user_prompt, host_handler, agent_unused_mock, true, on_event)
+}
+
+/// `run_agent_stream` against a deterministic mock provider callback.
+pub fn run_agent_stream_with_mock(
+    mut router: openvein.router.Router,
+    cfg: PiAgentConfig,
+    user_prompt: str,
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+    stream_mock: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+    on_event: (AgentEvent) -> bool,
+) -> PiAgentResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    agent_run_loop(mut router, cfg, user_prompt, host_handler, stream_mock, true, on_event)
+}
+
+
+priv fn finish_agent_trace(
+    mut router: openvein.router.Router,
+    st: AgentLoopState,
+    reason: AgentStopReason,
+    root_span: Option<u64>,
+) needs { std.sys.Clock } {
+    let ok = reason == .Completed || reason == .NeedsApproval
+    openvein.router.Router.end_span(mut router, st.trace_step, ok, 0u64)
+    openvein.router.Router.end_span(mut router, root_span, ok, 0u64)
+}

@@ -1,0 +1,211 @@
+namespace openvein.cli
+
+priv const ROUTE_MAX_TARGETS: u64 = 64u64
+priv const ROUTE_MAX_BENCH_ITERS: u64 = 100_000u64
+
+@derive(std.Json, Eq, Show)
+priv struct RoutePlanJson {
+    ok: bool
+    model: str
+    sort: str
+    targets: u64
+    catalog_overrides: u64
+    order: Vec<str>
+    policy_skipped: u64
+    circuit_skipped: u64
+    served_by: str
+    content: str
+    cost_usd_micros: u64
+    rank_iters: u64
+    rank_total_us: u64
+    rank_mean_us: f64
+    rank_checksum: u64
+}
+
+priv struct RouteOpts {
+    model: str = "auto"
+    catalog_path: str = ""
+    targets: Vec<openvein.core.RouteTarget> = []
+    policy: openvein.core.RoutePolicy = openvein.core.RoutePolicy {}
+    synthetic: u64 = 0u64
+    bench_iters: u64 = 0u64
+    run: bool = false
+}
+
+/// `provider:model`; the model keeps any later colons (e.g. `ollama:llama3.2:3b`).
+priv fn parse_route_target(raw: str) -> Result<openvein.core.RouteTarget, str> {
+    let pos_opt: Option<u64> = try { .Some(raw.find(":")?) } catch { std.NotFound { .. } => .None }
+    let .Some(pos) = pos_opt else { return .Err("invalid --target '${raw}' (expected provider:model)") }
+    let prov = raw[..pos].clone()
+    let model = raw[(pos + 1u64)..].trim().clone()
+    let .Some(provider) = openvein.core.parse_provider_kind(prov) else {
+        return .Err("unknown provider in --target '${raw}'")
+    }
+    if model.is_empty() { return .Err("empty model in --target '${raw}'") }
+    .Ok(openvein.core.RouteTarget { provider: provider, model: move model, max_retries: 0u32 })
+}
+
+/// Deterministic mix of catalog-known cloud and local targets for ranking benchmarks.
+priv fn synthetic_route_targets(n: u64) -> Vec<openvein.core.RouteTarget> {
+    let pool: Vec<(openvein.core.ProviderKind, str)> = [
+        (.OpenAI, "gpt-4o"), (.OpenAI, "gpt-4o-mini"), (.Anthropic, "claude-sonnet-4"),
+        (.Anthropic, "claude-3-5-haiku"), (.Gemini, "gemini-2.0-flash"), (.DeepSeek, "deepseek-chat"),
+        (.Ollama, "llama3.2"), (.Mock, "mock-local"),
+    ]
+    let out = Vec.with_capacity<openvein.core.RouteTarget>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let (p, m) = pool[i % pool.len()]
+        out.push(openvein.core.RouteTarget { provider: p, model: "${m}", max_retries: 0u32 })
+        i += 1u64
+    }
+    out
+}
+
+priv fn route_u64_flag(args: [str], i: u64, flag: str, max_v: u64) -> Result<u64, str> {
+    let raw = next_flag_val(args, i, flag)?
+    let .Some(n) = parse_u64_strict(raw) else { return .Err("invalid ${flag} integer: ${raw}") }
+    if n > max_v { return .Err("${flag} out of range (0..=${max_v}): ${raw}") }
+    .Ok(n)
+}
+
+/// Applies one value flag at `args[i]`; returns how many args it consumed.
+priv fn apply_route_value_flag(mut o: RouteOpts, args: [str], i: u64) -> Result<u64, str> {
+    let a = args[i]
+    match a {
+        "--model" => { o.model = next_flag_val(args, i, a)? }
+        "--catalog" => { o.catalog_path = next_flag_val(args, i, a)? }
+        "--target" => { o.targets.push(parse_route_target(next_flag_val(args, i, a)?)?) }
+        "--max-input" => { o.policy.max_input_micros = route_u64_flag(args, i, a, 1_000_000_000_000u64)? }
+        "--max-output" => { o.policy.max_output_micros = route_u64_flag(args, i, a, 1_000_000_000_000u64)? }
+        "--synthetic" => { o.synthetic = route_u64_flag(args, i, a, ROUTE_MAX_TARGETS)? }
+        "--bench-iters" => { o.bench_iters = route_u64_flag(args, i, a, ROUTE_MAX_BENCH_ITERS)? }
+        _ => return .Err("unknown flag for route: ${a}")
+    }
+    .Ok(2u64)
+}
+
+priv fn apply_route_flag(mut o: RouteOpts, args: [str], i: u64) -> Result<u64, str> {
+    match args[i] {
+        "--zdr" => { o.policy.zdr_only = true }
+        "--local" => { o.policy.local_only = true }
+        "--no-fallbacks" => { o.policy.allow_fallbacks = false }
+        "--run" => { o.run = true }
+        "--json" => {}
+        _ => return apply_route_value_flag(mut o, args, i)
+    }
+    .Ok(1u64)
+}
+
+priv fn parse_route_opts(args: [str]) -> Result<RouteOpts, str> {
+    let o = RouteOpts {}
+    let i: u64 = 0u64
+    while i < args.len {
+        i += apply_route_flag(mut o, args, i)?
+    }
+    for t in synthetic_route_targets(o.synthetic) { o.targets.push(t.clone()) }
+    if o.targets.is_empty() { return .Err("route needs at least one --target provider:model or --synthetic N") }
+    if o.targets.len() > ROUTE_MAX_TARGETS { return .Err("route accepts at most ${ROUTE_MAX_TARGETS} targets") }
+    if o.run {
+        for t in o.targets {
+            if !openvein.core.is_local_provider(t.provider) { return .Err("--run only dispatches local/mock targets ($0 policy)") }
+        }
+    }
+    .Ok(o)
+}
+
+priv fn route_target_label(t: openvein.core.RouteTarget) -> str {
+    "${openvein.core.provider_name(t.provider)}:${t.model}"
+}
+
+/// Times `iters` rankings; the checksum consumes every result so none is optimized away.
+priv fn bench_route_rank(r: openvein.router.Router, req: openvein.core.CompletionRequest, policy: openvein.core.RoutePolicy, iters: u64) -> (u64, u64)
+    needs { std.sys.Clock }
+{
+    let t0 = std.sys.Clock.now()
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < iters {
+        let sel = openvein.router.Router.select_ordered_targets(r, req, policy)
+        sum = std.u64.saturating_add(sum, sel.order.len() + sel.policy_skipped + (sel.order.get_cloned(0u64) ?? 0u64))
+        i += 1u64
+    }
+    (elapsed_us_since(t0), sum)
+}
+
+priv fn route_plan_json(o: RouteOpts, r: openvein.router.Router, sel: openvein.router.RouteSelection, policy: openvein.core.RoutePolicy, base: str) -> RoutePlanJson {
+    let order = Vec.with_capacity<str>(sel.order.len())
+    for idx in sel.order { order.push(route_target_label(r.config.targets[idx])) }
+    RoutePlanJson {
+        ok: true,
+        model: base.clone(),
+        sort: openvein.core.route_sort_name(policy.sort),
+        targets: o.targets.len(),
+        catalog_overrides: r.config.catalog_overrides.len(),
+        order: move order,
+        policy_skipped: sel.policy_skipped,
+        circuit_skipped: sel.circuit_skipped,
+        served_by: "",
+        content: "",
+        cost_usd_micros: 0u64,
+        rank_iters: 0u64,
+        rank_total_us: 0u64,
+        rank_mean_us: 0.0,
+        rank_checksum: 0u64,
+    }
+}
+
+priv fn route_router(o: RouteOpts) -> Result<openvein.router.Router, str> needs { std.sys.Fs } {
+    let overrides = openvein.router.load_catalog_overrides(o.catalog_path)?
+    .Ok(openvein.router.Router.new(openvein.router.RouterConfig {
+        targets: o.targets.clone(),
+        route_policy: o.policy.clone(),
+        catalog_overrides: move overrides,
+        retry_sleep_enabled: false,
+    }))
+}
+
+/// `openvein route`: plans (and with `--run`, dispatches to local/mock targets) a
+/// policy-routed request, optionally timing the ranking step.
+priv fn cmd_route(args: [str]) -> (i32, str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let o = match parse_route_opts(args) {
+        .Ok(v) => v
+        .Err(msg) => return cli_err(2i32, "invalid_args", msg)
+    }
+    let r = match route_router(o) {
+        .Ok(v) => v
+        .Err(msg) => return cli_err(2i32, "invalid_catalog", msg)
+    }
+    let policy = openvein.router.effective_route_policy(o.policy, o.model)
+    let base = openvein.core.parse_route_suffix(o.model).base_model
+    let req = openvein.core.CompletionRequest { model: base.clone(), messages: [openvein.core.msg_user("route plan probe")] }
+    let sel = openvein.router.Router.select_ordered_targets(r, req, policy)
+    let plan = route_plan_json(o, r, sel, policy, base)
+    if o.bench_iters > 0u64 {
+        plan.rank_iters = o.bench_iters
+        let (us, sum) = bench_route_rank(r, req, policy, o.bench_iters)
+        plan.rank_total_us = us
+        plan.rank_checksum = sum
+        plan.rank_mean_us = mean_us(plan.rank_total_us, o.bench_iters)
+    }
+    if o.run { return route_dispatch(mut r, o.model, move plan) }
+    if sel.order.is_empty() { return cli_err(3i32, "no_eligible_targets", "route policy rejected every target") }
+    (0i32, std.json.encode(plan))
+}
+
+priv fn route_dispatch(mut r: openvein.router.Router, model: str, move plan: RoutePlanJson) -> (i32, str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let req = openvein.core.CompletionRequest { model: model.clone(), messages: [openvein.core.msg_user("route plan probe")] }
+    match openvein.router.Router.complete_with_mock(mut r, req, cli_noop_chunk, openvein.router.deterministic_mock_reply) {
+        .Ok(resp) => {
+            plan.served_by = "${openvein.core.provider_name(resp.provider)}:${resp.model}"
+            plan.content = resp.content.clone()
+            plan.cost_usd_micros = resp.usage.cost_usd_micros
+            (0i32, std.json.encode(plan))
+        }
+        .Err(e) => cli_err(3i32, e.code, e.message)
+    }
+}

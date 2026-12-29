@@ -1,0 +1,164 @@
+namespace openvein.core
+
+// ---------------------------------------------------------------------------
+// Model Catalog Types, Route Policy & OpenRouter-style Model Suffixes (caps: [])
+// Prices are USD micro-dollars per 1M tokens (1 USD = 1_000_000 micros).
+// ---------------------------------------------------------------------------
+
+/// One catalog row. `context_window == 0` means unknown; capability flags are
+/// `false` when unknown. `model_prefix` matches case-insensitively, longest wins.
+@derive(Eq, Show)
+pub struct ModelSpec {
+    pub provider: ProviderKind
+    pub model_prefix: str
+    pub context_window: u64 = 0u64
+    pub supports_tools: bool = false
+    pub supports_vision: bool = false
+    pub supports_json_schema: bool = false
+    pub zdr_certified: bool = false
+    pub input_per_1m_micros: u64 = 0u64
+    pub output_per_1m_micros: u64 = 0u64
+    pub cache_read_per_1m_micros: u64 = 0u64
+    pub cache_write_per_1m_micros: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum RouteSort {
+    Order,
+    CostFloor,
+    ThroughputNitro,
+    LatencyFast,
+}
+
+/// Routing constraints. `max_*_micros == 0` disables that price cap.
+@derive(Eq, Show)
+pub struct RoutePolicy {
+    pub sort: RouteSort = .Order
+    pub zdr_only: bool = false
+    pub local_only: bool = false
+    pub max_input_micros: u64 = 0u64
+    pub max_output_micros: u64 = 0u64
+    pub allow_fallbacks: bool = true
+    pub ignore_providers: Vec<ProviderKind> = []
+}
+
+/// Result of stripping trailing route suffixes (`:floor`, `:nitro`, `:fast`, `:local`).
+@derive(Eq, Show)
+pub struct ModelRouteSuffix {
+    pub base_model: str
+    pub sort: RouteSort = .Order
+    pub has_sort: bool = false
+    pub local_only: bool = false
+}
+
+pub const ROUTE_SUFFIX_MAX: u64 = 4u64
+
+pub fn route_sort_name(s: RouteSort) -> str {
+    match s {
+        .Order => "order"
+        .CostFloor => "floor"
+        .ThroughputNitro => "nitro"
+        .LatencyFast => "fast"
+    }
+}
+
+priv fn suffix_sort(tail: str) -> Option<RouteSort> {
+    match tail {
+        "floor" => .Some(.CostFloor)
+        "nitro" => .Some(.ThroughputNitro)
+        "fast" => .Some(.LatencyFast)
+        _ => .None
+    }
+}
+
+priv fn last_colon(s: str) -> Option<u64> {
+    let bs: [u8] = s
+    let i = bs.len
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == ':' { return .Some(i) }
+    }
+    .None
+}
+
+/// Cheap byte check: true when `model` ends in a known route suffix.
+pub fn has_route_suffix(model: str) -> bool {
+    let m = model.trim()
+    m.ends_with(":floor") || m.ends_with(":nitro") || m.ends_with(":fast") || m.ends_with(":local")
+}
+
+/// Strips up to `ROUTE_SUFFIX_MAX` known trailing suffixes. Unknown suffixes such
+/// as Ollama tags (`llama3.2:3b`) are kept in `base_model`. The last sort suffix wins.
+/// Matching is case-sensitive (lower-case only), like `has_route_suffix`.
+pub fn parse_route_suffix(model: str) -> ModelRouteSuffix {
+    let out = ModelRouteSuffix { base_model: model.trim().clone() }
+    let n: u64 = 0u64
+    while n < ROUTE_SUFFIX_MAX {
+        let .Some(pos) = last_colon(out.base_model) else { break }
+        let tail = out.base_model[(pos + 1u64)..].clone()
+        if tail == "local" {
+            out.local_only = true
+        } else if suffix_sort(tail) is .Some(s) {
+            if !out.has_sort {
+                out.sort = s
+                out.has_sort = true
+            }
+        } else {
+            break
+        }
+        out.base_model = out.base_model[0u64..pos].clone()
+        n += 1u64
+    }
+    out
+}
+
+/// Applies a parsed suffix on top of a base policy (suffix sort overrides; `:local` adds).
+pub fn apply_route_suffix(policy: RoutePolicy, sfx: ModelRouteSuffix) -> RoutePolicy {
+    let out = policy.clone()
+    if sfx.has_sort { out.sort = sfx.sort }
+    if sfx.local_only { out.local_only = true }
+    out
+}
+
+/// True when the policy can change target order or eligibility.
+pub fn route_policy_is_active(p: RoutePolicy) -> bool {
+    !(p.sort is .Order) || p.zdr_only || p.local_only || p.max_input_micros > 0u64
+        || p.max_output_micros > 0u64 || !p.allow_fallbacks || !p.ignore_providers.is_empty()
+}
+
+/// Exact `floor(tokens * per_1m / 1M)` without intermediate overflow; saturates at u64::MAX.
+pub fn per_million_cost(tokens: u64, per_1m: u64) -> u64 {
+    let whole = std.u64.saturating_mul(tokens / 1_000_000u64, per_1m)
+    let part = tokens % 1_000_000u64
+    let rem = part * (per_1m / 1_000_000u64) + part * (per_1m % 1_000_000u64) / 1_000_000u64
+    std.u64.saturating_add(whole, rem)
+}
+
+/// Uncached input tokens. Anthropic reports `input_tokens` excluding cache reads
+/// and cache writes; OpenAI-style providers include cached tokens in the total.
+pub fn uncached_input_tokens(provider: ProviderKind, usage: Usage) -> u64 {
+    if provider == .Anthropic { return usage.input_tokens }
+    let cached = std.u64.saturating_add(usage.cached_tokens, usage.cache_write_tokens)
+    std.u64.saturating_sub(usage.input_tokens, cached)
+}
+
+/// Cost in micros for `usage` under `spec`, including cache read and cache write (creation) tokens.
+pub fn compute_spec_cost_micros(usage: Usage, spec: ModelSpec) -> u64 {
+    let base_in = uncached_input_tokens(spec.provider, usage)
+    let c_in = per_million_cost(base_in, spec.input_per_1m_micros)
+    let c_read = per_million_cost(usage.cached_tokens, spec.cache_read_per_1m_micros)
+    let c_write = per_million_cost(usage.cache_write_tokens, spec.cache_write_per_1m_micros)
+    let c_out = per_million_cost(usage.output_tokens, spec.output_per_1m_micros)
+    std.u64.saturating_add(std.u64.saturating_add(c_in, c_read), std.u64.saturating_add(c_write, c_out))
+}
+
+/// Projects a catalog row onto the legacy `ModelPrice` shape.
+pub fn model_spec_price(spec: ModelSpec) -> ModelPrice {
+    ModelPrice {
+        provider: spec.provider,
+        model_prefix: spec.model_prefix.clone(),
+        input_per_1m_micros: spec.input_per_1m_micros,
+        output_per_1m_micros: spec.output_per_1m_micros,
+        cached_per_1m_micros: spec.cache_read_per_1m_micros,
+    }
+}

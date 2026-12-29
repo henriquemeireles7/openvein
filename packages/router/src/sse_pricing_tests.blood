@@ -1,0 +1,297 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Tests for Pricing Table, Metering, and SSE / NDJSON Stream Parsers
+// ---------------------------------------------------------------------------
+
+test "pricing default table longest prefix match and case insensitivity" {
+    let empty: Vec<openvein.core.ModelPrice> = []
+
+    // Longest prefix wins: gpt-4o-mini beats gpt-4o
+    let mini = lookup_model_price(.OpenAI, "GPT-4O-MINI-2024-07-18", empty.view_of())
+    assert mini.is_some()
+    if mini is .Some(p) {
+        assert p.model_prefix == "gpt-4o-mini"
+        assert p.input_per_1m_micros == 150_000u64
+        assert p.output_per_1m_micros == 600_000u64
+        assert p.cached_per_1m_micros == 75_000u64
+    }
+
+    let full = lookup_model_price(.OpenAI, "gpt-4o-2024-11-20", empty.view_of())
+    assert full.is_some()
+    if full is .Some(p) {
+        assert p.model_prefix == "gpt-4o"
+        assert p.input_per_1m_micros == 2_500_000u64
+    }
+
+    let g41m = lookup_model_price(.OpenAI, "gpt-4.1-mini-preview", empty.view_of())
+    assert g41m.is_some()
+    if g41m is .Some(p) {
+        assert p.model_prefix == "gpt-4.1-mini"
+        assert p.input_per_1m_micros == 400_000u64
+    }
+
+    let claude = lookup_model_price(.Anthropic, "claude-sonnet-4-20250514", empty.view_of())
+    assert claude.is_some()
+    if claude is .Some(p) {
+        assert p.output_per_1m_micros == 15_000_000u64
+        assert p.cached_per_1m_micros == 300_000u64
+    }
+
+    let gem = lookup_model_price(.Gemini, "gemini-2.5-pro-exp", empty.view_of())
+    assert gem.is_some()
+    if gem is .Some(p) {
+        assert p.cached_per_1m_micros == 312_500u64
+    }
+
+    let ds = lookup_model_price(.DeepSeek, "deepseek-reasoner", empty.view_of())
+    assert ds.is_some()
+    if ds is .Some(p) {
+        assert p.output_per_1m_micros == 2_190_000u64
+    }
+
+    // OpenRouter wildcard fallback
+    let or_price = lookup_model_price(.OpenRouter, "any-vendor/any-model", empty.view_of())
+    assert or_price.is_some()
+    if or_price is .Some(p) {
+        assert p.input_per_1m_micros == 1_000_000u64
+        assert p.output_per_1m_micros == 3_000_000u64
+    }
+
+    // Unknown OpenAI model returns None
+    assert lookup_model_price(.OpenAI, "unknown-model-x", empty.view_of()).is_none()
+}
+
+test "pricing custom override local zero cost and cached token metering" {
+    let empty: Vec<openvein.core.ModelPrice> = []
+    let usage = openvein.core.Usage {
+        input_tokens: 1_000_000u64,
+        output_tokens: 500_000u64,
+        cached_tokens: 200_000u64,
+    }
+
+    // Cached discount on gpt-4o-mini: (800k * 150k + 200k * 75k + 500k * 600k) / 1M = 435_000
+    let metered = meter_usage(.OpenAI, "gpt-4o-mini", usage, empty.view_of())
+    assert metered.cost_usd_micros == 435_000u64
+
+    // Local providers always meter at $0
+    assert meter_usage(.Ollama, "llama3.2", usage, empty.view_of()).cost_usd_micros == 0u64
+    assert meter_usage(.LlamaCpp, "qwen-7b", usage, empty.view_of()).cost_usd_micros == 0u64
+    assert meter_usage(.Mock, "mock-model", usage, empty.view_of()).cost_usd_micros == 0u64
+
+    // Custom price overrides default table immediately
+    let custom: Vec<openvein.core.ModelPrice> = [
+        openvein.core.ModelPrice {
+            provider: .OpenAI,
+            model_prefix: "gpt-4o",
+            input_per_1m_micros: 500_000u64,
+            output_per_1m_micros: 1_000_000u64,
+            cached_per_1m_micros: 100_000u64,
+        },
+    ]
+    // Even for gpt-4o-mini, custom match on "gpt-4o" wins immediately over defaults
+    // (800k * 500k + 200k * 100k + 500k * 1M) / 1M = 400k + 20k + 500k = 920_000
+    let overridden = meter_usage(.OpenAI, "gpt-4o-mini", usage, custom.view_of())
+    assert overridden.cost_usd_micros == 920_000u64
+
+    // Preserves pre-existing cost when no price matches
+    let pre = openvein.core.Usage {
+        input_tokens: 100u64,
+        output_tokens: 50u64,
+        cost_usd_micros: 777u64,
+    }
+    let kept = meter_usage(.OpenAI, "unlisted-model", pre, empty.view_of())
+    assert kept.cost_usd_micros == 777u64
+}
+
+test "openai sse stream with reasoning multi-chunk tool_calls usage and DONE" {
+    let lines: Vec<str> = [
+        ": keep-alive comment",
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null}}]}",
+        "",
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think \"}}]}",
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"deep\"}}]}",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Checking \"}}]}",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"weather.\"}}]}",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\"}}]}}]}",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"arguments\":\"{\\\"tz\\\":\\\"UTC\\\"}\"}}]}}]}",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"NYC\\\"}\"}}]}}]}",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":45,\"prompt_tokens_details\":{\"cached_tokens\":30}}}",
+        "data: [DONE]",
+        "",
+    ]
+    let raw = std.text.join(lines, "\n")
+
+    let seen: u64 = 0u64
+    let res = parse_stream_body(.OpenAI, "gpt-4o-mini", raw, { _ch =>
+        seen += 1u64
+        true
+    })
+    assert res.is_ok()
+    if res is .Ok(resp) {
+        assert resp.provider == .OpenAI
+        assert resp.model == "gpt-4o-mini"
+        assert resp.reasoning == "think deep"
+        assert resp.content == "Checking weather."
+        assert resp.finish_reason == .ToolCalls
+        assert resp.tool_calls.len() == 2u64
+        assert resp.tool_calls[0u64].id == "call_1"
+        assert resp.tool_calls[0u64].name == "get_weather"
+        assert resp.tool_calls[0u64].arguments_json == "{\"city\":\"NYC\"}"
+        assert resp.tool_calls[1u64].id == "call_2"
+        assert resp.tool_calls[1u64].name == "get_time"
+        assert resp.tool_calls[1u64].arguments_json == "{\"tz\":\"UTC\"}"
+        assert resp.usage.input_tokens == 120u64
+        assert resp.usage.output_tokens == 45u64
+        assert resp.usage.cached_tokens == 30u64
+    }
+    assert seen == 10u64
+}
+
+test "anthropic multi-event sse with thinking text and tool_use input_json_delta" {
+    let lines: Vec<str> = [
+        "event: message_start",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":200,\"cache_read_input_tokens\":50,\"output_tokens\":0}}}",
+        "",
+        "event: content_block_start",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        "",
+        "event: content_block_delta",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan\"}}",
+        "",
+        "event: content_block_delta",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Running tool.\"}}",
+        "",
+        "event: content_block_start",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"lookup\",\"input\":{}}}",
+        "",
+        "event: content_block_delta",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"q\\\":\"}}",
+        "",
+        "event: content_block_delta",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"blood\\\"}\"}}",
+        "",
+        "event: content_block_stop",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}",
+        "",
+        "event: message_delta",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":64}}",
+        "",
+        "event: message_stop",
+        "data: {\"type\":\"message_stop\"}",
+        "",
+    ]
+    let raw = std.text.join(lines, "\n")
+
+    let res = parse_stream_body(.Anthropic, "claude-sonnet-4", raw, { _ch => true })
+    assert res.is_ok()
+    if res is .Ok(resp) {
+        assert resp.provider == .Anthropic
+        assert resp.reasoning == "plan"
+        assert resp.content == "Running tool."
+        assert resp.finish_reason == .ToolCalls
+        assert resp.tool_calls.len() == 1u64
+        assert resp.tool_calls[0u64].id == "toolu_1"
+        assert resp.tool_calls[0u64].name == "lookup"
+        assert resp.tool_calls[0u64].arguments_json == "{\"q\":\"blood\"}"
+        assert resp.usage.input_tokens == 200u64
+        assert resp.usage.cached_tokens == 50u64
+        assert resp.usage.output_tokens == 64u64
+    }
+}
+
+test "gemini sse with functionCall thought and usageMetadata" {
+    let lines: Vec<str> = [
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"hmm\"},{\"text\":\"Hi \"}]}}]}",
+        "",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"there\"},{\"functionCall\":{\"name\":\"search\",\"args\":{\"k\":\"v\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":40,\"candidatesTokenCount\":12,\"cachedContentTokenCount\":10}}",
+        "",
+    ]
+    let raw = std.text.join(lines, "\r\n")
+
+    let res = parse_stream_body(.Gemini, "gemini-2.5-flash", raw, { _ch => true })
+    assert res.is_ok()
+    if res is .Ok(resp) {
+        assert resp.reasoning == "hmm"
+        assert resp.content == "Hi there"
+        assert resp.finish_reason == .ToolCalls
+        assert resp.tool_calls.len() == 1u64
+        assert resp.tool_calls[0u64].name == "search"
+        assert resp.tool_calls[0u64].arguments_json == "{\"k\":\"v\"}"
+        assert resp.usage.input_tokens == 40u64
+        assert resp.usage.output_tokens == 12u64
+        assert resp.usage.cached_tokens == 10u64
+    }
+}
+
+test "ollama ndjson stream with tool_calls and token counts" {
+    let lines: Vec<str> = [
+        "{\"model\":\"llama3.2\",\"message\":{\"role\":\"assistant\",\"content\":\"Hello \"},\"done\":false}",
+        "{\"model\":\"llama3.2\",\"message\":{\"role\":\"assistant\",\"content\":\"world\",\"tool_calls\":[{\"id\":\"tc_1\",\"function\":{\"name\":\"ping\",\"arguments\":{\"host\":\"localhost\"}}}]},\"done\":false}",
+        "{\"model\":\"llama3.2\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":33,\"eval_count\":19}",
+    ]
+    let raw = std.text.join(lines, "\n")
+
+    let res = parse_stream_body(.Ollama, "llama3.2", raw, { _ch => true })
+    assert res.is_ok()
+    if res is .Ok(resp) {
+        assert resp.provider == .Ollama
+        assert resp.content == "Hello world"
+        assert resp.finish_reason == .ToolCalls
+        assert resp.tool_calls.len() == 1u64
+        assert resp.tool_calls[0u64].id == "tc_1"
+        assert resp.tool_calls[0u64].name == "ping"
+        assert resp.tool_calls[0u64].arguments_json == "{\"host\":\"localhost\"}"
+        assert resp.usage.input_tokens == 33u64
+        assert resp.usage.output_tokens == 19u64
+    }
+}
+
+test "stream early-stop callback halts parsing immediately" {
+    let lines: Vec<str> = [
+        "data: {\"choices\":[{\"delta\":{\"content\":\"one \"}}]}",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"two \"}}]}",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"three\"}}]}",
+        "data: [DONE]",
+    ]
+    let raw = std.text.join(lines, "\n")
+
+    let count: u64 = 0u64
+    let res = parse_stream_body(.OpenAI, "gpt-4o", raw, { _ch =>
+        count += 1u64
+        count < 2u64
+    })
+    assert res.is_ok()
+    assert count == 2u64
+    if res is .Ok(resp) {
+        assert resp.content == "one two "
+    }
+}
+
+test "malformed json resilience across all parsers" {
+    assert parse_sse_line_openai("not-json").is_err()
+    assert parse_sse_line_openai("[1,2,3]").is_err()
+    assert parse_sse_line_openai("{\"choices\":[{\"delta\":{\"content\":null}}]}").is_ok()
+
+    assert parse_sse_event_anthropic("content_block_delta", "{broken").is_err()
+    assert parse_sse_event_anthropic("error", "{\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}").is_err()
+    assert parse_sse_event_anthropic("ping", "{\"type\":\"ping\"}") == .Ok(.None)
+
+    assert parse_sse_line_gemini("{{{").is_err()
+    assert parse_ndjson_line_ollama("bad ndjson").is_err()
+
+    let bad_sse = "data: {truncated\n\n"
+    let r1 = parse_stream_body(.OpenAI, "gpt-4o", bad_sse, { _ch => true })
+    assert r1.is_err()
+    if r1 is .Err(e) {
+        assert e.code == "stream_parse_error"
+    }
+
+    let bad_ndjson = "{not-valid}\n"
+    let r2 = parse_stream_body(.Ollama, "llama3.2", bad_ndjson, { _ch => true })
+    assert r2.is_err()
+    if r2 is .Err(e) {
+        assert e.code == "stream_parse_error"
+    }
+}

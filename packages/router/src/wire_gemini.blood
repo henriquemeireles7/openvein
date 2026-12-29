@@ -1,0 +1,295 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Google Gemini GenerateContent Wire Adapter
+// API key is ALWAYS placed in x-goog-api-key header, NEVER in URL query params
+// ---------------------------------------------------------------------------
+
+priv const GEMINI_MAX_MODEL_ID_BYTES: u64 = 128u64
+
+@inline
+priv fn gemini_is_model_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.' || b == '_' || b == '-'
+}
+
+/// Strictly validates a Gemini model identifier (`1..=128` ASCII bytes in `[a-zA-Z0-9._-]`,
+/// rejecting path traversal `..`, leading `.`, `/`, `?`, `#`, `@`, whitespace, and control chars).
+pub fn validate_gemini_model_id(model: str) -> Result<str, str> {
+    let bs: [u8] = model
+    if bs.len == 0u64 || bs.len > GEMINI_MAX_MODEL_ID_BYTES {
+        return .Err("Gemini model id must be 1..=128 bytes")
+    }
+    if bs[0u64] == '.' {
+        return .Err("Gemini model id must not start with '.'")
+    }
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if !gemini_is_model_byte(b) {
+            return .Err("Gemini model id contains forbidden URL character")
+        }
+        if b == '.' && i > 0u64 && bs[i - 1u64] == '.' {
+            return .Err("Gemini model id must not contain '..'")
+        }
+        i += 1u64
+    }
+    .Ok(model.clone())
+}
+
+priv fn build_gemini_headers(api_key: str) -> Vec<bloodkit.http.HttpHeader> {
+    let headers: Vec<bloodkit.http.HttpHeader> = [wire_header("Content-Type", "application/json")]
+    let clean_key = wire_strip_header_ctl(api_key.trim())
+    if !clean_key.is_empty() {
+        headers.push(wire_header("x-goog-api-key", clean_key))
+    }
+    headers
+}
+
+priv fn write_gemini_assistant_parts(mut w: std.json.Writer, m: openvein.core.Message) {
+    w.key("parts")
+    w.begin_array()
+    if !m.content.is_empty() || m.tool_calls.is_empty() {
+        w.begin_object()
+        w.field_str("text", m.content)
+        w.end_object()
+    }
+    for tc in m.tool_calls {
+        w.begin_object()
+        w.key("functionCall")
+        w.begin_object()
+        w.field_str("name", tc.name)
+        write_raw_object_field(mut w, "args", tc.arguments_json)
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_gemini_tool_response(mut w: std.json.Writer, m: openvein.core.Message) {
+    w.begin_object()
+    w.field_str("role", "user")
+    w.key("parts")
+    w.begin_array()
+    w.begin_object()
+    w.key("functionResponse")
+    w.begin_object()
+    w.field_str("name", m.name)
+    w.key("response")
+    w.begin_object()
+    w.field_str("content", m.content)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_gemini_content(mut w: std.json.Writer, m: openvein.core.Message) {
+    match m.role {
+        .System => ()
+        .User => {
+            w.begin_object()
+            w.field_str("role", "user")
+            write_gemini_user_parts(mut w, m)
+            w.end_object()
+        }
+        .Assistant => {
+            w.begin_object()
+            w.field_str("role", "model")
+            write_gemini_assistant_parts(mut w, m)
+            w.end_object()
+        }
+        .Tool => write_gemini_tool_response(mut w, m)
+    }
+}
+
+priv fn write_gemini_tools(mut w: std.json.Writer, tools: [openvein.core.ToolDef]) {
+    w.key("tools")
+    w.begin_array()
+    w.begin_object()
+    w.key("functionDeclarations")
+    w.begin_array()
+    for t in tools {
+        w.begin_object()
+        w.field_str("name", t.name)
+        w.field_str("description", t.description)
+        write_raw_schema_field(mut w, "parameters", t.parameters_schema_json)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_array()
+}
+
+priv fn write_gemini_generation_config(mut w: std.json.Writer, req: openvein.core.CompletionRequest) {
+    w.key("generationConfig")
+    w.begin_object()
+    w.field_f64("temperature", wire_safe_f64(req.temperature))
+    w.field_i64("maxOutputTokens", req.max_tokens.to_i64())
+    match req.response_format {
+        .Text => ()
+        .JsonObject => w.field_str("responseMimeType", "application/json")
+        .JsonSchema { name: _, schema_json, strict: _ } => {
+            w.field_str("responseMimeType", "application/json")
+            write_raw_schema_field(mut w, "responseSchema", schema_json)
+        }
+    }
+    write_gemini_config_extras(mut w, req)
+    w.end_object()
+}
+
+pub fn build_gemini_plan(
+    target: openvein.core.RouteTarget,
+    req: openvein.core.CompletionRequest,
+    api_key: str,
+) -> ProviderHttpPlan {
+    let base = resolve_base_url(target)
+    let raw_model = resolve_model(target, req)
+    let model = match validate_gemini_model_id(raw_model) {
+        .Ok(safe_m) => safe_m
+        .Err(_) => "invalid-model"
+    }
+    let url = if req.stream {
+        "${base}/models/${model}:streamGenerateContent?alt=sse"
+    } else {
+        "${base}/models/${model}:generateContent"
+    }
+    let headers = build_gemini_headers(api_key)
+    let system_prompt = join_system_messages(req.messages.view_of())
+
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    if !system_prompt.is_empty() {
+        w.key("systemInstruction")
+        w.begin_object()
+        w.key("parts")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("text", system_prompt)
+        w.end_object()
+        w.end_array()
+        w.end_object()
+    }
+    w.key("contents")
+    w.begin_array()
+    for m in req.messages {
+        write_gemini_content(mut w, m)
+    }
+    w.end_array()
+    if !req.tools.is_empty() {
+        write_gemini_tools(mut w, req.tools.view_of())
+    }
+    write_gemini_tool_config(mut w, req)
+    write_gemini_generation_config(mut w, req)
+    w.end_object()
+
+    ProviderHttpPlan {
+        url: url,
+        headers: headers,
+        body_json: w.finish(),
+        is_local: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gemini Response Decoding
+// ---------------------------------------------------------------------------
+
+priv fn map_gemini_finish_reason(raw: str, has_tools: bool) -> openvein.core.FinishReason {
+    match raw {
+        "MAX_TOKENS" => .Length
+        "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" => .ContentFilter
+        "STOP" => if has_tools { .ToolCalls } else { .Stop }
+        _ => if has_tools { .ToolCalls } else { .Stop }
+    }
+}
+
+priv fn parse_gemini_part(
+    part: std.json.Cursor,
+    mut text_buf: std.bytes.Bytes,
+    mut think_buf: std.bytes.Bytes,
+    mut tool_calls: Vec<openvein.core.ToolCall>,
+) {
+    let txt = cursor_str_or(part, "text", "")
+    if !txt.is_empty() {
+        if cursor_bool_or(part, "thought", false) {
+            think_buf.push_str(txt)
+        } else {
+            text_buf.push_str(txt)
+        }
+    }
+    if cursor_field_opt(part, "functionCall") is .Some(fc) {
+        let name = cursor_str_or(fc, "name", "")
+        let id_raw = cursor_str_or(fc, "id", "")
+        let id = if id_raw.is_empty() { "call_${tool_calls.len()}" } else { id_raw }
+        let args = match cursor_field_opt(fc, "args") {
+            .Some(ac) => cursor_args_json(ac)
+            .None => "{}"
+        }
+        if !name.is_empty() {
+            tool_calls.push(openvein.core.ToolCall { id: id, name: name, arguments_json: args })
+        }
+    }
+}
+
+priv fn parse_gemini_usage(root: std.json.Cursor) -> openvein.core.Usage {
+    let .Some(u) = cursor_field_opt(root, "usageMetadata") else { return openvein.core.Usage {} }
+    openvein.core.Usage {
+        input_tokens: cursor_u64_or(u, "promptTokenCount", 0u64),
+        output_tokens: cursor_u64_or(u, "candidatesTokenCount", 0u64),
+        cached_tokens: cursor_u64_or(u, "cachedContentTokenCount", 0u64),
+    }
+}
+
+pub fn parse_gemini_response(
+    model: str,
+    status: u16,
+    body: str,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    if status < 200u16 || status >= 300u16 {
+        return .Err(wire_http_error(.Gemini, status, body))
+    }
+    let root = parse_json_object_root(.Gemini, status, body)?
+    let resp_model = cursor_str_or(root, "modelVersion", model)
+    let final_model = if resp_model.is_empty() { model.clone() } else { resp_model }
+
+    let .Some(cands_cur) = cursor_field_opt(root, "candidates") else {
+        return .Err(wire_parse_error(.Gemini, status, "Gemini response missing candidates[0]"))
+    }
+    let cands_arr = cands_cur
+    let cand0_opt = try { cands_arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+    let .Some(cand0) = cand0_opt else {
+        return .Err(wire_parse_error(.Gemini, status, "Gemini response missing candidates[0]"))
+    }
+    let text_buf = std.bytes.Bytes.new()
+    let think_buf = std.bytes.Bytes.new()
+    let tool_calls: Vec<openvein.core.ToolCall> = []
+    if cursor_field_opt(cand0, "content") is .Some(content_cur) {
+        if cursor_field_opt(content_cur, "parts") is .Some(parts_cur) {
+            let arr = parts_cur
+            loop {
+                let next = try { arr.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(part) = next else { break }
+                parse_gemini_part(part, mut text_buf, mut think_buf, mut tool_calls)
+            }
+        }
+    }
+
+    let finish_raw = cursor_str_or(cand0, "finishReason", "STOP")
+    let finish_reason = map_gemini_finish_reason(finish_raw, !tool_calls.is_empty())
+    let usage = parse_gemini_usage(root)
+
+    .Ok(openvein.core.CompletionResponse {
+        provider: .Gemini,
+        model: final_model,
+        content: std.bytes.Bytes.into_str_lossy(move text_buf),
+        reasoning: std.bytes.Bytes.into_str_lossy(move think_buf),
+        tool_calls: tool_calls,
+        finish_reason: finish_reason,
+        usage: usage,
+        raw_status: status,
+    })
+}

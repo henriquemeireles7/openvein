@@ -1,0 +1,220 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// End-to-End Router Tests: Fallback, Circuit Breaker, Structured JSON & Live HTTP
+// ---------------------------------------------------------------------------
+
+priv fn mock_fallback_handler(
+    target: openvein.core.RouteTarget,
+    _req: openvein.core.CompletionRequest,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    if target.model == "primary-503" {
+        return .Err(openvein.core.make_router_err("rate_limited", "upstream 503", .Mock, 503u16, true))
+    }
+    if target.model == "bad-json" {
+        return .Ok(openvein.core.CompletionResponse {
+            provider: .Mock,
+            model: "bad-json",
+            content: "not valid json at all",
+        })
+    }
+    .Ok(openvein.core.CompletionResponse {
+        provider: .OpenAI,
+        model: "gpt-4o-mini",
+        content: "```json\n{\"summary\":\"ok\",\"score\":9}\n```",
+        usage: openvein.core.Usage {
+            input_tokens: 1000u64,
+            output_tokens: 500u64,
+            cached_tokens: 200u64,
+        },
+        raw_status: 200u16,
+    })
+}
+
+priv fn accept_all_chunks(_c: openvein.core.StreamChunk) -> bool {
+    true
+}
+
+test "router: fallback routing, circuit breaker opening, structured JSON validation and metering" {
+    provide { std.sys.Host } {
+        let cfg = RouterConfig {
+            targets: [
+                openvein.core.RouteTarget {
+                    provider: .Mock,
+                    model: "primary-503",
+                    max_retries: 1u32,
+                },
+                openvein.core.RouteTarget {
+                    provider: .Mock,
+                    model: "backup-ok",
+                    max_retries: 0u32,
+                },
+            ],
+            circuit_failure_threshold: 2u32,
+            circuit_recovery_ms: 60_000i64,
+            retry_sleep_enabled: false,
+        }
+        let router = Router.new(cfg)
+        let req = openvein.core.CompletionRequest {
+            model: "auto",
+            messages: [openvein.core.msg_user("summarize")],
+            response_format: .JsonSchema {
+                name: "summary_out",
+                schema_json: "{\"type\":\"object\",\"required\":[\"summary\",\"score\"],\"properties\":{\"summary\":{\"type\":\"string\"},\"score\":{\"type\":\"integer\"}}}",
+                strict: true,
+            },
+            session_id: "sess-router-1",
+            user_tag: "tenant-a",
+        }
+        let res = Router.complete_with_mock(mut router, req, accept_all_chunks, mock_fallback_handler)
+        let .Ok(resp) = res else { assert false; return }
+        assert resp.fallback_used
+        assert resp.attempts == 3u32
+        assert resp.content == "{\"summary\":\"ok\",\"score\":9}"
+        // Primary failed twice (initial + 1 retry) -> threshold=2 -> circuit is now Open
+        assert Router.target_circuit_state(router, 0u64) == .Some(.Open)
+        assert Router.target_circuit_state(router, 1u64) == .Some(.Closed)
+        // Second call immediately skips open primary (1 attempt total on backup)
+        let res2 = Router.complete_with_mock(mut router, req, accept_all_chunks, mock_fallback_handler)
+        let .Ok(resp2) = res2 else { assert false; return }
+        assert resp2.fallback_used
+        assert resp2.attempts == 1u32
+        assert router.total_requests == 2u64
+        assert router.total_fallbacks == 2u64
+
+        // Persist to SQLite ledger and verify totals
+        let ledger = UsageLedger.open_memory()?
+        defer UsageLedger.close(move ledger)
+        record_completion_to_ledger(mut ledger, req, resp)?
+        let totals = UsageLedger.session_totals(mut ledger, "sess-router-1")?
+        assert totals.calls == 1u64
+        assert totals.fallback_calls == 1u64
+        assert totals.input_tokens == 1000u64
+        assert totals.output_tokens == 500u64
+    }
+}
+
+test "router: rejects invalid structured output and empty target list" {
+    provide { std.sys.Host } {
+        let empty_router = Router.new(RouterConfig { targets: [] })
+        let req = openvein.core.CompletionRequest {
+            model: "m",
+            messages: [openvein.core.msg_user("hi")],
+            response_format: .JsonObject,
+        }
+        let err0 = Router.complete(mut empty_router, req)
+        assert err0 is .Err(e) && e.code == "no_targets"
+
+        let bad_router = Router.new(RouterConfig {
+            targets: [openvein.core.RouteTarget { provider: .Mock, model: "bad-json", max_retries: 0u32 }],
+            retry_sleep_enabled: false,
+        })
+        let err1 = Router.complete_with_mock(mut bad_router, req, accept_all_chunks, mock_fallback_handler)
+        assert err1 is .Err(e) && e.code == "invalid_structured_output"
+    }
+}
+
+test "router: live loopback LlamaCpp + Ollama streaming and non-streaming E2E" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Live loopback LlamaCpp (OpenAI-compatible) SSE stream
+        let (l_stream, p_stream) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l_stream)
+        let sse_body = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Blood!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n"
+        let router_s = Router.new(RouterConfig {
+            targets: [openvein.core.RouteTarget {
+                provider: .LlamaCpp,
+                model: "local-qwen",
+                base_url: "http://127.0.0.1:${p_stream}/v1",
+                max_retries: 0u32,
+            }],
+            retry_sleep_enabled: false,
+        })
+        let req_s = openvein.core.CompletionRequest {
+            model: "local-qwen",
+            messages: [openvein.core.msg_user("say hello")],
+            stream: true,
+        }
+        let chunks_seen: u64 = 0u64
+        let stream_res = scope {
+            let srv = fork {
+                let cfg = bloodkit.http.ServerConfig { bind_host: "127.0.0.1", port: p_stream }
+                let _ = bloodkit.http.serve_once(l_stream, cfg, |hreq| {
+                    if hreq.path == "/v1/chat/completions" {
+                        bloodkit.http.HttpResponse {
+                            status: 200u16,
+                            status_text: "OK",
+                            content_type: "text/event-stream; charset=utf-8",
+                            body: sse_body.clone(),
+                        }
+                    } else {
+                        bloodkit.http.error_response(404u16, "not found")
+                    }
+                })
+            }
+            let r = Router.complete_stream(mut router_s, req_s, |_ch| {
+                chunks_seen += 1u64
+                true
+            })
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        let .Ok(sresp) = stream_res else { assert false; return }
+        assert sresp.content == "Hello Blood!"
+        assert sresp.provider == .LlamaCpp
+        assert sresp.usage.input_tokens == 12u64
+        assert sresp.usage.output_tokens == 4u64
+        assert sresp.usage.cost_usd_micros == 0u64
+        assert chunks_seen >= 2u64
+
+        // 2. Live loopback failover: primary 503 -> fallback Ollama 200 JSON
+        let (l_fail, p_fail) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l_fail)
+        let (l_ok, p_ok) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l_ok)
+        let router_f = Router.new(RouterConfig {
+            targets: [
+                openvein.core.RouteTarget {
+                    provider: .LlamaCpp,
+                    model: "down-node",
+                    base_url: "http://127.0.0.1:${p_fail}/v1",
+                    max_retries: 0u32,
+                },
+                openvein.core.RouteTarget {
+                    provider: .Ollama,
+                    model: "llama3.2",
+                    base_url: "http://127.0.0.1:${p_ok}",
+                    max_retries: 0u32,
+                },
+            ],
+            retry_sleep_enabled: false,
+        })
+        let req_f = openvein.core.CompletionRequest {
+            model: "auto",
+            messages: [openvein.core.msg_user("ping")],
+        }
+        let fail_res = scope {
+            let srv1 = fork {
+                let cfg = bloodkit.http.ServerConfig { bind_host: "127.0.0.1", port: p_fail }
+                let _ = bloodkit.http.serve_once(l_fail, cfg, |_hreq| {
+                    bloodkit.http.json_response(503u16, "{\"error\":{\"message\":\"overloaded\"}}")
+                })
+            }
+            let srv2 = fork {
+                let cfg = bloodkit.http.ServerConfig { bind_host: "127.0.0.1", port: p_ok }
+                let _ = bloodkit.http.serve_once(l_ok, cfg, |_hreq| {
+                    bloodkit.http.json_response(200u16, "{\"message\":{\"role\":\"assistant\",\"content\":\"pong-from-ollama\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":9,\"eval_count\":5}")
+                })
+            }
+            let r = Router.complete(mut router_f, req_f)
+            let _ = std.tasks.Task.join(move srv1)
+            let _ = std.tasks.Task.join(move srv2)
+            r
+        }
+        let .Ok(fresp) = fail_res else { assert false; return }
+        assert fresp.fallback_used
+        assert fresp.provider == .Ollama
+        assert fresp.content == "pong-from-ollama"
+        assert fresp.usage.input_tokens == 9u64
+        assert fresp.usage.output_tokens == 5u64
+    }
+}

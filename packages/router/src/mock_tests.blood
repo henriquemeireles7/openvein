@@ -1,0 +1,358 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Deterministic Zero-Key Offline Mock Provider Tests
+// ---------------------------------------------------------------------------
+
+priv fn mock_test_accept_chunk(_c: openvein.core.StreamChunk) -> bool {
+    true
+}
+
+priv fn mock_test_target(model: str) -> openvein.core.RouteTarget {
+    openvein.core.RouteTarget {
+        provider: .Mock,
+        model: model.clone(),
+        max_retries: 0u32,
+    }
+}
+
+test "mock: scripted turns, tool calls, and 503 failover via Router.complete_with_mock" {
+    provide { std.sys.Host } {
+        let scripted = MockProvider.from_script([
+            MockRule {
+                fail_status: 503u16,
+                fail_message: "simulated primary outage",
+            },
+            MockRule {
+                response_content: "calling tool",
+                reasoning: "need lookup first",
+                tool_calls: [openvein.core.ToolCall {
+                    id: "call_mock_1",
+                    name: "fetch_price",
+                    arguments_json: "{\"sku\":\"eddy-pro\"}",
+                }],
+            },
+            MockRule {
+                response_content: "final scripted answer",
+            },
+        ])
+        let router = Router.new(RouterConfig {
+            targets: [
+                mock_test_target("mock-primary"),
+                mock_test_target("mock-backup"),
+            ],
+            retry_sleep_enabled: false,
+        })
+        let req1 = openvein.core.CompletionRequest {
+            model: "auto",
+            messages: [openvein.core.msg_user("check sku")],
+        }
+        // Turn 1 hits primary -> script[0] returns retryable 503 -> router fails over to backup -> script[1] returns tool call
+        let r1 = Router.complete_with_mock(mut router, req1, mock_test_accept_chunk, |target, req| {
+            MockProvider.respond(mut scripted, target, req)
+        })
+        let .Ok(resp1) = r1 else { assert false; return }
+        assert resp1.fallback_used
+        assert resp1.attempts == 2u32
+        assert resp1.model == "mock-backup"
+        assert resp1.finish_reason == .ToolCalls
+        assert resp1.reasoning == "need lookup first"
+        assert resp1.tool_calls.len() == 1u64
+        assert resp1.tool_calls[0u64].name == "fetch_price"
+        assert resp1.usage.cost_usd_micros == 0u64
+        assert scripted.cursor == 2u64
+
+        // Turn 2 consumes script[2] on primary directly
+        let req2 = openvein.core.CompletionRequest {
+            model: "auto",
+            messages: [
+                openvein.core.msg_user("check sku"),
+                openvein.core.msg_tool("call_mock_1", "fetch_price", "{\"price\":29}"),
+            ],
+        }
+        let r2 = Router.complete_with_mock(mut router, req2, mock_test_accept_chunk, |target, req| {
+            MockProvider.respond(mut scripted, target, req)
+        })
+        let .Ok(resp2) = r2 else { assert false; return }
+        assert !resp2.fallback_used
+        assert resp2.content == "final scripted answer"
+        assert resp2.finish_reason == .Stop
+        assert scripted.cursor == 3u64
+
+        // Non-retryable 400 error check
+        let err_provider = MockProvider.from_script([
+            MockRule { fail_status: 400u16, fail_message: "bad mock payload" },
+        ])
+        let bad_res = MockProvider.respond(mut err_provider, mock_test_target("m"), req1)
+        assert bad_res is .Err(e) && e.status == 400u16 && !e.retryable && e.message == "bad mock payload"
+    }
+}
+
+test "mock: case-insensitive rule matching on latest user or tool message and wildcard" {
+    let provider = MockProvider.new([
+        MockRule {
+            prompt_contains: "INVOICE",
+            response_content: "invoice-rule-hit",
+        },
+        MockRule {
+            prompt_contains: "tool_ok",
+            response_content: "tool-rule-hit",
+        },
+        MockRule {
+            prompt_contains: "",
+            response_content: "wildcard-hit",
+        },
+    ])
+    let target = mock_test_target("mock-rules")
+
+    let req_ci = openvein.core.CompletionRequest {
+        model: "m",
+        messages: [
+            openvein.core.msg_system("You are a billing helper"),
+            openvein.core.msg_user("Please generate an invoice for Q4"),
+        ],
+    }
+    let .Ok(r1) = MockProvider.respond(mut provider, target, req_ci) else { assert false; return }
+    assert r1.content == "invoice-rule-hit"
+    assert r1.usage.cost_usd_micros == 0u64
+
+    // Latest tool message takes precedence over earlier user message
+    let req_tool = openvein.core.CompletionRequest {
+        model: "m",
+        messages: [
+            openvein.core.msg_user("invoice earlier"),
+            openvein.core.msg_tool("tc1", "check", "STATUS: TOOL_OK"),
+        ],
+    }
+    let .Ok(r2) = MockProvider.respond(mut provider, target, req_tool) else { assert false; return }
+    assert r2.content == "tool-rule-hit"
+
+    // Unmatched text falls through to wildcard rule
+    let req_wild = openvein.core.CompletionRequest {
+        model: "m",
+        messages: [openvein.core.msg_user("something completely different")],
+    }
+    let .Ok(r3) = MockProvider.respond(mut provider, target, req_wild) else { assert false; return }
+    assert r3.content == "wildcard-hit"
+
+    // Provider with no matching rules uses default_reply
+    let empty_p = MockProvider { default_reply: "custom-default" }
+    let .Ok(r4) = MockProvider.respond(mut empty_p, target, req_wild) else { assert false; return }
+    assert r4.content == "custom-default"
+}
+
+test "mock: structured JSON synthesis for JsonObject and JsonSchema via Router validation" {
+    provide { std.sys.Host } {
+        let router = Router.new(RouterConfig {
+            targets: [mock_test_target("mock-json")],
+            retry_sleep_enabled: false,
+        })
+        let provider = MockProvider.new([])
+
+        // 1. JsonObject synthesis
+        let req_obj = openvein.core.CompletionRequest {
+            model: "mock-json",
+            messages: [openvein.core.msg_user("return json")],
+            response_format: .JsonObject,
+            user_tag: "eddy-bench",
+        }
+        let r_obj = Router.complete_with_mock(mut router, req_obj, mock_test_accept_chunk, |t, r| {
+            MockProvider.respond(mut provider, t, r)
+        })
+        let .Ok(resp_obj) = r_obj else { assert false; return }
+        assert resp_obj.content.contains("\"status\":\"ok\"")
+        assert resp_obj.content.contains("\"tag\":\"eddy-bench\"")
+        assert resp_obj.usage.cost_usd_micros == 0u64
+
+        // 2. Complex JsonSchema synthesis (primitives, enum, nested object, array, extra required key)
+        let schema = "{\"type\":\"object\",\"required\":[\"title\",\"score\",\"ratio\",\"approved\",\"grade\",\"tags\",\"meta\",\"extra_req\"],\"properties\":{\"title\":{\"type\":\"string\"},\"score\":{\"type\":\"integer\"},\"ratio\":{\"type\":\"number\"},\"approved\":{\"type\":\"boolean\"},\"grade\":{\"type\":\"string\",\"enum\":[\"A\",\"B\"]},\"tags\":{\"type\":\"array\"},\"meta\":{\"type\":\"object\",\"required\":[\"owner\"],\"properties\":{\"owner\":{\"type\":\"string\"}}}}}"
+        let req_schema = openvein.core.CompletionRequest {
+            model: "mock-json",
+            messages: [openvein.core.msg_user("extract structured report")],
+            response_format: .JsonSchema {
+                name: "report_card",
+                schema_json: schema,
+                strict: true,
+            },
+        }
+        let r_schema = Router.complete_with_mock(mut router, req_schema, mock_test_accept_chunk, |t, r| {
+            MockProvider.respond(mut provider, t, r)
+        })
+        let .Ok(resp_schema) = r_schema else { assert false; return }
+        assert resp_schema.content.contains("\"title\":\"mock_title\"")
+        assert resp_schema.content.contains("\"score\":1")
+        assert resp_schema.content.contains("\"approved\":true")
+        assert resp_schema.content.contains("\"grade\":\"A\"")
+        assert resp_schema.content.contains("\"tags\":[]")
+        assert resp_schema.content.contains("\"owner\":\"mock_owner\"")
+        assert resp_schema.content.contains("\"extra_req\":\"mock_extra_req\"")
+        assert resp_schema.usage.cost_usd_micros == 0u64
+
+        // 3. Matched rule response_content takes precedence when valid JSON
+        let rule_p = MockProvider.new([
+            MockRule {
+                prompt_contains: "custom",
+                response_content: "{\"status\":\"custom\",\"ok\":true}",
+            },
+        ])
+        let req_custom = openvein.core.CompletionRequest {
+            model: "mock-json",
+            messages: [openvein.core.msg_user("custom json please")],
+            response_format: .JsonObject,
+        }
+        let r_custom = Router.complete_with_mock(mut router, req_custom, mock_test_accept_chunk, |t, r| {
+            MockProvider.respond(mut rule_p, t, r)
+        })
+        let .Ok(resp_custom) = r_custom else { assert false; return }
+        assert resp_custom.content == "{\"status\":\"custom\",\"ok\":true}"
+    }
+}
+
+test "mock: stream_chunks preserves UTF-8 boundaries and honors early-stop" {
+    let utf8_text = "Café 日本語 🚀 ok!"
+    let provider = MockProvider.new([
+        MockRule {
+            prompt_contains: "stream",
+            response_content: utf8_text.clone(),
+            reasoning: "思考中",
+        },
+    ])
+    let target = mock_test_target("mock-stream")
+    let req = openvein.core.CompletionRequest {
+        model: "mock-stream",
+        messages: [openvein.core.msg_user("stream utf8")],
+        stream: true,
+    }
+
+    // chunk_size = 1 forces single-codepoint splits across 2-, 3-, and 4-byte UTF-8 chars
+    let text_buf = std.bytes.Bytes.new()
+    let reason_buf = std.bytes.Bytes.new()
+    let done_count: u64 = 0u64
+    let delta_chunks: u64 = 0u64
+    let s1 = MockProvider.stream_chunks(mut provider, target, req, 1u64, |ch| {
+        if !ch.reasoning_delta.is_empty() {
+            reason_buf.push_str(ch.reasoning_delta)
+        }
+        if !ch.delta_text.is_empty() {
+            text_buf.push_str(ch.delta_text)
+            delta_chunks += 1u64
+        }
+        if ch.done {
+            done_count += 1u64
+            assert ch.finish_reason == .Some(.Stop)
+            assert ch.usage.is_some()
+        }
+        true
+    })
+    let .Ok(resp1) = s1 else { assert false; return }
+    assert std.bytes.Bytes.into_str_lossy(move text_buf) == utf8_text
+    assert std.bytes.Bytes.into_str_lossy(move reason_buf) == "思考中"
+    assert done_count == 1u64
+    assert delta_chunks >= 10u64
+    assert resp1.content == utf8_text
+
+    // Early-stop after 2 chunks: callback returns false and stops all remaining + done chunks
+    let seen: u64 = 0u64
+    let saw_done = false
+    let s2 = MockProvider.stream_chunks(mut provider, target, req, 2u64, |ch| {
+        seen += 1u64
+        if ch.done { saw_done = true }
+        seen < 2u64
+    })
+    let .Ok(resp2) = s2 else { assert false; return }
+    assert seen == 2u64
+    assert !saw_done
+    assert resp2.content == utf8_text
+
+    // Error rule emits zero chunks and returns Err
+    let err_p = MockProvider.from_script([MockRule { fail_status: 429u16, fail_message: "slow down" }])
+    let err_chunks: u64 = 0u64
+    let s3 = MockProvider.stream_chunks(mut err_p, target, req, 4u64, |_ch| {
+        err_chunks += 1u64
+        true
+    })
+    assert err_chunks == 0u64
+    assert s3 is .Err(e) && e.status == 429u16 && e.retryable
+}
+
+test "mock: deterministic_mock_reply reproducibility, tag sanitization, and zero cost" {
+    provide { std.sys.Host } {
+        let router = Router.new(RouterConfig {
+            targets: [mock_test_target("mock-det")],
+            retry_sleep_enabled: false,
+        })
+        let req_text = openvein.core.CompletionRequest {
+            model: "mock-det",
+            messages: [openvein.core.msg_user("hello deterministic world")],
+            user_tag: "  scaly:run-42\n\"injected\"  ",
+        }
+        let .Ok(a) = Router.complete_with_mock(mut router, req_text, mock_test_accept_chunk, deterministic_mock_reply) else {
+            assert false
+            return
+        }
+        let .Ok(b) = Router.complete_with_mock(mut router, req_text, mock_test_accept_chunk, deterministic_mock_reply) else {
+            assert false
+            return
+        }
+        assert a == b
+        assert a.content == "mock-ok[scaly:run-42injected]"
+        assert a.usage.cost_usd_micros == 0u64
+        assert a.usage.input_tokens == openvein.core.estimate_messages_tokens(req_text.messages.view_of())
+        assert a.usage.output_tokens == openvein.core.estimate_tokens(a.content)
+
+        // Direct stateless call for JsonSchema also passes Router validation identically
+        let req_js = openvein.core.CompletionRequest {
+            model: "mock-det",
+            messages: [openvein.core.msg_user("schema check")],
+            response_format: .JsonSchema {
+                name: "findy_item",
+                schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"active\"],\"properties\":{\"id\":{\"type\":\"string\"},\"active\":{\"type\":\"boolean\"}}}",
+                strict: true,
+            },
+            session_id: "sess_99",
+        }
+        let .Ok(j1) = Router.complete_with_mock(mut router, req_js, mock_test_accept_chunk, deterministic_mock_reply) else {
+            assert false
+            return
+        }
+        let .Ok(j2) = Router.complete_with_mock(mut router, req_js, mock_test_accept_chunk, deterministic_mock_reply) else {
+            assert false
+            return
+        }
+        assert j1 == j2
+        assert j1.content == "{\"id\":\"mock_id\",\"active\":true}"
+        assert j1.usage.cost_usd_micros == 0u64
+    }
+}
+
+// Regression: the mock kept its own secret-prefix list and missed GitHub
+// server/user/fine-grained tokens, so they came back verbatim in the reply.
+test "mock: tag gate hides every token shape bloodkit.vault knows" {
+    provide { std.sys.Host } {
+        let router = Router.new(RouterConfig {
+            targets: [mock_test_target("mock-det")],
+            retry_sleep_enabled: false,
+        })
+        let gh = "gh"
+        let gt = "git${"hub"}"
+        let body = "abcdefghij0123456789"
+        let leaks: Vec<str> = ["${gh}s_${body}", "${gh}u_${body}", "${gh}r_${body}", "${gh}p_${body}", "${gh}o_${body}", "${gt}_pat_11ABCDEFG0123456789_abcdefghij"]
+        for tag in leaks {
+            let req = openvein.core.CompletionRequest { model: "mock-det", messages: [openvein.core.msg_user("hi")], user_tag: tag.clone() }
+            let .Ok(resp) = Router.complete_with_mock(mut router, req, mock_test_accept_chunk, deterministic_mock_reply) else {
+                assert false
+                return
+            }
+            assert !resp.content.contains(body) && !resp.content.contains("ABCDEFG0123456789")
+        }
+        let clean: Vec<str> = ["eddy-bench", "run-42.a_b", "sess_99", "ghost_town"]
+        for tag in clean {
+            let req = openvein.core.CompletionRequest { model: "mock-det", messages: [openvein.core.msg_user("hi")], user_tag: tag.clone() }
+            let .Ok(resp) = Router.complete_with_mock(mut router, req, mock_test_accept_chunk, deterministic_mock_reply) else {
+                assert false
+                return
+            }
+            assert resp.content.contains("[${tag}]")
+        }
+    }
+}

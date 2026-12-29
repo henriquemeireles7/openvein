@@ -1,0 +1,174 @@
+namespace openvein.cli
+
+priv struct CheckpointOpts {
+    path: str = ""
+    run_id: str = ""
+    resume: str = ""
+    gate: str = ""
+    decisions: Vec<openvein.core.ToolApprovalDecision> = []
+}
+
+priv fn checkpoint_option(mut opt: CheckpointOpts, flag: str, val: str) -> Result<(), str> {
+    if val.trim().is_empty() { return .Err("expected value for ${flag}") }
+    match flag {
+        "--checkpoint-db" => opt.path = val.clone()
+        "--run-id" => opt.run_id = val.clone()
+        "--resume" => opt.resume = val.clone()
+        "--require-approval" => {
+            if !opt.gate.is_empty() { return .Err("specify one approval tool or *") }
+            opt.gate = val.clone()
+        }
+        "--approve" | "--deny" => opt.decisions.push(openvein.core.ToolApprovalDecision {
+            tool_call_id: val.clone(), approved: flag == "--approve",
+        })
+        _ => return .Err("unknown checkpoint option")
+    }
+    .Ok(())
+}
+
+priv fn checkpoint_validate(mut opts: LiveOpts) -> Result<(), str> needs { std.sys.Clock } {
+    if opts.checkpoint.path.is_empty() {
+        if !opts.checkpoint.run_id.is_empty() || !opts.checkpoint.gate.is_empty() || !opts.checkpoint.decisions.is_empty() {
+            return .Err("checkpoint flags require --checkpoint-db")
+        }
+        if !opts.checkpoint.resume.is_empty() { parse_session_flag(mut opts.session, "--resume", opts.checkpoint.resume)? }
+        return .Ok(())
+    }
+    if !opts.trace_db.is_empty() { return .Err("use separate checkpoint and trace runs") }
+    if !opts.session.path.is_empty() || opts.session.forked > 0u64 || opts.delivery == .Stream {
+        return .Err("checkpoint mode does not support --session, --fork or --stream")
+    }
+    checkpoint_action(mut opts)
+}
+
+priv fn checkpoint_action(mut opts: LiveOpts) -> Result<(), str> needs { std.sys.Clock } {
+    if !opts.checkpoint.resume.is_empty() {
+        if !opts.checkpoint.run_id.is_empty() || !opts.prompt.is_empty() || !opts.checkpoint.gate.is_empty() {
+            return .Err("resume does not take a new prompt, run ID or approval policy")
+        }
+    } else {
+        if !opts.checkpoint.decisions.is_empty() { return .Err("approval decisions require --resume") }
+        if opts.checkpoint.run_id.is_empty() {
+            opts.checkpoint.run_id = "run-${std.sys.Clock.wall().ns}"
+        }
+    }
+    .Ok(())
+}
+
+@derive(std.Json)
+priv struct CheckpointReply {
+    ok: bool
+    run_id: str
+    stop_reason: str
+    steps: u32
+    tool_calls_executed: u32
+    tool_calls_rejected: u32
+    final_text: str
+    total_usage: openvein.core.Usage
+    pending_approvals: Vec<openvein.core.ToolCall>
+}
+
+priv fn checkpoint_mock(opts: LiveOpts) -> openvein.router.MockProvider {
+    if !opts.checkpoint.resume.is_empty() {
+        return openvein.router.MockProvider.from_script([
+            openvein.router.MockRule { response_content: "Resumed offline Pi demo." },
+        ])
+    }
+    let plan = select_demo_plan(opts.prompt, opts.mode)
+    let name = if plan == .WriteThenRead { "openvein-demo.txt" } else { "README.md" }
+    openvein.router.MockProvider.from_script(build_demo_script(plan, find_demo_filename(opts.prompt, name), opts.prompt))
+}
+
+priv fn checkpoint_matches(saved: openvein.pi.DurableConfig, opts: LiveOpts, cfg: openvein.pi.PiAgentConfig, endpoint: str) -> Result<(), str> {
+    if openvein.core.meta_value(saved.metadata.view_of(), "provider") != openvein.core.provider_name(opts.provider) {
+        return .Err("resume requires the original provider")
+    }
+    if openvein.core.meta_value(saved.metadata.view_of(), "endpoint") != endpoint {
+        return .Err("resume requires the original endpoint")
+    }
+    if saved.workspace_root != cfg.workspace_root || saved.model != cfg.model || saved.tool_access != cfg.tool_access {
+        return .Err("resume requires the original workspace, model and tool mode")
+    }
+    .Ok(())
+}
+
+priv fn checkpoint_run(
+    mut db: openvein.pi.CheckpointStore,
+    mut router: openvein.router.Router,
+    opts: LiveOpts,
+    cfg: openvein.pi.PiAgentConfig,
+) -> Result<openvein.pi.PiAgentResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    let mock = checkpoint_mock(opts)
+    let endpoint = std.enc.hex_32(std.crypto.sha256(opts.base_url))
+    if opts.checkpoint.resume.is_empty() {
+        let start = cfg.clone()
+        start.session_id = opts.checkpoint.run_id.clone()
+        start.metadata.push(openvein.core.MetaEntry { key: "provider", value: openvein.core.provider_name(opts.provider) })
+        start.metadata.push(openvein.core.MetaEntry { key: "endpoint", value: endpoint })
+        if !opts.checkpoint.gate.is_empty() {
+            let tools = openvein.pi.collect_active_tools(start)
+            if opts.checkpoint.gate != "*" && openvein.pi.find_tool_def(tools.view_of(), opts.checkpoint.gate) is .None {
+                return .Err("require-approval needs an active tool name or *")
+            }
+            start.permission_rules.push(openvein.pi.ToolPermissionRule { tool: opts.checkpoint.gate.clone(), action: .Ask })
+        }
+        return openvein.pi.run_durable_agent_with_mock(
+            mut router, mut db, start, opts.prompt, openvein.pi.default_noop_host_tool,
+            |target, req| { openvein.router.MockProvider.respond(mut mock, target, req) },
+        )
+    }
+    openvein.pi.resume_durable_agent_checked(
+        mut router, mut db, opts.checkpoint.resume, opts.checkpoint.decisions.view_of(),
+        |saved| { checkpoint_matches(saved, opts, cfg, endpoint) },
+        openvein.pi.default_noop_host_tool,
+        |target, req| { openvein.router.MockProvider.respond(mut mock, target, req) },
+    )
+}
+
+priv fn checkpoint_agent(
+    mut router: openvein.router.Router,
+    opts: LiveOpts,
+    cfg: openvein.pi.PiAgentConfig,
+) -> (i32, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+    let db = match openvein.pi.CheckpointStore.open(opts.checkpoint.path) {
+        .Ok(store) => move store
+        .Err(reason) => return cli_err(1i32, "checkpoint", reason)
+    }
+    let result = checkpoint_run(mut db, mut router, opts, cfg)
+    openvein.pi.CheckpointStore.close(move db)
+    let res = match result {
+        .Ok(r) => r
+        .Err(reason) => return cli_err(1i32, "checkpoint", reason)
+    }
+    let id = if opts.checkpoint.resume.is_empty() { opts.checkpoint.run_id.clone() } else { opts.checkpoint.resume.clone() }
+    let response = CheckpointReply {
+        ok: res.stop_reason == .Completed,
+        run_id: id,
+        stop_reason: openvein.pi.stop_reason_name(res.stop_reason),
+        steps: res.steps,
+        tool_calls_executed: res.tool_calls_executed,
+        tool_calls_rejected: res.tool_calls_rejected,
+        final_text: res.final_text,
+        total_usage: res.total_usage,
+        pending_approvals: res.pending_approvals,
+    }
+    (if response.ok || res.stop_reason == .NeedsApproval { 0i32 } else { 1i32 }, std.json.encode(response))
+}
+
+test "checkpoint CLI rejects approval typos and incomplete resume commands" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ov-cli-checkpoint-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "state.db")
+        let opts: Vec<str> = [
+            "agent", "--workspace", td.path().clone(), "--mode", "readwrite", "--checkpoint-db", path,
+            "--prompt", "write file.txt", "--require-approval", "wrtie",
+        ]
+        let (bad, msg) = run_cli(opts.view_of())
+        assert bad != 0i32 && msg.contains("active tool")
+        let (missing, _body) = run_cli(["agent", "--workspace", ".", "--resume", "name", "--approve", "id"])
+        assert missing != 0i32
+        let (mixed, reason) = run_cli(["agent", "--workspace", ".", "--checkpoint-db", "state.db", "--trace-db", "spans.db", "--resume", "name"])
+        assert mixed != 0i32 && reason.contains("separate")
+    }
+}

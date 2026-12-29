@@ -1,0 +1,97 @@
+namespace openvein.core
+
+@derive(Copy, Eq, Show)
+pub enum AssertionKind {
+    Equals,
+    Contains,
+    NotContains,
+    Regex,
+    JsonSchema,
+    MaxLatencyMs,
+    MaxCostMicros,
+    NoSecretLeak,
+    ToolCalled,
+    Judge,
+}
+
+pub struct EvalAssertion {
+    pub kind: AssertionKind
+    pub expected: str = ""
+    pub limit: u64 = 0u64
+}
+
+pub struct EvalCase {
+    pub prompt: str
+    pub tools: Vec<ToolDef> = []
+    pub assertions: Vec<EvalAssertion> = []
+}
+
+pub struct EvalVariant {
+    pub name: str
+    pub target: RouteTarget
+    pub system_prompt: str = ""
+}
+
+pub struct EvalSuite {
+    pub cases: Vec<EvalCase>
+    pub variants: Vec<EvalVariant>
+    pub judge: Option<RouteTarget> = .None
+    pub min_pass_rate: f64 = 1.0
+    pub max_cost_micros: u64 = std.u64.MAX
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AssertionResult {
+    pub case_index: u64
+    pub assertion_index: u64
+    pub passed: bool
+}
+
+@derive(std.Json)
+pub struct EvalVariantSummary {
+    pub variant: str
+    pub passed: u64 = 0u64
+    pub errors: u64 = 0u64
+    pub total: u64 = 0u64
+    pub pass_rate: f64 = 0.0
+    pub p50_ms: u64 = 0u64
+    pub p95_ms: u64 = 0u64
+    pub cost_micros: u64 = 0u64
+    pub failures: Vec<AssertionResult> = []
+}
+
+@derive(std.Json)
+pub struct EvalMatrixSummary {
+    pub variants: Vec<EvalVariantSummary> = []
+    pub cost_micros: u64 = 0u64
+    pub passed: u64 = 0u64
+    pub total: u64 = 0u64
+    pub pass_rate: f64 = 0.0
+    pub ok: bool = true
+}
+
+priv fn eval_regex(pattern: str, content: str) -> bool {
+    if pattern.len() > 1u64 && pattern.starts_with("^") && valid_prompt_name(pattern[1u64..]) {
+        return content.starts_with(pattern[1u64..])
+    }
+    policy_regex_search(pattern, content) is .Ok(true)
+}
+
+/// Check one assertion. A missing judge or missing redaction check fails closed.
+pub fn eval_assertion(a: EvalAssertion, reply: CompletionResponse, secret_free: bool, judged: bool) -> bool {
+    match a.kind {
+        .Equals => reply.content == a.expected
+        .Contains => reply.content.contains(a.expected)
+        .NotContains => !reply.content.contains(a.expected)
+        .Regex => eval_regex(a.expected, reply.content)
+        .JsonSchema => validate_json_schema(reply.content, a.expected) is .Ok(_)
+        .MaxLatencyMs => reply.latency_ms <= a.limit
+        .MaxCostMicros => reply.usage.cost_usd_micros <= a.limit
+        .NoSecretLeak => secret_free && (a.expected.is_empty() || !reply.content.contains(a.expected))
+        .ToolCalled => {
+            for call in reply.tool_calls { if call.name == a.expected { return true } }
+            false
+        }
+        .Judge => judged
+    }
+}

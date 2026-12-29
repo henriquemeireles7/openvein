@@ -1,0 +1,167 @@
+namespace openvein.router
+
+priv fn rerank_req(move docs: Vec<str>, top_n: Option<u64>) -> RerankRequest {
+    RerankRequest { model: "m", query: "Blood router", documents: move docs, top_n: top_n }
+}
+
+priv fn fake_llamacpp_rerank(req: bloodkit.http.HttpRequest) -> bloodkit.http.HttpResponse {
+    if req.path != "/v1/rerank" || !req.body.contains("\"top_n\":5") || !req.body.contains("\"query\":\"q\"") {
+        return bloodkit.http.error_response(404u16, "unexpected request")
+    }
+    bloodkit.http.json_response(200u16, "{\"model\":\"bge\",\"results\":[{\"index\":0,\"relevance_score\":-2.5},{\"index\":1,\"relevance_score\":7.25}]}")
+}
+
+test "rerank: mock scores lexical overlap, sorts desc and truncates to top_n" {
+    let docs: Vec<str> = ["cats and dogs", "The BLOOD router, fast.", "blood only"]
+    let scores = mock_rerank_scores("Blood router", docs.view_of())
+    assert scores.len() == 3u64 && scores[0u64].score == 0.0 && scores[1u64].score == 1.0 && scores[2u64].score == 0.5
+    rerank_rank(mut scores, .Some(2u64))
+    assert scores.len() == 2u64 && scores[0u64].index == 1u64 && scores[1u64].index == 2u64
+    let all = mock_rerank_scores("x", docs.view_of())
+    rerank_rank(mut all, .Some(10u64))
+    assert all.len() == 3u64 && all[0u64].index == 0u64 && all[2u64].index == 2u64
+}
+
+test "rerank: validation caps documents and rejects empty input" {
+    assert rerank_validate(rerank_req(["a"], .Some(9u64))) is .Ok(_)
+    assert rerank_validate(rerank_req([], .None)) is .Err(_)
+    assert rerank_validate(rerank_req(["a"], .Some(0u64))) is .Err(_)
+    let blank = rerank_req(["a"], .None)
+    blank.query = "  "
+    assert rerank_validate(blank) is .Err(_)
+    assert rerank_validate(rerank_req(Vec.filled<str>(1001u64, "d"), .None)) is .Err(_)
+    assert rerank_validate(rerank_req(["x".repeat(1048577u64)], .None)) is .Err(_)
+}
+
+test "rerank: wire plan encodes cohere shape and decodes results or data" {
+    let t = openvein.core.RouteTarget { provider: .OpenAI, model: "rerank-v3.5", base_url: "https://api.cohere.com/v2/" }
+    let .Ok(plan) = rerank_plan(t, rerank_req(["a", "b"], .Some(1u64)), "sk-test") else { assert false; return }
+    assert plan.url == "https://api.cohere.com/v2/rerank" && !plan.is_local
+    assert plan.body_json == "{\"model\":\"m\",\"query\":\"Blood router\",\"documents\":[\"a\",\"b\"],\"top_n\":1}"
+    assert plan.headers.len() == 2u64 && plan.headers[1u64].value == "Bearer sk-test"
+    let local = openvein.core.RouteTarget { provider: .LlamaCpp, model: "bge" }
+    let .Ok(lp) = rerank_plan(local, rerank_req(["a"], .None), "") else { assert false; return }
+    assert lp.url == "http://127.0.0.1:8080/v1/rerank" && lp.is_local && !lp.body_json.contains("top_n")
+    assert rerank_plan(openvein.core.RouteTarget { provider: .Gemini, model: "g" }, rerank_req(["a"], .None), "k") is .Err(_)
+    assert rerank_plan(openvein.core.RouteTarget { provider: .OpenAI, model: "m", base_url: "http://10.0.0.1/v1" }, rerank_req(["a"], .None), "k") is .Err(_)
+    let .Ok(got) = rerank_decode("{\"id\":\"x\",\"results\":[{\"index\":1,\"relevance_score\":0.9,\"document\":{\"text\":\"b\"}},{\"index\":0,\"relevance_score\":0.1}],\"meta\":{}}", 2u64) else { assert false; return }
+    assert got.len() == 2u64 && got[0u64].index == 1u64 && got[0u64].score == 0.9
+    assert rerank_decode("{\"object\":\"list\",\"data\":[{\"relevance_score\":0.4,\"index\":0}]}", 1u64) is .Ok(_)
+    let reply = rerank_wire_reply(RerankResponse { model: "m", results: [RerankResult { index: 2u64, score: 0.5 }] })
+    assert reply == "{\"model\":\"m\",\"results\":[{\"index\":2,\"relevance_score\":0.5}]}"
+}
+
+test "rerank: malformed provider replies fail closed" {
+    assert rerank_decode("{}", 2u64) is .Err(_)
+    assert rerank_decode("not json", 2u64) is .Err(_)
+    assert rerank_decode("{\"results\":[{\"index\":2,\"relevance_score\":1}]}", 2u64) is .Err(_)
+    assert rerank_decode("{\"results\":[{\"index\":-1,\"relevance_score\":1}]}", 2u64) is .Err(_)
+    assert rerank_decode("{\"results\":[{\"index\":0,\"relevance_score\":1},{\"index\":0,\"relevance_score\":2}]}", 2u64) is .Err(_)
+    assert rerank_decode("{\"results\":[{\"index\":0,\"relevance_score\":\"high\"}]}", 2u64) is .Err(_)
+    assert rerank_decode("{\"results\":[{\"index\":0}]}", 2u64) is .Err(_)
+    assert rerank_decode("{\"results\":[{\"index\":0,\"relevance_score\":1}", 2u64) is .Err(_)
+}
+
+test "rerank: live loopback llama.cpp server ranks over HTTP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = RouterConfig { targets: [openvein.core.RouteTarget { provider: .LlamaCpp, model: "bge", base_url: "http://127.0.0.1:${port}/v1" }] }
+        let srv_cfg = bloodkit.http.ServerConfig { bind_host: "127.0.0.1", port: port }
+        let q = RerankRequest { model: "bge", query: "q", documents: ["a", "b"], top_n: .Some(5u64) }
+        let res = scope {
+            let srv = fork { let _ = bloodkit.http.serve_once(listener, srv_cfg, fake_llamacpp_rerank) }
+            let r = rerank(cfg, q)
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        let .Ok(v) = res else { assert false; return }
+        assert v.model == "bge" && v.results.len() == 2u64
+        assert v.results[0u64].index == 1u64 && v.results[0u64].score == 7.25 && v.results[1u64].score == -2.5
+    }
+}
+
+test "rerank: serve /v1/rerank answers cohere shape and rejects bad input" {
+    provide { std.sys.Host } {
+        let c = ResponseCache.open(ResponseCacheConfig {})?
+        defer ResponseCache.close(move c)
+        let r = Router.new(RouterConfig { targets: [openvein.core.RouteTarget { provider: .Mock, model: "mock" }] })
+        let req = bloodkit.http.HttpRequest {
+            method: "POST", path: "/v1/rerank",
+            body: "{\"query\":\"blood\",\"documents\":[\"rust\",\"blood bank\"],\"top_n\":1}",
+        }
+        let ok = gw_handle(mut c, mut r, req, "", "a")
+        assert ok.status == 200u16
+        assert ok.body.starts_with("{\"model\":\"mock\",\"results\":[{\"index\":1,\"relevance_score\":1") && !ok.body.contains("\"index\":0")
+        req.body = "{\"query\":\"\",\"documents\":[\"a\"]}"
+        assert gw_handle(mut c, mut r, req, "", "b").status == 400u16
+        req.body = "{\"query\":\"q\",\"documents\":[]}"
+        assert gw_handle(mut c, mut r, req, "", "c").status == 400u16
+        req.body = "{\"documents\":[\"a\"]}"
+        assert gw_handle(mut c, mut r, req, "", "d").status == 400u16
+        assert c.stats.misses == 0u64
+    }
+}
+
+/// Naive reference scorer (quadratic on purpose) for parity checks on small inputs.
+priv fn ref_words(text: str) -> Vec<str> {
+    let low = std.text.ascii_lower_str(text)
+    let bs: [u8] = low
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bs.len {
+        let word = i < bs.len && ((bs[i] >= '0' && bs[i] <= '9') || (bs[i] >= 'a' && bs[i] <= 'z') || bs[i] >= 128u8)
+        if !word {
+            if i > start && !out.contains(low[start..i]) { out.push(low[start..i].clone()) }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn ref_score(query: str, doc: str) -> f64 {
+    let q = ref_words(query)
+    let d = ref_words(doc)
+    if q.is_empty() { return 0.0 }
+    let hits: u64 = 0u64
+    for w in q { if d.contains(w) { hits += 1u64 } }
+    hits.to_f64() / q.len().to_f64()
+}
+
+priv fn rerank_attack_words(n: u64, from: u64) -> str {
+    let words = Vec.with_capacity<str>(n - from)
+    let i = from
+    while i < n {
+        words.push("w${i + 100000u64}")
+        i += 1u64
+    }
+    std.text.join(words, " ")
+}
+
+test "rerank: indexed mock scorer matches the naive reference on case, punctuation, repeats and UTF-8" {
+    let queries: Vec<str> = ["Blood router", "a a A b", "héllo, WORLD! héllo", "x1 X1 x2 .. ;", "", "  ,, ", "one two three four five six seven eight nine ten"]
+    let docs: Vec<str> = ["", "cats and dogs", "The BLOOD router, fast.", "blood only", "A-b-c a", "HÉllo héllo world", "x1x2 x1;x2", "ten nine eight seven six five four three two one one"]
+    for q in queries {
+        let got = mock_rerank_scores(q, docs.view_of())
+        assert got.len() == docs.len()
+        let i: u64 = 0u64
+        while i < docs.len() {
+            assert got[i].index == i && got[i].score == ref_score(q, docs[i])
+            i += 1u64
+        }
+    }
+}
+
+test "rerank: 30k distinct query words score in linear time (complexity DoS guard)" {
+    let n: u64 = 30000u64
+    let query = rerank_attack_words(n, 0u64)
+    let docs: Vec<str> = [rerank_attack_words(n / 2u64, 0u64), rerank_attack_words(n, n / 2u64)]
+    assert query.len() + docs[0u64].len() + docs[1u64].len() < 1048576u64
+    let t0 = std.perf.now_ns()
+    let got = mock_rerank_scores(query, docs.view_of())
+    let ms = (std.perf.now_ns() - t0) / 1000000u64
+    assert got.len() == 2u64 && got[0u64].score == 0.5 && got[1u64].score == 0.5
+    assert ms < 1000u64
+}

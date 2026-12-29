@@ -1,0 +1,715 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Single-Pass Byte-Level SSE & NDJSON Stream Parsers & Accumulator
+// ---------------------------------------------------------------------------
+
+pub struct StreamToolFrag {
+    pub index: u64
+    pub id: str
+    pub name: str
+    pub args_buf: std.bytes.Bytes
+}
+
+pub struct StreamAccumulator {
+    pub content_buf: std.bytes.Bytes
+    pub reasoning_buf: std.bytes.Bytes
+    pub tool_frags: Vec<StreamToolFrag>
+    pub finish_reason: openvein.core.FinishReason
+    pub usage: openvein.core.Usage
+    pub chunk_count: u64
+    pub done: bool
+}
+
+priv struct IndexedToolDelta {
+    index: u64
+    call: openvein.core.ToolCall
+}
+
+priv struct ParsedStreamItem {
+    chunk: openvein.core.StreamChunk
+    indexed_tools: Vec<IndexedToolDelta>
+    use_indexed_merge: bool
+}
+
+priv fn plain_item(move chunk: openvein.core.StreamChunk, indexed: bool) -> ParsedStreamItem {
+    ParsedStreamItem { chunk: move chunk, indexed_tools: [], use_indexed_merge: indexed }
+}
+
+priv fn single_tool_item(idx: u64, id: str, name: str, args: str) -> ParsedStreamItem {
+    let tc = openvein.core.ToolCall { id: id.clone(), name: name.clone(), arguments_json: args.clone() }
+    let indexed: Vec<IndexedToolDelta> = [IndexedToolDelta {
+        index: idx,
+        call: openvein.core.ToolCall { id: id.clone(), name: name.clone(), arguments_json: args.clone() },
+    }]
+    ParsedStreamItem { chunk: openvein.core.StreamChunk { tool_calls: [tc] }, indexed_tools: indexed, use_indexed_merge: true }
+}
+
+pub fn StreamAccumulator.new() -> StreamAccumulator {
+    StreamAccumulator {
+        content_buf: std.bytes.Bytes.new(),
+        reasoning_buf: std.bytes.Bytes.new(),
+        tool_frags: [],
+        finish_reason: .Stop,
+        usage: openvein.core.Usage {},
+        chunk_count: 0u64,
+        done: false,
+    }
+}
+
+priv fn new_acc_with_hint(cap_hint: u64) -> StreamAccumulator {
+    StreamAccumulator {
+        content_buf: std.bytes.Bytes.with_capacity(cap_hint),
+        reasoning_buf: std.bytes.Bytes.new(),
+        tool_frags: [],
+        finish_reason: .Stop,
+        usage: openvein.core.Usage {},
+        chunk_count: 0u64,
+        done: false,
+    }
+}
+
+priv fn finalize_tool_frags(frags: [StreamToolFrag]) -> Vec<openvein.core.ToolCall> {
+    if frags.len == 0u64 { return [] }
+    let out = Vec.with_capacity<openvein.core.ToolCall>(frags.len)
+    for f in frags {
+        let raw_args = std.text.from_utf8_lossy(f.args_buf.view_of())
+        let args_json = if raw_args.is_empty() { "{}" } else { raw_args }
+        out.push(openvein.core.ToolCall { id: f.id.clone(), name: f.name.clone(), arguments_json: args_json })
+    }
+    out
+}
+
+pub fn StreamAccumulator.finish(
+    move acc: StreamAccumulator,
+    provider: openvein.core.ProviderKind,
+    model: str,
+) -> openvein.core.CompletionResponse {
+    let tool_calls = finalize_tool_frags(acc.tool_frags.view_of())
+    let base_reason = acc.finish_reason
+    let usage = openvein.core.Usage {
+        input_tokens: acc.usage.input_tokens,
+        output_tokens: acc.usage.output_tokens,
+        cached_tokens: acc.usage.cached_tokens,
+        cost_usd_micros: acc.usage.cost_usd_micros,
+        cache_write_tokens: acc.usage.cache_write_tokens,
+    }
+    let content = std.bytes.Bytes.into_str_lossy(move acc.content_buf)
+    let reasoning = std.bytes.Bytes.into_str_lossy(move acc.reasoning_buf)
+    let reason = if base_reason == .Stop && !tool_calls.is_empty() {
+        openvein.core.FinishReason.ToolCalls
+    } else {
+        base_reason
+    }
+    openvein.core.CompletionResponse {
+        provider: provider,
+        model: model.clone(),
+        content: content,
+        reasoning: reasoning,
+        tool_calls: tool_calls,
+        finish_reason: reason,
+        usage: usage,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Key Matching & Single-Pass JSON Cursor Helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+@inline
+priv fn trim_bytes_bounds(bs: [u8], start: u64, end: u64) -> (u64, u64) {
+    if start < end && bs[start] > ' ' && bs[end - 1u64] > ' ' {
+        return (start, end)
+    }
+    let s = start
+    let e = end
+    while s < e && is_ascii_ws(bs[s]) { s += 1u64 }
+    while e > s && is_ascii_ws(bs[e - 1u64]) { e -= 1u64 }
+    (s, e)
+}
+
+@inline
+priv fn is_done_sentinel(bs: [u8], s: u64, e: u64) -> bool {
+    e - s == 6u64
+        && bs[s] == '[' && bs[s + 1u64] == 'D' && bs[s + 2u64] == 'O'
+        && bs[s + 3u64] == 'N' && bs[s + 4u64] == 'E' && bs[s + 5u64] == ']'
+}
+
+@inline
+priv fn trim_sse_payload(raw: [u8]) -> Option<(u64, u64, bool)> {
+    let (s, e) = trim_bytes_bounds(raw, 0u64, raw.len)
+    if s >= e { return .None }
+    .Some((s, e, is_done_sentinel(raw, s, e)))
+}
+
+@inline
+priv fn starts_with_data_colon(bs: [u8], s: u64, e: u64) -> bool {
+    e - s >= 5u64
+        && bs[s] == 'd' && bs[s + 1u64] == 'a' && bs[s + 2u64] == 't'
+        && bs[s + 3u64] == 'a' && bs[s + 4u64] == ':'
+}
+
+@inline
+priv fn starts_with_event_colon(bs: [u8], s: u64, e: u64) -> bool {
+    e - s >= 6u64
+        && bs[s] == 'e' && bs[s + 1u64] == 'v' && bs[s + 2u64] == 'e'
+        && bs[s + 3u64] == 'n' && bs[s + 4u64] == 't' && bs[s + 5u64] == ':'
+}
+
+@inline
+priv fn pull_opt_str(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    let k = p.peek_kind()?
+    if k is .Str { return p.read_str()? }
+    p.skip_value()?
+    ""
+}
+
+@inline
+priv fn pull_opt_u64(mut p: std.json.Pull) -> Option<u64> fails { std.json.Bad } {
+    let k = p.peek_kind()?
+    if k is .Number {
+        let ok: Option<u64> = try { .Some(p.read_u64()?) } catch { std.json.Bad { .. } => .None }
+        if ok is .Some(v) { return .Some(v) }
+    }
+    p.skip_value()?
+    .None
+}
+
+@inline
+priv fn pull_skip_rest_array(mut p: std.json.Pull) fails { std.json.Bad } {
+    loop {
+        let .Some(_) = p.next_elem_kind()? else { break }
+        p.skip_value()?
+    }
+}
+
+@inline
+priv fn key_eq(raw: [u8], lit: str) -> bool {
+    let lb: [u8] = lit
+    raw.len == lb.len && std.bytes.eq(raw, lb)
+}
+
+priv fn is_empty_chunk(c: openvein.core.StreamChunk) -> bool {
+    c.delta_text.is_empty() && c.reasoning_delta.is_empty() && c.tool_calls.is_empty()
+        && c.finish_reason.is_none() && c.usage.is_none() && !c.done
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI / OpenRouter / DeepSeek / LlamaCpp Single-Pass SSE Parser
+// ---------------------------------------------------------------------------
+
+priv fn sse_map_openai_finish_reason(raw: str) -> Option<openvein.core.FinishReason> {
+    match raw {
+        "stop" => .Some(.Stop)
+        "length" => .Some(.Length)
+        "tool_calls" | "function_call" => .Some(.ToolCalls)
+        "content_filter" => .Some(.ContentFilter)
+        "error" => .Some(.Error)
+        _ => .None
+    }
+}
+
+priv fn pull_openai_usage_details(mut p: std.json.Pull) -> Option<u64> fails { std.json.Bad } {
+    let cached: Option<u64> = .None
+    p.enter_object()?
+    loop {
+        let .Some(k) = p.next_field_key()? else { break }
+        if key_eq(k, "cached_tokens") {
+            cached = pull_opt_u64(mut p)?
+        } else {
+            p.skip_value()?
+        }
+    }
+    cached
+}
+
+@inline
+priv fn openai_usage_key_tag(k: [u8]) -> u8 {
+    if k.len == 13u64 && std.bytes.eq(k, "prompt_tokens") { return 1u8 }
+    if k.len == 17u64 && std.bytes.eq(k, "completion_tokens") { return 2u8 }
+    if k.len == 23u64 && std.bytes.eq(k, "prompt_cache_hit_tokens") { return 3u8 }
+    if k.len == 21u64 && std.bytes.eq(k, "prompt_tokens_details") { return 4u8 }
+    0u8
+}
+
+priv fn pull_openai_usage_obj(mut p: std.json.Pull) -> openvein.core.Usage fails { std.json.Bad } {
+    let input_tokens: u64 = 0u64
+    let output_tokens: u64 = 0u64
+    let cached_direct: u64 = 0u64
+    let cached_details: Option<u64> = .None
+    p.enter_object()?
+    loop {
+        let .Some(k) = p.next_field_key()? else { break }
+        let tag = openai_usage_key_tag(k)
+        match tag {
+            1u8 => { input_tokens = pull_opt_u64(mut p)? ?? 0u64 }
+            2u8 => { output_tokens = pull_opt_u64(mut p)? ?? 0u64 }
+            3u8 => { cached_direct = pull_opt_u64(mut p)? ?? 0u64 }
+            4u8 => {
+                let vk = p.peek_kind()?
+                if vk is .Object { cached_details = pull_openai_usage_details(mut p)? }
+                else { p.skip_value()? }
+            }
+            _ => { p.skip_value()? }
+        }
+    }
+    openvein.core.Usage {
+        input_tokens: input_tokens,
+        output_tokens: output_tokens,
+        cached_tokens: cached_details ?? cached_direct,
+    }
+}
+
+priv fn pull_openai_fn_obj(mut p: std.json.Pull) -> (str, str) fails { std.json.Bad } {
+    let name = ""
+    let args = ""
+    p.enter_object()?
+    loop {
+        let .Some(k) = p.next_field_key()? else { break }
+        if key_eq(k, "name") {
+            name = pull_opt_str(mut p)?
+        } else if key_eq(k, "arguments") {
+            args = pull_opt_str(mut p)?
+        } else {
+            p.skip_value()?
+        }
+    }
+    (name, args)
+}
+
+priv fn pull_openai_tool_elem(mut p: std.json.Pull, fallback_idx: u64) -> IndexedToolDelta fails { std.json.Bad } {
+    let idx = fallback_idx
+    let id = ""
+    let name = ""
+    let args = ""
+    p.enter_object()?
+    loop {
+        let .Some(k) = p.next_field_key()? else { break }
+        if key_eq(k, "index") {
+            idx = pull_opt_u64(mut p)? ?? fallback_idx
+        } else if key_eq(k, "id") {
+            id = pull_opt_str(mut p)?
+        } else if key_eq(k, "function") {
+            let vk = p.peek_kind()?
+            if vk is .Object {
+                let (fn_name, fn_args) = pull_openai_fn_obj(mut p)?
+                name = fn_name
+                args = fn_args
+            } else {
+                p.skip_value()?
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    IndexedToolDelta {
+        index: idx,
+        call: openvein.core.ToolCall { id: id, name: name, arguments_json: args },
+    }
+}
+
+priv fn pull_openai_tool_deltas_arr(mut p: std.json.Pull) -> Vec<IndexedToolDelta> fails { std.json.Bad } {
+    let out: Vec<IndexedToolDelta> = []
+    let fallback_idx: u64 = 0u64
+    p.enter_array()?
+    loop {
+        let .Some(ek) = p.next_elem_kind()? else { break }
+        if ek is .Object {
+            out.push(pull_openai_tool_elem(mut p, fallback_idx)?)
+        } else {
+            p.skip_value()?
+        }
+        fallback_idx += 1u64
+    }
+    out
+}
+
+priv fn clone_tool_calls_from_indexed(items: [IndexedToolDelta]) -> Vec<openvein.core.ToolCall> {
+    if items.len == 0u64 { return [] }
+    let out = Vec.with_capacity<openvein.core.ToolCall>(items.len)
+    for item in items {
+        out.push(openvein.core.ToolCall {
+            id: item.call.id.clone(),
+            name: item.call.name.clone(),
+            arguments_json: item.call.arguments_json.clone(),
+        })
+    }
+    out
+}
+
+priv struct OpenAiDraft {
+    delta_text: str = ""
+    reasoning_delta: str = ""
+    finish_reason: Option<openvein.core.FinishReason> = .None
+    usage: Option<openvein.core.Usage> = .None
+    indexed_tools: Vec<IndexedToolDelta> = []
+}
+
+@inline
+priv fn openai_delta_key_tag(k: [u8]) -> u8 {
+    if k.len == 7u64 && k[0u64] == 'c' && std.bytes.eq(k, "content") { return 1u8 }
+    if k.len == 17u64 && k[0u64] == 'r' && std.bytes.eq(k, "reasoning_content") { return 2u8 }
+    if k.len == 9u64 && k[0u64] == 'r' && std.bytes.eq(k, "reasoning") { return 3u8 }
+    if k.len == 10u64 && k[0u64] == 't' && std.bytes.eq(k, "tool_calls") { return 4u8 }
+    0u8
+}
+
+@inline
+priv fn pull_openai_delta_obj(mut p: std.json.Pull, mut d: OpenAiDraft) fails { std.json.Bad } {
+    p.enter_object()?
+    loop {
+        let .Some(k) = p.next_field_key()? else { break }
+        let tag = openai_delta_key_tag(k)
+        match tag {
+            1u8 => { d.delta_text = pull_opt_str(mut p)? }
+            2u8 => {
+                let rc = pull_opt_str(mut p)?
+                if !rc.is_empty() { d.reasoning_delta = rc }
+            }
+            3u8 => {
+                if d.reasoning_delta.is_empty() { d.reasoning_delta = pull_opt_str(mut p)? }
+                else { p.skip_value()? }
+            }
+            4u8 => {
+                let vk = p.peek_kind()?
+                if vk is .Array { d.indexed_tools = pull_openai_tool_deltas_arr(mut p)? }
+                else { p.skip_value()? }
+            }
+            _ => { p.skip_value()? }
+        }
+    }
+}
+
+@inline
+priv fn pull_openai_choice0(mut p: std.json.Pull, mut d: OpenAiDraft) fails { std.json.Bad } {
+    p.enter_object()?
+    loop {
+        let .Some(k) = p.next_field_key()? else { break }
+        if k.len == 5u64 && k[0u64] == 'd' && std.bytes.eq(k, "delta") {
+            let vk = p.peek_kind()?
+            if vk is .Object { pull_openai_delta_obj(mut p, mut d)? }
+            else { p.skip_value()? }
+        } else if k.len == 13u64 && k[0u64] == 'f' && std.bytes.eq(k, "finish_reason") {
+            d.finish_reason = sse_map_openai_finish_reason(pull_opt_str(mut p)?)
+        } else {
+            p.skip_value()?
+        }
+    }
+}
+
+@inline
+priv fn pull_openai_choices_field(mut p: std.json.Pull, mut d: OpenAiDraft) fails { std.json.Bad } {
+    let vk = p.peek_kind()?
+    if !(vk is .Array) {
+        p.skip_value()?
+        return
+    }
+    p.enter_array()?
+    let .Some(first_kind) = p.next_elem_kind()? else { return }
+    if first_kind is .Object {
+        pull_openai_choice0(mut p, mut d)?
+    } else {
+        p.skip_value()?
+    }
+    pull_skip_rest_array(mut p)?
+}
+
+@inline
+priv fn pull_openai_root(bs: [u8], mut d: OpenAiDraft) -> Result<bool, str> {
+    if bs.len < 2u64 || bs[0u64] != '{' || bs[bs.len - 1u64] != '}' {
+        return .Err("invalid OpenAI SSE JSON")
+    }
+    let p = std.json.Pull.new(bs)
+    let ok = try {
+        p.enter_object()?
+        loop {
+            let .Some(k) = p.next_field_key()? else { break }
+            if k.len == 7u64 && k[0u64] == 'c' && k[1u64] == 'h' && std.bytes.eq(k, "choices") {
+                pull_openai_choices_field(mut p, mut d)?
+            } else if k.len == 5u64 && k[0u64] == 'u' && std.bytes.eq(k, "usage") {
+                let vk = p.peek_kind()?
+                if vk is .Object { d.usage = .Some(pull_openai_usage_obj(mut p)?) }
+                else { p.skip_value()? }
+            } else {
+                p.skip_value()?
+            }
+        }
+        p.offset() == bs.len
+    } catch { std.json.Bad { .. } => false }
+    if ok { .Ok(true) } else { .Err("invalid OpenAI SSE JSON") }
+}
+
+pub fn parse_sse_line_openai(data: str) -> Result<Option<openvein.core.StreamChunk>, str> {
+    let raw: [u8] = data
+    let .Some((s, e, is_done)) = trim_sse_payload(raw) else { return .Ok(.None) }
+    if is_done { return .Ok(.Some(openvein.core.StreamChunk { done: true })) }
+    let d = OpenAiDraft {}
+    let _ = pull_openai_root(raw[s..e], mut d)?
+    let tool_calls = if d.indexed_tools.is_empty() { [] } else { clone_tool_calls_from_indexed(d.indexed_tools.view_of()) }
+    let chunk = openvein.core.StreamChunk {
+        delta_text: move d.delta_text,
+        reasoning_delta: move d.reasoning_delta,
+        tool_calls: move tool_calls,
+        finish_reason: d.finish_reason,
+        usage: move d.usage,
+        done: false,
+    }
+    if is_empty_chunk(chunk) { .Ok(.None) } else { .Ok(.Some(chunk)) }
+}
+
+// ---------------------------------------------------------------------------
+// Accumulator Merging & Zero-Copy Single-Pass Byte-Level Stream Scanner
+// ---------------------------------------------------------------------------
+
+priv fn merge_usage(mut acc: StreamAccumulator, u: openvein.core.Usage) {
+    if u.input_tokens > 0u64 { acc.usage.input_tokens = u.input_tokens }
+    if u.output_tokens > 0u64 { acc.usage.output_tokens = u.output_tokens }
+    if u.cached_tokens > 0u64 { acc.usage.cached_tokens = u.cached_tokens }
+    if u.cost_usd_micros > 0u64 { acc.usage.cost_usd_micros = u.cost_usd_micros }
+    if u.cache_write_tokens > 0u64 { acc.usage.cache_write_tokens = u.cache_write_tokens }
+}
+
+priv fn find_frag_pos(frags: [StreamToolFrag], index: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < frags.len {
+        if frags[i].index == index { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn merge_indexed_tool(mut acc: StreamAccumulator, delta: IndexedToolDelta) {
+    if find_frag_pos(acc.tool_frags.view_of(), delta.index) is .Some(pos) {
+        if !delta.call.id.is_empty() && acc.tool_frags[pos].id.is_empty() {
+            acc.tool_frags[pos].id = delta.call.id.clone()
+        }
+        if !delta.call.name.is_empty() && acc.tool_frags[pos].name.is_empty() {
+            acc.tool_frags[pos].name = delta.call.name.clone()
+        }
+        if !delta.call.arguments_json.is_empty() {
+            acc.tool_frags[pos].args_buf.push_str(delta.call.arguments_json)
+        }
+        return
+    }
+    let buf = std.bytes.Bytes.new()
+    if !delta.call.arguments_json.is_empty() { buf.push_str(delta.call.arguments_json) }
+    acc.tool_frags.push(StreamToolFrag {
+        index: delta.index,
+        id: delta.call.id.clone(),
+        name: delta.call.name.clone(),
+        args_buf: buf,
+    })
+}
+
+priv fn append_complete_tools(mut acc: StreamAccumulator, calls: [openvein.core.ToolCall]) {
+    for tc in calls {
+        let buf = std.bytes.Bytes.new()
+        if !tc.arguments_json.is_empty() { buf.push_str(tc.arguments_json) }
+        let next_idx = acc.tool_frags.len()
+        acc.tool_frags.push(StreamToolFrag {
+            index: next_idx,
+            id: tc.id.clone(),
+            name: tc.name.clone(),
+            args_buf: buf,
+        })
+    }
+}
+
+priv fn apply_item(mut acc: StreamAccumulator, item: ParsedStreamItem) {
+    if !item.chunk.delta_text.is_empty() { acc.content_buf.push_str(item.chunk.delta_text) }
+    if !item.chunk.reasoning_delta.is_empty() { acc.reasoning_buf.push_str(item.chunk.reasoning_delta) }
+    if item.use_indexed_merge {
+        if !item.indexed_tools.is_empty() {
+            for td in item.indexed_tools { merge_indexed_tool(mut acc, td) }
+        }
+    } else if !item.chunk.tool_calls.is_empty() {
+        append_complete_tools(mut acc, item.chunk.tool_calls.view_of())
+    }
+    if item.chunk.finish_reason is .Some(fr) { acc.finish_reason = fr }
+    if item.chunk.usage is .Some(u) { merge_usage(mut acc, u) }
+    if item.chunk.done { acc.done = true }
+    acc.chunk_count += 1u64
+}
+
+@inline
+priv fn find_nl(bs: [u8], start: u64) -> u64 {
+    std.bytes.find_byte(bs, start, bs.len, '\n')
+}
+
+@inline
+priv fn sse_payload_start(bs: [u8], line_start: u64, line_end: u64, prefix_len: u64) -> u64 {
+    let s = line_start + prefix_len
+    if s < line_end && bs[s] == ' ' { s + 1u64 } else { s }
+}
+
+priv fn dispatch_sse_data(
+    provider: openvein.core.ProviderKind,
+    event_name: str,
+    payload: str,
+) -> Result<Option<ParsedStreamItem>, openvein.core.RouterError> {
+    let res: Result<Option<ParsedStreamItem>, str> = match provider {
+        .Anthropic => parse_anthropic_internal(event_name, payload)
+        _ => match parse_sse_line_gemini(payload) {
+            .Ok(.Some(ch)) => .Ok(.Some(plain_item(move ch, false)))
+            .Ok(.None) => .Ok(.None)
+            .Err(e) => .Err(e)
+        }
+    }
+    match res {
+        .Ok(opt) => .Ok(opt)
+        .Err(msg) => .Err(openvein.core.make_router_err("stream_parse_error", msg, provider, 200u16, false))
+    }
+}
+
+@inline
+priv fn build_openai_chunk(
+    mut acc: StreamAccumulator,
+    move d: OpenAiDraft,
+) -> Option<openvein.core.StreamChunk> {
+    if d.reasoning_delta.is_empty() && d.indexed_tools.is_empty()
+        && d.finish_reason.is_none() && d.usage.is_none()
+    {
+        if d.delta_text.is_empty() { return .None }
+        acc.content_buf.push_str(d.delta_text)
+        acc.chunk_count += 1u64
+        return .Some(openvein.core.StreamChunk { delta_text: move d.delta_text })
+    }
+    if !d.delta_text.is_empty() { acc.content_buf.push_str(d.delta_text) }
+    if !d.reasoning_delta.is_empty() { acc.reasoning_buf.push_str(d.reasoning_delta) }
+    let tool_calls: Vec<openvein.core.ToolCall> = if d.indexed_tools.is_empty() {
+        []
+    } else {
+        let calls = clone_tool_calls_from_indexed(d.indexed_tools.view_of())
+        for td in d.indexed_tools { merge_indexed_tool(mut acc, td) }
+        calls
+    }
+    if d.finish_reason is .Some(fr) { acc.finish_reason = fr }
+    if d.usage is .Some(u) { merge_usage(mut acc, u) }
+    acc.chunk_count += 1u64
+    .Some(openvein.core.StreamChunk {
+        delta_text: move d.delta_text,
+        reasoning_delta: move d.reasoning_delta,
+        tool_calls: move tool_calls,
+        finish_reason: d.finish_reason,
+        usage: move d.usage,
+        done: false,
+    })
+}
+
+priv fn scan_sse_openai(
+    provider: openvein.core.ProviderKind,
+    raw_stream: str,
+    mut acc: StreamAccumulator,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+) -> Result<bool, openvein.core.RouterError> {
+    let bs: [u8] = raw_stream
+    let pos: u64 = 0u64
+    while pos < bs.len {
+        let b0 = bs[pos]
+        if b0 == '\n' { pos += 1u64; continue }
+        if b0 == '\r' && pos + 1u64 < bs.len && bs[pos + 1u64] == '\n' { pos += 2u64; continue }
+        let line_start = pos
+        let nl = find_nl(bs, pos)
+        let end = if nl > pos && bs[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        pos = if nl < bs.len { nl + 1u64 } else { bs.len }
+        if !starts_with_data_colon(bs, line_start, end) { continue }
+        let pstart = sse_payload_start(bs, line_start, end, 5u64)
+        let (s, e) = trim_bytes_bounds(bs, pstart, end)
+        if s >= e { continue }
+        if is_done_sentinel(bs, s, e) {
+            acc.done = true
+            acc.chunk_count += 1u64
+            if !on_chunk(openvein.core.StreamChunk { done: true }) { return .Ok(false) }
+            continue
+        }
+        let d = OpenAiDraft {}
+        if pull_openai_root(bs[s..e], mut d) is .Err(msg) {
+            return .Err(openvein.core.make_router_err("stream_parse_error", msg, provider, 200u16, false))
+        }
+        let .Some(chunk) = build_openai_chunk(mut acc, move d) else { continue }
+        if !on_chunk(chunk) { return .Ok(false) }
+    }
+    .Ok(true)
+}
+
+priv fn scan_ndjson_ollama(
+    raw_stream: str,
+    mut acc: StreamAccumulator,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+) -> Result<bool, openvein.core.RouterError> {
+    let bs: [u8] = raw_stream
+    let pos: u64 = 0u64
+    while pos < bs.len {
+        let nl = find_nl(bs, pos)
+        let end = if nl > pos && bs[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        let line_start = pos
+        pos = if nl < bs.len { nl + 1u64 } else { bs.len }
+        let parsed = match parse_ollama_bytes(bs[line_start..end]) {
+            .Ok(opt) => opt
+            .Err(msg) => return .Err(openvein.core.make_router_err("stream_parse_error", msg, .Ollama, 200u16, false))
+        }
+        let .Some(ch) = parsed else { continue }
+        let item = plain_item(move ch, false)
+        apply_item(mut acc, item)
+        if !on_chunk(item.chunk) { return .Ok(false) }
+    }
+    .Ok(true)
+}
+
+priv fn scan_sse_lines(
+    provider: openvein.core.ProviderKind,
+    raw_stream: str,
+    mut acc: StreamAccumulator,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+) -> Result<bool, openvein.core.RouterError> {
+    let bs: [u8] = raw_stream
+    let pos: u64 = 0u64
+    let current_event = ""
+    while pos < bs.len {
+        let line_start = pos
+        let nl = find_nl(bs, pos)
+        let end = if nl > pos && bs[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        pos = if nl < bs.len { nl + 1u64 } else { bs.len }
+        if end <= line_start {
+            current_event = ""
+            continue
+        }
+        if bs[line_start] == ':' { continue }
+        if starts_with_data_colon(bs, line_start, end) {
+            let pstart = sse_payload_start(bs, line_start, end, 5u64)
+            let payload = raw_stream[pstart..end]
+            let .Some(item) = dispatch_sse_data(provider, current_event, payload)? else { continue }
+            apply_item(mut acc, item)
+            if !on_chunk(item.chunk) { return .Ok(false) }
+            continue
+        }
+        if starts_with_event_colon(bs, line_start, end) {
+            let estart = sse_payload_start(bs, line_start, end, 6u64)
+            current_event = raw_stream[estart..end].trim().clone()
+        }
+    }
+    .Ok(true)
+}
+
+/// Parses a complete SSE (OpenAI, OpenRouter, DeepSeek, LlamaCpp, Anthropic, Gemini)
+/// or NDJSON (Ollama) stream body in a single O(N) byte-level pass.
+pub fn parse_stream_body(
+    provider: openvein.core.ProviderKind,
+    model: str,
+    raw_stream: str,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    let hint = if raw_stream.len() > 256u64 { raw_stream.len() / 4u64 } else { 64u64 }
+    let acc = new_acc_with_hint(hint)
+    match provider {
+        .Ollama => { let _ = scan_ndjson_ollama(raw_stream, mut acc, on_chunk)? }
+        .Anthropic | .Gemini => { let _ = scan_sse_lines(provider, raw_stream, mut acc, on_chunk)? }
+        _ => { let _ = scan_sse_openai(provider, raw_stream, mut acc, on_chunk)? }
+    }
+    .Ok(StreamAccumulator.finish(move acc, provider, model))
+}

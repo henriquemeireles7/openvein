@@ -1,0 +1,60 @@
+namespace openvein.cli
+
+// ---------------------------------------------------------------------------
+// Zero-SQLite / Zero-TOML Lightweight CLI Dispatch (`openvein.cli_lite`)
+// ---------------------------------------------------------------------------
+
+priv fn lite_unsupported(cmd: str) -> (i32, str) {
+    cli_err(2i32, "lite_unsupported", "command '${cmd}' requires the full openvein binary (build openvein.cli.main)")
+}
+
+priv fn dispatch_stateless_cmd(cmd: str, rest: [str]) -> Option<(i32, str)>
+    needs { std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+{
+    match cmd {
+        "guard" => .Some(cmd_guard(rest))
+        "doctor" => .Some(cmd_doctor(rest))
+        "session" => .Some(cmd_session(rest))
+        "batch" => .Some(cmd_batch(rest))
+        "bench" => .Some(cmd_bench(rest))
+        "tool" => .Some(cmd_tool(rest))
+        "context" => .Some(cmd_context(rest))
+        "route" => .Some(cmd_route(rest))
+        "rerank" => .Some(cmd_rerank(rest))
+        "mcp" => .Some(cmd_mcp(rest))
+        "models" => .Some(cmd_discover(rest, false))
+        "ps" => .Some(cmd_discover(rest, true))
+        "redteam" => .Some(cmd_redteam(rest))
+        _ => .None
+    }
+}
+
+priv fn dispatch_cmd_lite(cmd: str, rest: [str]) -> (i32, str)
+    needs { std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+{
+    if dispatch_stateless_cmd(cmd, rest) is .Some(reply) { return reply }
+    match cmd {
+        "help" | "--help" | "-h" => (0i32, usage_text())
+        "version" | "--version" | "-V" => (0i32, "openvein-lite ${openvein.core.version()} (Blood ${CLI_TOOLCHAIN})")
+        "complete" => cmd_complete_lite(rest)
+        "agent" => cmd_agent_lite(rest)
+        "keys" => if !rest.is_empty() && rest[0u64] == "check" { cmd_keys_check(rest) } else { lite_unsupported("keys") }
+        "serve" | "usage" | "trace" | "config" | "experiments" | "eval" => lite_unsupported(cmd)
+        _ => cli_err(2i32, "unknown_command", "unknown command '${cmd}'. Run 'openvein --help' for usage.")
+    }
+}
+
+/// Runs the zero-SQLite, zero-TOML lightweight CLI surface so `openvein.cli_lite`
+/// keeps the zero-key/local release binary small via whole-program DCE.
+pub fn run_cli_lite(args: [str]) -> (i32, str)
+    needs { std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+{
+    if args.is_empty() {
+        return (0i32, usage_text())
+    }
+    match help_reply(args) {
+        .Some(reply) => return reply
+        .None => {}
+    }
+    help_on_bad_args(args, move dispatch_cmd_lite(args[0u64], args[1u64..]))
+}

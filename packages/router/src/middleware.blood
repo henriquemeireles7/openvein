@@ -1,0 +1,361 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Router middleware: ordered before/after/on_error hooks around dispatch, plus
+// `RouterHost`, which owns the ledger and telemetry sinks (linear resources the
+// plain `Router` cannot hold) and auto-wires them from `RouterConfig`.
+// ---------------------------------------------------------------------------
+
+pub const ROUTER_MAX_MIDDLEWARE: u64 = 32u64
+
+/// What a `before_request` hook wants the router to do next.
+pub enum MiddlewareDecision {
+    Continue,
+    ShortCircuit { resp: openvein.core.CompletionResponse },
+    Reject { err: openvein.core.RouterError },
+}
+
+/// One link in the chain. `before_request` hooks run in registration order;
+/// `after_response` and `on_error` hooks run in reverse order. Hooks are plain
+/// `fn`s (no captures); start from `RouterMiddleware.new` and replace the hooks you need.
+pub struct RouterMiddleware {
+    pub name: str
+    pub before_request: fn(mut openvein.core.CompletionRequest) -> MiddlewareDecision
+    pub after_response: fn(openvein.core.CompletionRequest, mut openvein.core.CompletionResponse) -> Option<openvein.core.RouterError>
+    pub on_error: fn(openvein.core.CompletionRequest, openvein.core.RouterError) -> Option<openvein.core.RouterError>
+}
+
+@derive(Eq, Show)
+pub struct MiddlewareStats {
+    pub short_circuits: u64 = 0u64
+    pub rejections: u64 = 0u64
+    pub after_rejections: u64 = 0u64
+}
+
+pub fn mw_pass_before(mut _req: openvein.core.CompletionRequest) -> MiddlewareDecision {
+    .Continue
+}
+
+pub fn mw_pass_after(
+    _req: openvein.core.CompletionRequest,
+    mut _resp: openvein.core.CompletionResponse,
+) -> Option<openvein.core.RouterError> {
+    .None
+}
+
+pub fn mw_pass_error(
+    _req: openvein.core.CompletionRequest,
+    _err: openvein.core.RouterError,
+) -> Option<openvein.core.RouterError> {
+    .None
+}
+
+/// A middleware whose hooks all pass through; set the fields you need.
+pub fn RouterMiddleware.new(name: str) -> RouterMiddleware {
+    RouterMiddleware {
+        name: name.clone(),
+        before_request: mw_pass_before,
+        after_response: mw_pass_after,
+        on_error: mw_pass_error,
+    }
+}
+
+/// Appends a middleware. Returns false (and ignores it) past `ROUTER_MAX_MIDDLEWARE`.
+pub fn Router.use_middleware(mut r: Router, m: RouterMiddleware) -> bool {
+    if r.middleware.len() >= ROUTER_MAX_MIDDLEWARE { return false }
+    r.middleware.push(m.clone())
+    true
+}
+
+pub fn Router.middleware_names(r: Router) -> Vec<str> {
+    let out = Vec.with_capacity<str>(r.middleware.len())
+    for m in r.middleware { out.push(m.name.clone()) }
+    out
+}
+
+@inline
+priv fn router_has_chain(r: Router) -> bool {
+    !r.middleware.is_empty() || guard_active(r.config.guardrails)
+}
+
+priv fn mw_run_before(r: Router, mut req: openvein.core.CompletionRequest) -> MiddlewareDecision {
+    for m in r.middleware {
+        let f = m.before_request
+        let d = f(mut req)
+        if !(d is .Continue) { return d.clone() }
+    }
+    .Continue
+}
+
+priv fn mw_run_after(
+    r: Router,
+    req: openvein.core.CompletionRequest,
+    mut resp: openvein.core.CompletionResponse,
+) -> Option<openvein.core.RouterError> {
+    let i = r.middleware.len()
+    while i > 0u64 {
+        i -= 1u64
+        let f = r.middleware[i].after_response
+        let o = f(req, mut resp)
+        if o is .Some(e) { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn mw_run_on_error(
+    r: Router,
+    req: openvein.core.CompletionRequest,
+    err: openvein.core.RouterError,
+) -> openvein.core.RouterError {
+    let cur = err.clone()
+    let i = r.middleware.len()
+    while i > 0u64 {
+        i -= 1u64
+        let f = r.middleware[i].on_error
+        let next: Option<openvein.core.RouterError> = match f(req, cur) {
+            .Some(e) => .Some(e.clone())
+            .None => .None
+        }
+        if next is .Some(e) { cur = e.clone() }
+    }
+    cur
+}
+
+/// Middleware path: before hooks, dispatch (unless short-circuited), after hooks.
+/// Errors from any stage pass through the `on_error` hooks.
+priv fn router_complete_chained(
+    mut r: Router,
+    req: openvein.core.CompletionRequest,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let work = req.clone()
+    if !guard_before(r.config.guardrails, mut work, mut r.guard_events) {
+        r.mw_stats.rejections += 1u64
+        return .Err(guard_error())
+    }
+    let decision = mw_run_before(r, mut work)
+    if !r.middleware.is_empty() && decision is .Continue && work != req {
+        if !guard_before(r.config.guardrails, mut work, mut r.guard_events) {
+            r.mw_stats.rejections += 1u64
+            return .Err(guard_error())
+        }
+    }
+    let resp = match decision {
+        .Reject { err } => {
+            r.mw_stats.rejections += 1u64
+            return .Err(mw_run_on_error(r, work, err))
+        }
+        .ShortCircuit { resp } => {
+            r.mw_stats.short_circuits += 1u64
+            resp.clone()
+        }
+        .Continue => match router_dispatch(mut r, work, on_chunk, mock_fn) {
+            .Ok(ok) => ok
+            .Err(err) => return .Err(mw_run_on_error(r, work, err))
+        }
+    }
+    if mw_run_after(r, work, mut resp) is .Some(err) {
+        r.mw_stats.after_rejections += 1u64
+        return .Err(mw_run_on_error(r, work, err))
+    }
+    if !guard_after(r.config.guardrails, mut resp, mut r.guard_events) {
+        r.mw_stats.after_rejections += 1u64
+        return .Err(guard_error())
+    }
+    if guard_output_active(r.config.guardrails) && !(work.response_format is .Text) && resp.tool_calls.is_empty() {
+        if r.config.max_validation_retries == 0u32 && openvein.core.validate_structured_output(resp.content, work.response_format).is_err() {
+            return .Err(guard_error())
+        }
+    }
+    .Ok(move resp)
+}
+
+// ---------------------------------------------------------------------------
+// RouterHost: Router + ledger/telemetry sink adapters.
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct SinkStats {
+    pub ledger_writes: u64 = 0u64
+    pub telemetry_writes: u64 = 0u64
+    pub sink_errors: u64 = 0u64
+}
+
+/// Owns a `Router` plus optional usage ledger and telemetry sinks. Every
+/// completion is recorded to the ledger and emitted as telemetry; errors are
+/// emitted as telemetry errors. Sink failures never fail the request: they
+/// are counted in `stats.sink_errors`. Must be released with `RouterHost.close`.
+pub struct RouterHost {
+    pub router: Router
+    priv ledgers: Vec<UsageLedger> = []
+    priv telemetries: Vec<RouterTelemetry> = []
+    pub stats: SinkStats = SinkStats {}
+}
+
+pub fn RouterHost.new(router: Router) -> RouterHost {
+    RouterHost { router: router.clone() }
+}
+
+/// Builds a host and auto-wires the ledger (`ledger_db_path`) and telemetry
+/// (`telemetry_path`, `telemetry_project_id`) sinks the config names.
+pub fn RouterHost.open(config: RouterConfig) -> Result<RouterHost, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let h = RouterHost.new(Router.new(config))
+    let ledger_path = config.ledger_db_path.trim()
+    if !ledger_path.is_empty() {
+        match try UsageLedger.open(ledger_path) {
+            .Ok(l) => RouterHost.attach_ledger(mut h, move l)
+            .Err(_) => {
+                RouterHost.close(move h)
+                return .Err("router ledger could not be opened")
+            }
+        }
+    }
+    let tel_path = config.telemetry_path.trim()
+    if !tel_path.is_empty() {
+        match try RouterTelemetry.open(tel_path, config.telemetry_project_id) {
+            .Ok(t) => RouterHost.attach_telemetry(mut h, move t)
+            .Err(_) => {
+                RouterHost.close(move h)
+                return .Err("router telemetry sink could not be opened")
+            }
+        }
+    }
+    .Ok(move h)
+}
+
+/// Attaches a usage ledger, closing any previous one.
+pub fn RouterHost.attach_ledger(mut h: RouterHost, move l: UsageLedger) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut h.ledgers, Vec.new_linear<UsageLedger>())
+    host_drop_ledgers(move old)
+    h.ledgers.push_linear(move l)
+}
+
+/// Attaches a telemetry sink, closing any previous one.
+pub fn RouterHost.attach_telemetry(mut h: RouterHost, move t: RouterTelemetry) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut h.telemetries, Vec.new_linear<RouterTelemetry>())
+    host_drop_telemetries(move old)
+    h.telemetries.push_linear(move t)
+}
+
+pub fn RouterHost.has_ledger(h: RouterHost) -> bool { !h.ledgers.is_empty() }
+
+pub fn RouterHost.has_telemetry(h: RouterHost) -> bool { !h.telemetries.is_empty() }
+
+/// Ledger totals for one session, or `.None` when no ledger is attached or the read fails.
+pub fn RouterHost.ledger_session_totals(mut h: RouterHost, session_id: str) -> Option<LedgerTotals> needs { std.sys.Fs } {
+    if h.ledgers.is_empty() { return .None }
+    match try UsageLedger.session_totals(mut h.ledgers[0], session_id) {
+        .Ok(t) => .Some(t)
+        .Err(_) => .None
+    }
+}
+
+/// Releases the sinks (closes the ledger database and the telemetry file).
+pub fn RouterHost.close(move h: RouterHost) needs { std.sys.Fs } {
+    let hh = move h
+    host_drop_ledgers(move hh.ledgers)
+    host_drop_telemetries(move hh.telemetries)
+}
+
+priv fn host_drop_ledgers(move v: Vec<UsageLedger>) needs { std.sys.Fs } {
+    Vec.drain_with(move v) { move l => UsageLedger.close(move l) }
+}
+
+priv fn host_drop_telemetries(move v: Vec<RouterTelemetry>) needs { std.sys.Fs } {
+    Vec.drain_with(move v) { move t => RouterTelemetry.close(move t) }
+}
+
+priv fn host_trace_id(req: openvein.core.CompletionRequest) -> str {
+    let t = openvein.core.meta_value(req.metadata.view_of(), "trace_id")
+    if !t.is_empty() { return t }
+    if !req.session_id.is_empty() { return req.session_id.clone() }
+    "router"
+}
+
+priv fn host_record_success(
+    mut h: RouterHost,
+    req: openvein.core.CompletionRequest,
+    resp: openvein.core.CompletionResponse,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if !h.ledgers.is_empty() {
+        match try record_completion_to_ledger(mut h.ledgers[0], req, resp) {
+            .Ok(_) => h.stats.ledger_writes += 1u64
+            .Err(_) => h.stats.sink_errors += 1u64
+        }
+    }
+    if !h.telemetries.is_empty() {
+        let ts = router_wall_ms()
+        match try TelemetryMiddleware.after_response(mut h.telemetries[0], req, resp, ts) {
+            .Ok(_) => h.stats.telemetry_writes += 1u64
+            .Err(_) => h.stats.sink_errors += 1u64
+        }
+    }
+}
+
+priv fn host_record_failure(mut h: RouterHost, req: openvein.core.CompletionRequest, err: openvein.core.RouterError) needs { std.sys.Fs, std.sys.Clock } {
+    let empty = openvein.core.Usage {}
+    if !h.ledgers.is_empty() && err.usage != empty {
+        let spent = openvein.core.CompletionResponse {
+            provider: err.provider, model: req.model.clone(), usage: err.usage.clone(), raw_status: err.status,
+        }
+        match try record_completion_to_ledger(mut h.ledgers[0], req, spent) {
+            .Ok(_) => h.stats.ledger_writes += 1u64
+            .Err(_) => h.stats.sink_errors += 1u64
+        }
+    }
+    if h.telemetries.is_empty() { return }
+    match try RouterTelemetry.emit_error(mut h.telemetries[0], err, router_wall_ms()) {
+        .Ok(_) => h.stats.telemetry_writes += 1u64
+        .Err(_) => h.stats.sink_errors += 1u64
+    }
+}
+
+/// `Router.complete_with_mock` plus ledger/telemetry recording.
+pub fn RouterHost.complete_with_mock(
+    mut h: RouterHost,
+    req: openvein.core.CompletionRequest,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let res = Router.complete_with_mock(mut h.router, req, on_chunk, mock_fn)
+    if !h.ledgers.is_empty() && !h.router.trace.spans.is_empty() && h.router.trace.active.is_none() {
+        let saved = try UsageLedger.record_spans(mut h.ledgers[0], h.router.trace.spans.view_of())
+        if saved is .Err(_) { h.stats.sink_errors += 1u64 }
+        h.router.trace = TraceBuffer {}
+    }
+    match res {
+        .Ok(resp) => host_record_success(mut h, req, resp)
+        .Err(err) => host_record_failure(mut h, req, err)
+    }
+    res
+}
+
+/// `Router.complete` plus ledger/telemetry recording.
+pub fn RouterHost.complete(
+    mut h: RouterHost,
+    req: openvein.core.CompletionRequest,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let non_stream = req.clone()
+    non_stream.stream = false
+    RouterHost.complete_with_mock(mut h, non_stream, noop_chunk_cb, default_unconfigured_mock)
+}
+
+/// `Router.complete_stream` plus ledger/telemetry recording.
+pub fn RouterHost.complete_stream(
+    mut h: RouterHost,
+    req: openvein.core.CompletionRequest,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let stream_req = req.clone()
+    stream_req.stream = true
+    RouterHost.complete_with_mock(mut h, stream_req, on_chunk, default_unconfigured_mock)
+}

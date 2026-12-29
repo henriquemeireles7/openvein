@@ -1,0 +1,82 @@
+namespace openvein.router
+
+@derive(std.Json, Eq, Show)
+pub struct EmbeddingRequest {
+    pub model: str
+    pub input: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EmbeddingResponse {
+    pub model: str
+    pub embedding: Vec<f64>
+}
+
+pub fn embedding_plan(t: openvein.core.RouteTarget, q: EmbeddingRequest, key: str) -> Result<ProviderHttpPlan, str> {
+    let .Ok(base) = wire_validate_base_url(t) else { return .Err("invalid provider URL") }
+    if wire_validate_headers_input(t, key) is .Err(_) { return .Err("invalid key") }
+    if t.provider == .Gemini {
+        let model = validate_gemini_model_id(q.model)?
+        let body = "{\"content\":{\"parts\":[{\"text\":${std.json.encode(q.input)}}]}}"
+        return .Ok(ProviderHttpPlan { url: "${base}/models/${model}:embedContent", headers: build_gemini_headers(key), body_json: body, is_local: false })
+    }
+    let path = match t.provider {
+        .Ollama => "/api/embed"
+        .OpenAI | .LlamaCpp | .OpenRouter => "/embeddings"
+        _ => return .Err("unsupported embedding provider")
+    }
+    .Ok(ProviderHttpPlan {
+        url: "${base}${path}", headers: build_openai_headers(t, key),
+        body_json: std.json.encode(q), is_local: openvein.core.is_local_provider(t.provider),
+    })
+}
+
+
+priv fn embedding_values(provider: openvein.core.ProviderKind, body: str) -> Option<str> {
+    let root = std.json.Cursor.new(body)
+    if provider == .Gemini {
+        let .Some(obj) = cursor_field_opt(root, "embedding") else { return .None }
+        let .Some(vals) = cursor_field_opt(obj, "values") else { return .None }
+        return .Some(cursor_raw_or(vals,"[]"))
+    }
+    let name = if provider == .Ollama { "embeddings" } else { "data" }
+    let .Some(arr) = cursor_field_opt(root,name) else { return .None }
+    let .Ok(.Some(obj)) = try arr.next_elem() else { return .None }
+    if provider == .Ollama { return .Some(cursor_raw_or(obj,"[]")) }
+    let .Some(vals) = cursor_field_opt(obj,"embedding") else { return .None }
+    .Some(cursor_raw_or(vals,"[]"))
+}
+
+pub fn embed(cfg: RouterConfig, q: EmbeddingRequest) -> Result<EmbeddingResponse, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    if cfg.targets.is_empty() || q.input.is_empty() || q.model.is_empty() { return .Err("model and input required") }
+    let t = cfg.targets[0u64]
+    if t.provider == .Mock {
+        let bytes: [u8] = q.input
+        let hash = std.crypto.sha256(bytes)
+        let v: Vec<f64> = []
+        for b in hash { v.push(b.to_f64() / 127.5 - 1.0) }
+        return .Ok(EmbeddingResponse { model: q.model.clone(), embedding: move v })
+    }
+    let .Ok(key) = resolve_api_key(t, cfg.vault_path, cfg.vault_passphrase) else { return .Err("key unavailable") }
+    let plan = embedding_plan(t, q, key)?
+    let .Ok(res) = http_post_provider(plan.url, plan.headers.view_of(), plan.body_json, plan.is_local, t.timeout_ms, 4194304u64) else { return .Err("embedding unavailable") }
+    if res.status != 200u16 { return .Err("embedding request rejected") }
+    let .Some(values) = embedding_values(t.provider, res.body) else { return .Err("missing vector") }
+    let .Ok(v) = try std.json.decode<Vec<f64>>(values) else { return .Err("invalid vector") }
+    if v.is_empty() || v.len() > 65536u64 { return .Err("invalid dimensions") }
+    .Ok(EmbeddingResponse { model: q.model.clone(), embedding: move v })
+}
+
+priv fn gw_embed(cfg: RouterConfig, req: bloodkit.http.HttpRequest, id: str) -> bloodkit.http.HttpResponse
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let start = std.sys.Clock.now()
+    let .Ok(q) = try std.json.decode<EmbeddingRequest>(req.body) else { return bloodkit.http.error_response(400u16,"model and input required") }
+    let .Ok(v) = embed(cfg,q) else { return bloodkit.http.error_response(502u16,"embedding failed") }
+    let body = "{\"object\":\"list\",\"model\":${std.json.encode(v.model)},\"data\":[{\"index\":0,\"object\":\"embedding\",\"embedding\":${std.json.encode(v.embedding)}}]}"
+    let res = bloodkit.http.json_response(200u16, body)
+    gw_reply(mut res, .Bypass, openvein.core.provider_name(cfg.targets[0u64].provider), 0u64, start, id)
+    res
+}

@@ -1,0 +1,5 @@
+namespace openvein.pi
+
+pub fn package_name() -> str {
+    "openvein.pi"
+}

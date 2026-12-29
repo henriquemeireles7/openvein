@@ -1,0 +1,615 @@
+namespace openvein.router
+
+// Tenant- and model-scoped cache. Never retain prompts or replay tool calls.
+// Hosts supply embeddings and a trusted scope covering system prompt, policy,
+// and embedding version. Avoid a payload scan by fetching only the best match.
+pub const SEMANTIC_HIT: str = "SEMANTIC_HIT"
+pub const SEMANTIC_MAX_DIM: u64 = 4096u64
+pub const SEMANTIC_THRESHOLD: f64 = 0.95
+
+priv const SEMANTIC_PREFIX_DIM: u64 = 256u64
+priv const SEMANTIC_CACHE_MAX_SLOTS: u64 = 4u64
+priv const SEMANTIC_CAUCHY_EPS: f64 = 1.0e-5
+priv const SEMANTIC_SCOPE_CAP: i64 = 2000i64
+priv const SEMANTIC_SCHEMA_VERSION: i64 = 1i64
+
+priv struct SemanticSlot {
+    scope: str
+    model: str
+    dim: u64
+    prefix_len: u64
+    tail_len: u64
+    ids: Vec<i64>
+    created: Vec<i64>
+    expires: Vec<i64>
+    tail_norms: Vec<f64>
+    prefix: Vec<f32>
+    tail: Vec<f32>
+}
+
+pub struct SemanticCache {
+    priv db: bsqlite.Database
+    priv busy: bloodkit.sqlite.BusyStats = bloodkit.sqlite.BusyStats {}
+    priv has_data_version: bool = false
+    priv local_gen: u64 = 0u64
+    priv cached_db_ver: i64 = -1i64
+    priv cached_local_gen: u64 = 0u64
+    priv slots: Vec<SemanticSlot> = []
+}
+
+@derive(Eq, Show)
+pub struct SemanticMatch {
+    pub status: str
+    pub similarity: f64
+    pub content: str
+}
+
+priv fn apply_semantic_schema_ddl(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS semantic_cache(id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, model TEXT NOT NULL, embedding BLOB NOT NULL, content TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS semantic_scope ON semantic_cache(scope, model, id)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS semantic_cache_meta (id INTEGER PRIMARY KEY CHECK(id=1), gen INTEGER NOT NULL)")?
+    let _ = db.exec("INSERT OR IGNORE INTO semantic_cache_meta (id, gen) VALUES (1, 1)")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS tr_sc_ins AFTER INSERT ON semantic_cache BEGIN UPDATE semantic_cache_meta SET gen = gen + 1 WHERE id = 1; END")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS tr_sc_del AFTER DELETE ON semantic_cache BEGIN UPDATE semantic_cache_meta SET gen = gen + 1 WHERE id = 1; END")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS tr_sc_upd AFTER UPDATE ON semantic_cache BEGIN UPDATE semantic_cache_meta SET gen = gen + 1 WHERE id = 1; END")?
+    // Per-scope row counts let store skip the eviction scan until a scope exceeds its cap.
+    // Backfill only runs once, before the count triggers exist, inside one write transaction.
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS semantic_cache_counts (scope TEXT NOT NULL, model TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(scope, model))")?
+    let _ = db.exec("INSERT OR IGNORE INTO semantic_cache_counts (scope, model, n) SELECT scope, model, COUNT(*) FROM semantic_cache WHERE NOT EXISTS (SELECT 1 FROM semantic_cache_counts) GROUP BY scope, model")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS tr_sc_cnt_ins AFTER INSERT ON semantic_cache BEGIN INSERT OR IGNORE INTO semantic_cache_counts (scope, model, n) VALUES (NEW.scope, NEW.model, 0); UPDATE semantic_cache_counts SET n = n + 1 WHERE scope = NEW.scope AND model = NEW.model; END")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS tr_sc_cnt_del AFTER DELETE ON semantic_cache BEGIN UPDATE semantic_cache_counts SET n = n - 1 WHERE scope = OLD.scope AND model = OLD.model; END")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS tr_sc_cnt_upd AFTER UPDATE OF scope, model ON semantic_cache BEGIN UPDATE semantic_cache_counts SET n = n - 1 WHERE scope = OLD.scope AND model = OLD.model; INSERT OR IGNORE INTO semantic_cache_counts (scope, model, n) VALUES (NEW.scope, NEW.model, 0); UPDATE semantic_cache_counts SET n = n + 1 WHERE scope = NEW.scope AND model = NEW.model; END")?
+    let _ = db.exec("PRAGMA user_version = 1")?
+}
+
+priv fn ensure_semantic_schema(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if bloodkit.sqlite.current_user_version(mut db)? >= SEMANTIC_SCHEMA_VERSION { return }
+    let busy = bloodkit.sqlite.BusyStats {}
+    semantic_begin_immediate(mut db, mut busy)?
+    let res = try {
+        if bloodkit.sqlite.current_user_version(mut db)? < SEMANTIC_SCHEMA_VERSION {
+            apply_semantic_schema_ddl(mut db)?
+        }
+        let _ = db.exec("COMMIT")?
+    }
+    if res is .Err(e) {
+        let _rb = try db.exec("ROLLBACK")
+        fail e
+    }
+}
+
+priv fn probe_data_version(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    match try db.query("PRAGMA data_version") {
+        .Ok(rs) => !rs.rows.is_empty()
+        .Err(_) => false
+    }
+}
+
+priv fn read_semantic_db_version(mut db: bsqlite.Database, has_data_version: bool) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = if has_data_version {
+        db.query("PRAGMA data_version")?
+    } else {
+        db.query("SELECT gen FROM semantic_cache_meta WHERE id = 1")?
+    }
+    if rs.rows.is_empty() { 0i64 } else { bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64) }
+}
+
+pub fn SemanticCache.open(path: str) -> SemanticCache needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = bloodkit.sqlite.open_wal_db(path)?
+    if (try ensure_semantic_schema(mut db)) is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    let has_dv = probe_data_version(mut db)
+    SemanticCache { db: move db, has_data_version: has_dv }
+}
+
+pub fn SemanticCache.close(move cache: SemanticCache) needs { std.sys.Fs } {
+    let c = move cache
+    bsqlite.Database.close(move c.db)
+}
+
+priv fn semantic_scope_ok(scope: str, model: str) -> bool {
+    !scope.trim().is_empty() && !model.trim().is_empty() && scope.len() <= 256u64 && model.len() <= 256u64
+}
+
+priv fn norm_square_split(v: [f32]) -> (f64, f64) {
+    if v.is_empty() || v.len > SEMANTIC_MAX_DIM { return (0.0, 0.0) }
+    let pref_len = if v.len < SEMANTIC_PREFIX_DIM { v.len } else { SEMANTIC_PREFIX_DIM }
+    let pref_sum = 0.0
+    let i: u64 = 0u64
+    while i < pref_len {
+        let x = v[i]
+        if !std.f32.is_finite(x) { return (0.0, 0.0) }
+        let xd = x.to_f64()
+        pref_sum += xd * xd
+        i += 1u64
+    }
+    let tail_sum = 0.0
+    while i < v.len {
+        let x = v[i]
+        if !std.f32.is_finite(x) { return (0.0, 0.0) }
+        let xd = x.to_f64()
+        tail_sum += xd * xd
+        i += 1u64
+    }
+    (pref_sum + tail_sum, tail_sum)
+}
+
+priv fn semantic_store_params(scope: str, model: str, v: [f32], content: str, now: i64, ttl: i64) -> Vec<bsqlite.OwnedVal> {
+    let bytes = std.bytes.Bytes.with_capacity(v.len * 4u64)
+    for x in v { bytes.push_u32_le(std.f32.to_bits(x)) }
+    [
+        bloodkit.sqlite.sql_text(scope), bloodkit.sqlite.sql_text(model),
+        bsqlite.OwnedVal.blob(bytes.view_of()), bloodkit.sqlite.sql_text(content),
+        bloodkit.sqlite.sql_int(now), bloodkit.sqlite.sql_int(now + ttl),
+    ]
+}
+
+/// Oldest ids to drop so the scope stays at its cap after one more row.
+priv fn semantic_evict_ids(mut db: bsqlite.Database, scope: str, model: str) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(scope), bloodkit.sqlite.sql_text(model)]
+    let rs = db.query_params("SELECT n FROM semantic_cache_counts WHERE scope=?1 AND model=?2", params.view_of())?
+    let n = if rs.rows.is_empty() { 0i64 } else { bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64) }
+    let ids: Vec<i64> = []
+    if n + 1i64 <= SEMANTIC_SCOPE_CAP { return ids }
+    params.push(bloodkit.sqlite.sql_int(n + 1i64 - SEMANTIC_SCOPE_CAP))
+    let old = db.query_params("SELECT id FROM semantic_cache WHERE scope=?1 AND model=?2 ORDER BY id ASC LIMIT ?3", params.view_of())?
+    for row in old.rows { ids.push(bloodkit.sqlite.row_i64(row, 0u64)) }
+    ids
+}
+
+priv fn semantic_begin_immediate(mut db: bsqlite.Database, mut stats: bloodkit.sqlite.BusyStats) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let attempt: i64 = 0i64
+    let limit = bloodkit.sqlite.DEFAULT_BUSY_MAX_TRIES
+    while attempt + 1i64 < limit {
+        match try db.exec("BEGIN IMMEDIATE") {
+            .Ok(_) => return
+            .Err(.Busy) => {
+                let wait_ms = std.num.min((attempt + 1i64) * 5i64, 50i64)
+                stats.retries += 1u64
+                stats.total_backoff_ms += wait_ms.to_u64()
+                std.time.sleep(std.time.millis(wait_ms))
+            }
+            .Err(e) => fail e
+        }
+        attempt += 1i64
+    }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+}
+
+priv fn semantic_vec_swap_chunk(mut buf: Vec<f32>, dst_row: u64, src_row: u64, width: u64) {
+    if width == 0u64 { return }
+    if dst_row < src_row {
+        let dst = dst_row * width
+        let src = src_row * width
+        let k: u64 = 0u64
+        while k < width {
+            buf[dst + k] = buf[src + k]
+            k += 1u64
+        }
+    }
+    let k: u64 = 0u64
+    while k < width {
+        let _ = try buf.pop()
+        k += 1u64
+    }
+}
+
+priv fn semantic_slot_swap_remove(mut slot: SemanticSlot, idx: u64) {
+    let last = slot.ids.len() - 1u64
+    if idx < last {
+        slot.ids[idx] = slot.ids[last]
+        slot.created[idx] = slot.created[last]
+        slot.expires[idx] = slot.expires[last]
+        slot.tail_norms[idx] = slot.tail_norms[last]
+    }
+    let _ = try slot.ids.pop()
+    let _ = try slot.created.pop()
+    let _ = try slot.expires.pop()
+    let _ = try slot.tail_norms.pop()
+    semantic_vec_swap_chunk(mut slot.prefix, idx, last, slot.prefix_len)
+    semantic_vec_swap_chunk(mut slot.tail, idx, last, slot.tail_len)
+}
+
+priv fn semantic_slot_evict_ids(mut slot: SemanticSlot, evict_ids: [i64]) {
+    for eid in evict_ids {
+        let idx: u64 = 0u64
+        while idx < slot.ids.len() {
+            if slot.ids[idx] == eid {
+                semantic_slot_swap_remove(mut slot, idx)
+                break
+            }
+            idx += 1u64
+        }
+    }
+}
+
+priv fn semantic_slot_append_vec(mut slot: SemanticSlot, id: i64, created: i64, expires: i64, v: [f32], norm_sq: f64) {
+    let inv = 1.0 / std.f64.sqrt(norm_sq)
+    let plen = slot.prefix_len
+    let i: u64 = 0u64
+    while i < plen {
+        slot.prefix.push((v[i].to_f64() * inv).to_f32())
+        i += 1u64
+    }
+    let tail_sq = 0.0
+    while i < slot.dim {
+        let u = (v[i].to_f64() * inv).to_f32()
+        slot.tail.push(u)
+        let uf = u.to_f64()
+        tail_sq += uf * uf
+        i += 1u64
+    }
+    slot.ids.push(id)
+    slot.created.push(created)
+    slot.expires.push(expires)
+    slot.tail_norms.push(std.f64.sqrt(tail_sq))
+}
+
+priv fn semantic_apply_incremental(
+    mut c: SemanticCache,
+    scope: str,
+    model: str,
+    embedding: [f32],
+    norm: f64,
+    new_id: i64,
+    now: i64,
+    expires: i64,
+    evict_ids: [i64],
+) {
+    let dim = embedding.len
+    let i: u64 = 0u64
+    while i < c.slots.len() {
+        if c.slots[i].scope == scope && c.slots[i].model == model {
+            if !evict_ids.is_empty() {
+                semantic_slot_evict_ids(mut c.slots[i], evict_ids)
+            }
+            if c.slots[i].dim == dim {
+                semantic_slot_append_vec(mut c.slots[i], new_id, now, expires, embedding, norm)
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv struct StoreTxOutcome {
+    ver_ok: bool = false
+    new_id: i64 = 0i64
+    ver_post: i64 = -1i64
+    evict_ids: Vec<i64> = []
+}
+
+priv fn semantic_store_tx(
+    mut db: bsqlite.Database,
+    has_data_version: bool,
+    can_inc: bool,
+    cached_db_ver: i64,
+    scope: str,
+    model: str,
+    insert_params: [bsqlite.OwnedVal],
+) -> StoreTxOutcome needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ver_ok = false
+    if can_inc {
+        let ver_pre = read_semantic_db_version(mut db, has_data_version)?
+        ver_ok = ver_pre == cached_db_ver
+    }
+    let evict_ids = semantic_evict_ids(mut db, scope, model)?
+    let _ = db.exec_params(
+        "INSERT INTO semantic_cache(scope, model, embedding, content, created, expires) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        insert_params,
+    )?
+    let new_id: i64 = 0i64
+    if ver_ok {
+        let id_rs = db.query("SELECT MAX(id) FROM semantic_cache")?
+        if !id_rs.rows.is_empty() {
+            new_id = bloodkit.sqlite.row_i64(id_rs.rows[0u64], 0u64)
+        }
+    }
+    for id in evict_ids {
+        let del_params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(id)]
+        let _ = db.exec_params("DELETE FROM semantic_cache WHERE id=?1", del_params.view_of())?
+    }
+    let ver_post = cached_db_ver
+    if ver_ok && !has_data_version {
+        ver_post = read_semantic_db_version(mut db, false)?
+    }
+    let _ = db.exec("COMMIT")?
+    StoreTxOutcome { ver_ok: ver_ok, new_id: new_id, ver_post: ver_post, evict_ids: move evict_ids }
+}
+
+pub fn SemanticCache.store(mut c: SemanticCache, scope: str, model: str, embedding: [f32], content: str, ttl_ms: i64)
+    -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
+{
+    let (norm, _) = norm_square_split(embedding)
+    if !semantic_scope_ok(scope, model) || norm <= 0.0 { return false }
+    if ttl_ms <= 0i64 || ttl_ms > 604_800_000i64 { return false }
+    if redact_text(scope) != scope || redact_text(model) != model { return false }
+    if content.is_empty() || content.len() > 65_536u64 || redact_text(content) != content { return false }
+    let now = router_wall_ms()
+    let insert_params = semantic_store_params(scope, model, embedding, content, now, ttl_ms)
+    let can_inc = !c.slots.is_empty() && c.local_gen == c.cached_local_gen && c.cached_db_ver >= 0i64
+    semantic_begin_immediate(mut c.db, mut c.busy)?
+    let tx_res = try semantic_store_tx(mut c.db, c.has_data_version, can_inc, c.cached_db_ver, scope, model, insert_params.view_of())
+    let out = match move tx_res {
+        .Ok(o) => move o
+        .Err(e) => {
+            let _rb = try c.db.exec("ROLLBACK")
+            c.busy.rollbacks += 1u64
+            fail e
+        }
+    }
+    c.busy.transactions += 1u64
+    c.busy.rows_affected += 1u64 + out.evict_ids.len()
+    if out.ver_ok && out.new_id > 0i64 {
+        if !c.has_data_version { c.cached_db_ver = out.ver_post }
+        semantic_apply_incremental(mut c, scope, model, embedding, norm, out.new_id, now, now + ttl_ms, out.evict_ids.view_of())
+    } else {
+        c.local_gen += 1u64
+    }
+    true
+}
+
+priv fn semantic_decode_into_scratch(blob: [u8], dim: u64, mut scratch: Vec<f32>) -> f64 {
+    if blob.len != dim * 4u64 { return 0.0 }
+    scratch.clear()
+    let sum = 0.0
+    let byte_off: u64 = 0u64
+    let end = dim * 4u64
+    while byte_off < end {
+        let f = std.f32.from_bits(std.bytes.load_u32_le(blob, byte_off))
+        if !std.f32.is_finite(f) { return 0.0 }
+        let y = f.to_f64()
+        sum += y * y
+        scratch.push(f)
+        byte_off += 4u64
+    }
+    sum
+}
+
+priv fn semantic_append_unit_row(
+    blob: [u8],
+    dim: u64,
+    prefix_len: u64,
+    mut scratch: Vec<f32>,
+    mut prefix_out: Vec<f32>,
+    mut tail_out: Vec<f32>,
+) -> Option<f64> {
+    let norm_sq = semantic_decode_into_scratch(blob, dim, mut scratch)
+    if norm_sq <= 0.0 { return .None }
+    let inv = 1.0 / std.f64.sqrt(norm_sq)
+    let src = scratch.view_of()
+    let i: u64 = 0u64
+    while i < prefix_len {
+        prefix_out.push((src[i].to_f64() * inv).to_f32())
+        i += 1u64
+    }
+    let tail_sq = 0.0
+    while i < dim {
+        let u = (src[i].to_f64() * inv).to_f32()
+        tail_out.push(u)
+        let uf = u.to_f64()
+        tail_sq += uf * uf
+        i += 1u64
+    }
+    .Some(std.f64.sqrt(tail_sq))
+}
+
+priv fn semantic_load_slot(
+    mut db: bsqlite.Database,
+    scope: str,
+    model: str,
+    dim: u64,
+    now: i64,
+) -> SemanticSlot needs { std.sys.Fs } fails { bsqlite.Error } {
+    let prefix_len = if dim < SEMANTIC_PREFIX_DIM { dim } else { SEMANTIC_PREFIX_DIM }
+    let tail_len = dim - prefix_len
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(scope),
+        bloodkit.sqlite.sql_text(model),
+        bloodkit.sqlite.sql_int(now),
+        bloodkit.sqlite.sql_int((dim * 4u64).to_i64()),
+    ]
+    let rs = db.query_params(
+        "SELECT id, embedding, created, expires FROM semantic_cache WHERE scope=?1 AND model=?2 AND expires>?3 AND length(embedding)=?4 ORDER BY id DESC LIMIT 2000",
+        params.view_of(),
+    )?
+    let cap = rs.rows.len()
+    let ids = Vec.with_capacity(cap)
+    let created = Vec.with_capacity(cap)
+    let expires = Vec.with_capacity(cap)
+    let tail_norms = Vec.with_capacity(cap)
+    let prefix = Vec.with_capacity(cap * prefix_len)
+    let tail = Vec.with_capacity(cap * tail_len)
+    let scratch = Vec.with_capacity(dim)
+    for row in rs.rows {
+        let .Some(blob) = row.vals[1u64].as_blob() else { continue }
+        if semantic_append_unit_row(blob, dim, prefix_len, mut scratch, mut prefix, mut tail) is .Some(tn) {
+            ids.push(bloodkit.sqlite.row_i64(row, 0u64))
+            created.push(bloodkit.sqlite.row_i64(row, 2u64))
+            expires.push(bloodkit.sqlite.row_i64(row, 3u64))
+            tail_norms.push(tn)
+        }
+    }
+    SemanticSlot {
+        scope: scope.clone(),
+        model: model.clone(),
+        dim: dim,
+        prefix_len: prefix_len,
+        tail_len: tail_len,
+        ids: move ids,
+        created: move created,
+        expires: move expires,
+        tail_norms: move tail_norms,
+        prefix: move prefix,
+        tail: move tail,
+    }
+}
+
+priv fn semantic_find_slot(slots: [SemanticSlot], scope: str, model: str, dim: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < slots.len {
+        let s = slots[i]
+        if s.dim == dim && s.scope == scope && s.model == model {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn semantic_ensure_slot(mut c: SemanticCache, scope: str, model: str, dim: u64, now: i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ver = read_semantic_db_version(mut c.db, c.has_data_version)?
+    if ver != c.cached_db_ver || c.local_gen != c.cached_local_gen {
+        c.slots = []
+        c.cached_db_ver = ver
+        c.cached_local_gen = c.local_gen
+    }
+    if semantic_find_slot(c.slots.view_of(), scope, model, dim) is .Some(idx) {
+        return idx
+    }
+    let loaded = semantic_load_slot(mut c.db, scope, model, dim, now)?
+    if c.slots.len() >= SEMANTIC_CACHE_MAX_SLOTS {
+        let _ = try c.slots.remove(0u64)
+    }
+    c.slots.push(move loaded)
+    c.slots.len() - 1u64
+}
+
+priv fn semantic_build_query_prefix(v: [f32], prefix_len: u64, inv: f64) -> Vec<f32> {
+    let q = Vec.with_capacity(prefix_len)
+    let i: u64 = 0u64
+    while i < prefix_len {
+        q.push((v[i].to_f64() * inv).to_f32())
+        i += 1u64
+    }
+    q
+}
+
+@inline
+priv fn dot4_f32_slice(a: [f32], b: [f32]) -> f64 {
+    let len = a.len
+    let s0 = 0.0f32
+    let s1 = 0.0f32
+    let s2 = 0.0f32
+    let s3 = 0.0f32
+    let i: u64 = 0u64
+    while i + 4u64 <= len {
+        s0 += a[i] * b[i]
+        s1 += a[i + 1u64] * b[i + 1u64]
+        s2 += a[i + 2u64] * b[i + 2u64]
+        s3 += a[i + 3u64] * b[i + 3u64]
+        i += 4u64
+    }
+    let sum = (s0 + s1).to_f64() + (s2 + s3).to_f64()
+    while i < len {
+        sum += a[i].to_f64() * b[i].to_f64()
+        i += 1u64
+    }
+    sum
+}
+
+@inline
+priv fn dot4_f64_scaled(a: [f32], raw_b: [f32], inv: f64) -> f64 {
+    let len = a.len
+    let s0 = 0.0
+    let s1 = 0.0
+    let s2 = 0.0
+    let s3 = 0.0
+    let i: u64 = 0u64
+    while i + 4u64 <= len {
+        s0 += a[i].to_f64() * raw_b[i].to_f64()
+        s1 += a[i + 1u64].to_f64() * raw_b[i + 1u64].to_f64()
+        s2 += a[i + 2u64].to_f64() * raw_b[i + 2u64].to_f64()
+        s3 += a[i + 3u64].to_f64() * raw_b[i + 3u64].to_f64()
+        i += 4u64
+    }
+    let sum = (s0 + s1) + (s2 + s3)
+    while i < len {
+        sum += a[i].to_f64() * raw_b[i].to_f64()
+        i += 1u64
+    }
+    sum * inv
+}
+
+priv fn semantic_eval_row(
+    pref: [f32],
+    tail: [f32],
+    q_pref: [f32],
+    raw_q: [f32],
+    inv_q: f64,
+    row: u64,
+    plen: u64,
+    tlen: u64,
+    c_tail_norm: f64,
+    q_tail_norm: f64,
+    cutoff: f64,
+) -> Option<f64> {
+    let p_off = row * plen
+    let pa = pref[p_off .. p_off + plen]
+    let dot_p = dot4_f32_slice(pa, q_pref)
+    let bound = dot_p + c_tail_norm * q_tail_norm + SEMANTIC_CAUCHY_EPS
+    if bound < cutoff { return .None }
+    let score = if tlen == 0u64 {
+        dot4_f64_scaled(pa, raw_q[0u64 .. plen], inv_q)
+    } else {
+        let t_off = row * tlen
+        dot4_f64_scaled(pa, raw_q[0u64 .. plen], inv_q) + dot4_f64_scaled(tail[t_off .. t_off + tlen], raw_q[plen .. plen + tlen], inv_q)
+    }
+    .Some(score)
+}
+
+priv fn semantic_scan_slot(
+    slot: SemanticSlot,
+    q_pref: [f32],
+    raw_q: [f32],
+    inv_q: f64,
+    q_tail_norm: f64,
+    threshold: f64,
+    now: i64,
+) -> (i64, f64) {
+    let n = slot.ids.len()
+    let plen = slot.prefix_len
+    let tlen = slot.tail_len
+    let pref = slot.prefix.view_of()
+    let tail = slot.tail.view_of()
+    let best = -1.0
+    let best_id = 0i64
+    let cutoff = threshold
+    let row: u64 = 0u64
+    while row < n {
+        if slot.created[row] <= now && slot.expires[row] > now {
+            if semantic_eval_row(pref, tail, q_pref, raw_q, inv_q, row, plen, tlen, slot.tail_norms[row], q_tail_norm, cutoff) is .Some(score) {
+                if score > best || (score == best && slot.ids[row] > best_id) {
+                    best = score
+                    best_id = slot.ids[row]
+                    if best > cutoff { cutoff = best }
+                }
+            }
+        }
+        row += 1u64
+    }
+    (best_id, best)
+}
+
+pub fn SemanticCache.lookup(mut c: SemanticCache, scope: str, model: str, embedding: [f32], threshold: f64)
+    -> Option<SemanticMatch> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
+{
+    if !semantic_scope_ok(scope, model) || !std.f64.is_finite(threshold) { return .None }
+    let (norm, tail_sq) = norm_square_split(embedding)
+    if norm <= 0.0 || threshold < SEMANTIC_THRESHOLD || threshold > 1.0 { return .None }
+    let now = router_wall_ms()
+    let slot_idx = semantic_ensure_slot(mut c, scope, model, embedding.len, now)?
+    let inv_q = 1.0 / std.f64.sqrt(norm)
+    let q_tail_norm = if tail_sq > 0.0 { std.f64.sqrt(tail_sq / norm) } else { 0.0 }
+    let plen = c.slots[slot_idx].prefix_len
+    let q_pref = semantic_build_query_prefix(embedding, plen, inv_q)
+    let (id, score) = semantic_scan_slot(c.slots[slot_idx], q_pref.view_of(), embedding, inv_q, q_tail_norm, threshold, now)
+    if id <= 0i64 || score < threshold { return .None }
+    let body_args: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(id), bloodkit.sqlite.sql_text(scope), bloodkit.sqlite.sql_text(model), bloodkit.sqlite.sql_int(router_wall_ms())]
+    let body = c.db.query_params("SELECT content FROM semantic_cache WHERE id=?1 AND scope=?2 AND model=?3 AND created<=?4 AND expires>?4", body_args.view_of())?
+    if body.rows.is_empty() { return .None }
+    let content = bloodkit.sqlite.row_str(body.rows[0u64], 0u64)
+    if redact_text(content) != content { return .None }
+    .Some(SemanticMatch { status: SEMANTIC_HIT, similarity: score, content: content })
+}

@@ -1,0 +1,205 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// SQLite Usage & Cost Metering Ledger (reusing bloodkit.sqlite)
+// ---------------------------------------------------------------------------
+
+const INSERT_USAGE_SQL: str = "INSERT INTO usage_events (session_id, user_tag, provider, model, input_tokens, output_tokens, cached_tokens, cost_usd_micros, latency_ms, ttft_ms, status, fallback_used, ts_ms, key_id, inference_id, function_name, variant_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
+const TRG_KEY_SPEND_INS_SQL: str = "CREATE TRIGGER IF NOT EXISTS trg_key_spend_ins AFTER INSERT ON usage_events WHEN NEW.key_id<>'' AND NEW.cost_usd_micros<>0 BEGIN INSERT OR IGNORE INTO key_spend(key_id,unit,bucket,cost) VALUES (NEW.key_id,0,CASE WHEN NEW.ts_ms>=0 THEN NEW.ts_ms/60000 ELSE (NEW.ts_ms+1)/60000-1 END,0); UPDATE key_spend SET cost=cost+NEW.cost_usd_micros WHERE key_id=NEW.key_id AND unit=0 AND bucket=CASE WHEN NEW.ts_ms>=0 THEN NEW.ts_ms/60000 ELSE (NEW.ts_ms+1)/60000-1 END; INSERT OR IGNORE INTO key_spend(key_id,unit,bucket,cost) VALUES (NEW.key_id,1,CASE WHEN NEW.ts_ms>=0 THEN NEW.ts_ms/3600000 ELSE (NEW.ts_ms+1)/3600000-1 END,0); UPDATE key_spend SET cost=cost+NEW.cost_usd_micros WHERE key_id=NEW.key_id AND unit=1 AND bucket=CASE WHEN NEW.ts_ms>=0 THEN NEW.ts_ms/3600000 ELSE (NEW.ts_ms+1)/3600000-1 END; END"
+
+@derive(Eq, Show)
+pub struct LedgerTotals {
+    pub calls: u64 = 0u64
+    pub input_tokens: u64 = 0u64
+    pub output_tokens: u64 = 0u64
+    pub cached_tokens: u64 = 0u64
+    pub cost_usd_micros: u64 = 0u64
+    pub fallback_calls: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct UsageRecord {
+    pub inference_id: str = ""
+    pub function_name: str = ""
+    pub variant_name: str = ""
+    pub key_id: str = ""
+    pub session_id: str
+    pub user_tag: str = ""
+    pub provider: str
+    pub model: str
+    pub input_tokens: u64 = 0u64
+    pub output_tokens: u64 = 0u64
+    pub cached_tokens: u64 = 0u64
+    pub cost_usd_micros: u64 = 0u64
+    pub latency_ms: u64 = 0u64
+    pub ttft_ms: u64 = 0u64
+    pub status: u16 = 200u16
+    pub fallback_used: bool = false
+    pub ts_ms: i64 = 0i64
+}
+
+pub struct UsageLedger {
+    priv db: bsqlite.Database
+    pub stats: bloodkit.sqlite.BusyStats
+}
+
+priv fn ledger_migrations() -> Vec<bloodkit.sqlite.Migration> {
+    [
+        bloodkit.sqlite.Migration {
+            version: 1i64,
+            sql: "CREATE TABLE IF NOT EXISTS usage_events (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, user_tag TEXT NOT NULL DEFAULT '', provider TEXT NOT NULL, model TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cached_tokens INTEGER NOT NULL DEFAULT 0, cost_usd_micros INTEGER NOT NULL DEFAULT 0, latency_ms INTEGER NOT NULL DEFAULT 0, ttft_ms INTEGER NOT NULL DEFAULT 0, status INTEGER NOT NULL DEFAULT 200, fallback_used INTEGER NOT NULL DEFAULT 0, ts_ms INTEGER NOT NULL DEFAULT 0)",
+        },
+        bloodkit.sqlite.Migration {
+            version: 2i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_usage_events_session_ts ON usage_events(session_id, ts_ms)",
+        },
+        bloodkit.sqlite.Migration { version: 3i64, sql: "ALTER TABLE usage_events ADD COLUMN key_id TEXT NOT NULL DEFAULT ''" },
+        bloodkit.sqlite.Migration { version: 4i64, sql: "CREATE INDEX IF NOT EXISTS idx_key_time ON usage_events(key_id,ts_ms)" },
+        bloodkit.sqlite.Migration { version: 5i64, sql: "CREATE TABLE IF NOT EXISTS virtual_keys (key_id TEXT PRIMARY KEY,label TEXT NOT NULL,key_hash TEXT UNIQUE NOT NULL,allowed_models TEXT NOT NULL,max_budget_micros INTEGER NOT NULL,budget_window TEXT NOT NULL,rpm_limit INTEGER NOT NULL,tpm_limit INTEGER NOT NULL,max_parallel INTEGER NOT NULL,revoked INTEGER NOT NULL DEFAULT 0)" },
+        bloodkit.sqlite.Migration { version: 6i64, sql: "CREATE TABLE IF NOT EXISTS reservations (request_id TEXT PRIMARY KEY,key_id TEXT NOT NULL,ts_ms INTEGER NOT NULL,tokens INTEGER NOT NULL,cost INTEGER NOT NULL)" },
+        bloodkit.sqlite.Migration { version: 7i64, sql: "CREATE INDEX IF NOT EXISTS idx_reserved_key ON reservations(key_id)" },
+        bloodkit.sqlite.Migration { version: 8i64, sql: "ALTER TABLE usage_events ADD COLUMN inference_id TEXT NOT NULL DEFAULT ''" },
+        bloodkit.sqlite.Migration { version: 9i64, sql: "ALTER TABLE usage_events ADD COLUMN function_name TEXT NOT NULL DEFAULT ''" },
+        bloodkit.sqlite.Migration { version: 10i64, sql: "ALTER TABLE usage_events ADD COLUMN variant_name TEXT NOT NULL DEFAULT ''" },
+        bloodkit.sqlite.Migration { version: 11i64, sql: "CREATE UNIQUE INDEX IF NOT EXISTS idx_inference ON usage_events(inference_id) WHERE inference_id<>''" },
+        bloodkit.sqlite.Migration { version: 12i64, sql: "CREATE TABLE IF NOT EXISTS feedback_events (inference_id TEXT PRIMARY KEY,score REAL NOT NULL CHECK(score>=0 AND score<=1))" },
+        bloodkit.sqlite.Migration { version: 13i64, sql: "CREATE INDEX IF NOT EXISTS idx_variants ON usage_events(function_name,variant_name,latency_ms)" },
+        // bsqlite cannot match a bound ?1 to the partial idx_inference, so feedback lookups need a plain index.
+        bloodkit.sqlite.Migration { version: 14i64, sql: "CREATE INDEX IF NOT EXISTS idx_usage_events_inference_id ON usage_events(inference_id)" },
+        // Trace DDL runs once here instead of on every read and write.
+        bloodkit.sqlite.Migration { version: 15i64, sql: "CREATE TABLE IF NOT EXISTS trace_spans (trace_id TEXT NOT NULL, span_id TEXT NOT NULL, parent_id TEXT NOT NULL, name TEXT NOT NULL, started_us INTEGER NOT NULL, duration_us INTEGER NOT NULL, cost INTEGER NOT NULL, ok INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(trace_id, span_id))" },
+        // bsqlite skips the old partial trace_spans_recent index, so root listing needs a plain one.
+        bloodkit.sqlite.Migration { version: 16i64, sql: "CREATE INDEX IF NOT EXISTS trace_spans_parent_started ON trace_spans(parent_id, started_us DESC)" },
+        bloodkit.sqlite.Migration { version: 17i64, sql: "DROP INDEX IF EXISTS trace_spans_recent" },
+        // Minute (unit=0) and hour (unit=1) spend rollups per virtual key.
+        // Floor-division bucket formula avoids truncating negative timestamps into bucket 0.
+        bloodkit.sqlite.Migration {
+            version: 18i64,
+            sql: "CREATE TABLE IF NOT EXISTS key_spend (key_id TEXT NOT NULL, unit INTEGER NOT NULL, bucket INTEGER NOT NULL, cost INTEGER NOT NULL, PRIMARY KEY(key_id, unit, bucket)) WITHOUT ROWID",
+        },
+        bloodkit.sqlite.Migration {
+            version: 19i64,
+            sql: "INSERT OR REPLACE INTO key_spend(key_id,unit,bucket,cost) SELECT key_id,0,CASE WHEN ts_ms>=0 THEN ts_ms/60000 ELSE (ts_ms+1)/60000-1 END,SUM(cost_usd_micros) FROM usage_events WHERE key_id<>'' AND cost_usd_micros<>0 GROUP BY key_id,CASE WHEN ts_ms>=0 THEN ts_ms/60000 ELSE (ts_ms+1)/60000-1 END",
+        },
+        bloodkit.sqlite.Migration {
+            version: 20i64,
+            sql: "INSERT OR REPLACE INTO key_spend(key_id,unit,bucket,cost) SELECT key_id,1,CASE WHEN ts_ms>=0 THEN ts_ms/3600000 ELSE (ts_ms+1)/3600000-1 END,SUM(cost_usd_micros) FROM usage_events WHERE key_id<>'' AND cost_usd_micros<>0 GROUP BY key_id,CASE WHEN ts_ms>=0 THEN ts_ms/3600000 ELSE (ts_ms+1)/3600000-1 END",
+        },
+        // bsqlite rejects ON CONFLICT DO UPDATE inside a trigger body, so seed the bucket then add.
+        bloodkit.sqlite.Migration {
+            version: 21i64,
+            sql: TRG_KEY_SPEND_INS_SQL,
+        },
+        bloodkit.sqlite.Migration {
+            version: 22i64,
+            sql: "CREATE TRIGGER IF NOT EXISTS trg_key_spend_del AFTER DELETE ON usage_events WHEN OLD.key_id<>'' AND OLD.cost_usd_micros<>0 BEGIN INSERT OR IGNORE INTO key_spend(key_id,unit,bucket,cost) VALUES (OLD.key_id,0,CASE WHEN OLD.ts_ms>=0 THEN OLD.ts_ms/60000 ELSE (OLD.ts_ms+1)/60000-1 END,0); UPDATE key_spend SET cost=cost-OLD.cost_usd_micros WHERE key_id=OLD.key_id AND unit=0 AND bucket=CASE WHEN OLD.ts_ms>=0 THEN OLD.ts_ms/60000 ELSE (OLD.ts_ms+1)/60000-1 END; INSERT OR IGNORE INTO key_spend(key_id,unit,bucket,cost) VALUES (OLD.key_id,1,CASE WHEN OLD.ts_ms>=0 THEN OLD.ts_ms/3600000 ELSE (OLD.ts_ms+1)/3600000-1 END,0); UPDATE key_spend SET cost=cost-OLD.cost_usd_micros WHERE key_id=OLD.key_id AND unit=1 AND bucket=CASE WHEN OLD.ts_ms>=0 THEN OLD.ts_ms/3600000 ELSE (OLD.ts_ms+1)/3600000-1 END; END",
+        },
+        bloodkit.sqlite.Migration {
+            version: 23i64,
+            sql: "CREATE TRIGGER IF NOT EXISTS trg_key_spend_upd_old AFTER UPDATE OF key_id, ts_ms, cost_usd_micros ON usage_events WHEN OLD.key_id<>'' AND OLD.cost_usd_micros<>0 BEGIN INSERT OR IGNORE INTO key_spend(key_id,unit,bucket,cost) VALUES (OLD.key_id,0,CASE WHEN OLD.ts_ms>=0 THEN OLD.ts_ms/60000 ELSE (OLD.ts_ms+1)/60000-1 END,0); UPDATE key_spend SET cost=cost-OLD.cost_usd_micros WHERE key_id=OLD.key_id AND unit=0 AND bucket=CASE WHEN OLD.ts_ms>=0 THEN OLD.ts_ms/60000 ELSE (OLD.ts_ms+1)/60000-1 END; INSERT OR IGNORE INTO key_spend(key_id,unit,bucket,cost) VALUES (OLD.key_id,1,CASE WHEN OLD.ts_ms>=0 THEN OLD.ts_ms/3600000 ELSE (OLD.ts_ms+1)/3600000-1 END,0); UPDATE key_spend SET cost=cost-OLD.cost_usd_micros WHERE key_id=OLD.key_id AND unit=1 AND bucket=CASE WHEN OLD.ts_ms>=0 THEN OLD.ts_ms/3600000 ELSE (OLD.ts_ms+1)/3600000-1 END; END",
+        },
+        bloodkit.sqlite.Migration {
+            version: 24i64,
+            sql: "CREATE TRIGGER IF NOT EXISTS trg_key_spend_upd_new AFTER UPDATE OF key_id, ts_ms, cost_usd_micros ON usage_events WHEN NEW.key_id<>'' AND NEW.cost_usd_micros<>0 BEGIN INSERT OR IGNORE INTO key_spend(key_id,unit,bucket,cost) VALUES (NEW.key_id,0,CASE WHEN NEW.ts_ms>=0 THEN NEW.ts_ms/60000 ELSE (NEW.ts_ms+1)/60000-1 END,0); UPDATE key_spend SET cost=cost+NEW.cost_usd_micros WHERE key_id=NEW.key_id AND unit=0 AND bucket=CASE WHEN NEW.ts_ms>=0 THEN NEW.ts_ms/60000 ELSE (NEW.ts_ms+1)/60000-1 END; INSERT OR IGNORE INTO key_spend(key_id,unit,bucket,cost) VALUES (NEW.key_id,1,CASE WHEN NEW.ts_ms>=0 THEN NEW.ts_ms/3600000 ELSE (NEW.ts_ms+1)/3600000-1 END,0); UPDATE key_spend SET cost=cost+NEW.cost_usd_micros WHERE key_id=NEW.key_id AND unit=1 AND bucket=CASE WHEN NEW.ts_ms>=0 THEN NEW.ts_ms/3600000 ELSE (NEW.ts_ms+1)/3600000-1 END; END",
+        },
+    ]
+}
+
+priv fn init_ledger_db(move db: bsqlite.Database) -> UsageLedger needs { std.sys.Fs } fails { bsqlite.Error } {
+    let migs = ledger_migrations()
+    let mig_res = try bloodkit.sqlite.apply_migrations(mut db, migs.view_of())
+    if mig_res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    UsageLedger {
+        db: move db,
+        stats: bloodkit.sqlite.BusyStats {},
+    }
+}
+
+priv fn usage_params(rec: UsageRecord) -> Vec<bsqlite.OwnedVal> {
+    [
+        bloodkit.sqlite.sql_text(rec.session_id),
+        bloodkit.sqlite.sql_text(rec.user_tag),
+        bloodkit.sqlite.sql_text(rec.provider),
+        bloodkit.sqlite.sql_text(rec.model),
+        bloodkit.sqlite.sql_int(rec.input_tokens.to_i64()),
+        bloodkit.sqlite.sql_int(rec.output_tokens.to_i64()),
+        bloodkit.sqlite.sql_int(rec.cached_tokens.to_i64()),
+        bloodkit.sqlite.sql_int(rec.cost_usd_micros.to_i64()),
+        bloodkit.sqlite.sql_int(rec.latency_ms.to_i64()),
+        bloodkit.sqlite.sql_int(rec.ttft_ms.to_i64()),
+        bloodkit.sqlite.sql_int(rec.status.to_i64()),
+        bloodkit.sqlite.sql_bool(rec.fallback_used),
+        bloodkit.sqlite.sql_int(rec.ts_ms),
+        bloodkit.sqlite.sql_text(rec.key_id),
+        bloodkit.sqlite.sql_text(rec.inference_id),
+        bloodkit.sqlite.sql_text(rec.function_name),
+        bloodkit.sqlite.sql_text(rec.variant_name),
+    ]
+}
+
+@inline
+priv fn nonneg_u64(v: i64) -> u64 {
+    if v > 0i64 { v.to_u64() } else { 0u64 }
+}
+
+pub fn UsageLedger.open(path: str) -> UsageLedger needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = bloodkit.sqlite.open_wal_db(path)?
+    init_ledger_db(move db)?
+}
+
+pub fn UsageLedger.open_memory() -> UsageLedger needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = bloodkit.sqlite.open_memory_db()?
+    init_ledger_db(move db)?
+}
+
+pub fn UsageLedger.record(
+    mut l: UsageLedger,
+    rec: UsageRecord,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let stmts: Vec<bloodkit.sqlite.SqlStmt> = [
+        bloodkit.sqlite.SqlStmt {
+            sql: INSERT_USAGE_SQL,
+            params: usage_params(rec),
+        },
+    ]
+    let _ = bloodkit.sqlite.run_in_tx(mut l.db, stmts.view_of(), mut l.stats)?
+}
+
+pub fn UsageLedger.record_batch(
+    mut l: UsageLedger,
+    recs: [UsageRecord],
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    record_usage_batch(mut l, recs)?
+}
+
+pub fn UsageLedger.session_totals(
+    mut l: UsageLedger,
+    session_id: str,
+) -> LedgerTotals needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(cost_usd_micros), 0), COALESCE(SUM(fallback_used), 0) FROM usage_events WHERE session_id = ?1"
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(session_id)]
+    let rs = l.db.query_params(sql, params.view_of())?
+    if rs.rows.is_empty() { return LedgerTotals {} }
+    let r = rs.rows[0u64]
+    LedgerTotals {
+        calls: nonneg_u64(bloodkit.sqlite.row_i64(r, 0u64)),
+        input_tokens: nonneg_u64(bloodkit.sqlite.row_i64(r, 1u64)),
+        output_tokens: nonneg_u64(bloodkit.sqlite.row_i64(r, 2u64)),
+        cached_tokens: nonneg_u64(bloodkit.sqlite.row_i64(r, 3u64)),
+        cost_usd_micros: nonneg_u64(bloodkit.sqlite.row_i64(r, 4u64)),
+        fallback_calls: nonneg_u64(bloodkit.sqlite.row_i64(r, 5u64)),
+    }
+}
+
+pub fn UsageLedger.total_cost_micros(mut l: UsageLedger) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = l.db.query("SELECT COALESCE(SUM(cost_usd_micros), 0) FROM usage_events")?
+    if rs.rows.is_empty() { return 0u64 }
+    nonneg_u64(bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64))
+}
+
+pub fn UsageLedger.close(move l: UsageLedger) needs { std.sys.Fs } {
+    bsqlite.Database.close(move l.db)
+}

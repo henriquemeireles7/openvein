@@ -1,0 +1,94 @@
+namespace openvein.pi
+
+priv fn resume_error(prev: PiAgentResult, reason: str) -> PiAgentResult {
+    let bad = prev.clone()
+    bad.stop_reason = .ProviderError
+    bad.error = .Some(openvein.core.make_router_err("approval", reason, .Mock, 0u16, false))
+    bad
+}
+
+priv fn agent_restore_state(cfg: PiAgentConfig, prev: PiAgentResult) -> AgentLoopState {
+    AgentLoopState {
+        messages: prev.messages.clone(),
+        total_usage: prev.total_usage.clone(),
+        steps: prev.steps,
+        executed: prev.tool_calls_executed,
+        rejected: prev.tool_calls_rejected,
+        compactions: prev.compactions,
+        last_text: prev.final_text.clone(),
+        steering: cfg.steering.clone(),
+    }
+}
+
+pub fn resume_agent_with_mock(
+    mut router: openvein.router.Router,
+    cfg: PiAgentConfig,
+    mut prev: PiAgentResult,
+    decisions: [openvein.core.ToolApprovalDecision],
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> PiAgentResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    if prev.stop_reason != .NeedsApproval || prev.pending_approvals.is_empty() || prev.messages.is_empty() {
+        return resume_error(prev, "no pending approval")
+    }
+    let safe = agent_harden_config(cfg)
+    let active = collect_active_tools(safe)
+    let calls = prev.messages[prev.messages.len() - 1u64].tool_calls.clone()
+    let required = approvals_for_step(safe, active.view_of(), calls.view_of())
+    if required != prev.pending_approvals || !approvals_complete(required.view_of(), decisions) {
+        return resume_error(prev, "approval set must match the pending calls exactly")
+    }
+    if check_budget_ceilings(safe, prev.steps, prev.total_usage) is .Some(stop) {
+        let stopped = prev.clone()
+        stopped.stop_reason = stop
+        return stopped
+    }
+    let st = agent_restore_state(safe, prev)
+    st.steering.cursor = prev.steering_cursor
+    prev.pending_approvals.clear()
+    let root_span = openvein.router.Router.start_span(mut router, "agent.run")
+    let pending_span = openvein.router.Router.start_span(mut router, "agent.step")
+    let _ = agent_process_tool_calls(
+        mut router, safe, active.view_of(), calls.view_of(), host_handler, mut st.messages,
+        mut st.executed, mut st.rejected, agent_noop_event, decisions,
+    )
+    openvein.router.Router.end_span(mut router, pending_span, true, 0u64)
+    let (reason, err) = agent_loop_steps(
+        mut router, safe, active.view_of(), |_step, call| { host_handler(call) }, mock_fn, false, mut st, agent_noop_event,
+    )
+    finish_agent_trace(mut router, st, reason, root_span)
+    agent_finish(move st, reason, err, agent_noop_event)
+}
+
+pub fn resume_agent(
+    mut router: openvein.router.Router,
+    cfg: PiAgentConfig,
+    mut prev: PiAgentResult,
+    decisions: [openvein.core.ToolApprovalDecision],
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+) -> PiAgentResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    resume_agent_with_mock(mut router, cfg, mut prev, decisions, host_handler, agent_unused_mock)
+}
+
+/// Host handlers can receive attribution and idempotency metadata without a
+/// global variable. Built-ins continue through the workspace jail.
+pub fn run_agent_with_context(
+    mut router: openvein.router.Router,
+    cfg: PiAgentConfig,
+    prompt: str,
+    host_handler: (ToolContext, openvein.core.ToolCall) -> Result<str, str>,
+) -> PiAgentResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    let safe = agent_harden_config(cfg)
+    let active = collect_active_tools(safe)
+    let sys = build_system_prompt(safe, active.view_of())
+    let st = AgentLoopState {
+        messages: agent_start_messages(sys, safe.history.view_of(), prompt),
+        steering: safe.steering.clone(),
+    }
+    let root_span = openvein.router.Router.start_span(mut router, "agent.run")
+    let (reason, err) = agent_loop_steps(mut router, safe, active.view_of(), |step, call| {
+        host_handler(tool_context(safe, step, call), call)
+    }, agent_unused_mock, false, mut st, agent_noop_event)
+    finish_agent_trace(mut router, st, reason, root_span)
+    agent_finish(move st, reason, err, agent_noop_event)
+}

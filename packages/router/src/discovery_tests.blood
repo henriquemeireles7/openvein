@@ -1,0 +1,126 @@
+namespace openvein.router
+
+test "discovery: running Ollama entries merge into tags, missing ps stays unknown" {
+    let tags = "{\"models\":[{\"name\":\"a\"},{\"model\":\"b\"}]}"
+    let live = "{\"models\":[{\"name\":\"a\",\"context_length\":8192},{\"name\":\"c\"}]}"
+    let found = merge_ollama(tags, live)
+    assert found.len() == 3u64
+    assert found[0].name == "a" && found[0].loaded_in_ram == .Some(true)
+    assert found[0].context_len == .Some(8192u64)
+    assert found[1].name == "b" && found[1].loaded_in_ram == .Some(false)
+    assert found[2].name == "c" && found[2].loaded_in_ram == .Some(true)
+    let unknown = merge_ollama(tags, "")
+    assert unknown[0].loaded_in_ram == .None
+    let bad = merge_ollama(tags, "{\"models\":null}")
+    assert bad[0].loaded_in_ram == .None
+    assert merge_ollama("", "").is_empty()
+}
+
+test "discovery: unavailable slots do not imply zero busy and routed models stay distinct" {
+    let simple = "{\"data\":[{\"id\":\"m\"}]}"
+    let slots = "[{\"n_ctx\":4096,\"is_processing\":true},{\"n_ctx\":4096,\"is_processing\":false}]"
+    let one = cpp_models("llamacpp", simple, slots, true)
+    assert one.len() == 1u64 && one[0].slots_busy == .Some(1u64) && one[0].context_len == .Some(4096u64)
+    let offline = cpp_models("bloodcpp", simple, "", false)
+    assert offline[0].slots_busy == .None && offline[0].context_len == .None
+    let routed = "{\"data\":[{\"id\":\"a\",\"status\":{\"value\":\"unloaded\"}},{\"id\":\"b\",\"status\":{\"value\":\"loaded\"}}]}"
+    let active = cpp_models("llamacpp", routed, slots, true)
+    assert active.len() == 1u64 && active[0].name == "b" && active[0].slots_busy == .None
+}
+
+test "discovery: refuse nonlocal URLs and credentials before opening sockets" {
+    provide { std.sys.Host } {
+        let urls: Vec<str> = [
+            "https://127.0.0.1", "http://127.1", "http://api.example.org", "http://192.168.10.2",
+            "http://127.0.0.1@8.8.8.8", "http://127.0.0.1/redirect?next=bad",
+        ]
+        for url in urls { assert discover_models("ollama", url, false) is .Err(_) }
+    }
+}
+
+test "ollama: request keep_alive overrides the target and stays out of other adapters" {
+    let target = openvein.core.RouteTarget { provider: .Ollama, model: "test", keep_alive: "3m" }
+    let req = openvein.core.CompletionRequest { model: "test", messages: [openvein.core.msg_user("ping")] }
+    assert build_ollama_plan(target, req).body_json.contains("\"keep_alive\":\"3m\"")
+    req.metadata.push(openvein.core.MetaEntry { key: "keep_alive", value: "30s" })
+    assert build_ollama_plan(target, req).body_json.contains("\"keep_alive\":\"30s\"")
+    target.provider = .OpenAI
+    assert !build_openai_plan(target, req, "").body_json.contains("keep_alive")
+}
+
+priv fn serve_models_once(listener: std.os.Fd, body: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => return "" }
+    defer std.sys.Net.close_quiet(move conn)
+    let _ = try std.sys.Net.set_nonblocking(conn, true)
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    let deadline = now_ms() + 3000i64
+    while !std.text.from_utf8_lossy(buf.view_of()).contains("\r\n\r\n") {
+        if buf.len() > 4096u64 || recv_stream_with_deadline(conn, mut buf, 2048u64, deadline) <= 0i64 { return "" }
+    }
+    let _ = try std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")
+    let head = std.text.from_utf8_lossy(buf.view_of())
+    let line_end = try { head.find("\r\n")? } catch { std.NotFound { .. } => head.len() }
+    head[0u64..line_end].clone()
+}
+
+priv fn discover_against_fake(backend: str, body: str) -> (Result<Vec<DiscoveredModel>, str>, str)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    let .Ok((listener, port)) = try bloodkit.http.bind_listener("127.0.0.1", 0u16) else { return (.Err("bind"), "") }
+    defer std.sys.Net.close_quiet(move listener)
+    scope {
+        let srv = fork { serve_models_once(listener, body) }
+        let got = discover_models(backend, "http://127.0.0.1:${port}/v1", false)
+        let line = match std.tasks.Task.join(move srv) {
+            .Ok(l) => l
+            .Err(_) => ""
+        }
+        (move got, line)
+    }
+}
+
+test "discovery: lmstudio, mlx and sglang list /v1/models from a live loopback server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let body = "{\"object\":\"list\",\"data\":[{\"id\":\"qwen2.5-7b-instruct-mlx\",\"object\":\"model\"}]}"
+        let backends: Vec<str> = ["lmstudio", "mlx", "sglang"]
+        for backend in backends {
+            let (found, request_line) = discover_against_fake(backend, body)
+            assert request_line == "GET /v1/models HTTP/1.1"
+            let .Ok(models) = found else { assert false; return }
+            assert models.len() == 1u64 && models[0].name == "qwen2.5-7b-instruct-mlx"
+            assert models[0].backend == backend && models[0].slots_busy == .None
+        }
+    }
+}
+
+test "discovery: unknown backends are refused and offline presets return an empty list" {
+    provide { std.sys.Host } {
+        let .Err(reason) = discover_models("koboldcpp", "http://127.0.0.1:1", false) else { assert false; return }
+        assert reason.contains("lmstudio") && reason.contains("sglang")
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        std.sys.Net.close_quiet(move listener)
+        let offline = discover_models("lm-studio", "http://127.0.0.1:${port}/v1", true)
+        assert offline is .Ok(list) && list.is_empty()
+    }
+}
+
+test "discovery: probe reach tells a down server from an up server with no models" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (closed, dead) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        std.sys.Net.close_quiet(move closed)
+        let .Ok(down) = discover_probe("llamacpp", "http://127.0.0.1:${dead}", false) else { assert false; return }
+        assert down.reach == .Unreachable && down.models.is_empty()
+        let .Ok(odown) = discover_probe("ollama", "http://127.0.0.1:${dead}", true) else { assert false; return }
+        assert odown.reach == .Unreachable && odown.models.is_empty()
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let got = scope {
+            let srv = fork { serve_models_once(listener, "{\"object\":\"list\",\"data\":[]}") }
+            let p = discover_probe("lmstudio", "http://127.0.0.1:${port}/v1", false)
+            let _ = std.tasks.Task.join(move srv)
+            p
+        }
+        let .Ok(up) = got else { assert false; return }
+        assert up.reach == .Reached && up.models.is_empty()
+    }
+}

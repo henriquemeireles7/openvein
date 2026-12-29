@@ -1,0 +1,552 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Single-Pass std.json.Pull SSE / NDJSON Parsers: Anthropic, Gemini, Ollama
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn pull_opt_bool(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    let k = p.peek_kind()?
+    if k is .Bool { return p.read_bool()? }
+    p.skip_value()?
+    false
+}
+
+priv fn pull_json_or_str(mut p: std.json.Pull, fallback: str) -> str fails { std.json.Bad } {
+    let k = p.peek_kind()?
+    if k is .Null {
+        p.read_null()?
+        return fallback.clone()
+    }
+    if k is .Str { return p.read_str()? }
+    std.text.from_utf8_lossy(p.read_raw()?)
+}
+
+// Anthropic SSE Parser
+// ---------------------------------------------------------------------------
+
+priv struct AnthropicEventData {
+    ev_type: str = ""
+    index: u64 = 0u64
+    msg_usage: Option<openvein.core.Usage> = .None
+    cb_type: str = ""
+    cb_id: str = ""
+    cb_name: str = ""
+    cb_text: str = ""
+    d_type: str = ""
+    d_text: str = ""
+    d_thinking: str = ""
+    d_partial_json: str = ""
+    d_stop_reason: str = ""
+    top_usage: Option<openvein.core.Usage> = .None
+    err_msg: str = ""
+}
+
+priv fn sse_map_anthropic_stop_reason(raw: str) -> Option<openvein.core.FinishReason> {
+    match raw {
+        "end_turn" | "stop_sequence" => .Some(.Stop)
+        "max_tokens" => .Some(.Length)
+        "tool_use" => .Some(.ToolCalls)
+        "refusal" => .Some(.ContentFilter)
+        _ => .None
+    }
+}
+
+priv fn pull_anthropic_usage(mut p: std.json.Pull) -> openvein.core.Usage fails { std.json.Bad } {
+    let input_tokens: u64 = 0u64
+    let output_tokens: u64 = 0u64
+    let cached_tokens: u64 = 0u64
+    let cache_write_tokens: u64 = 0u64
+    p.enter_object()?
+    loop {
+        let .Some(k) = p.next_field_key()? else { break }
+        if key_eq(k, "input_tokens") {
+            input_tokens = pull_opt_u64(mut p)? ?? 0u64
+        } else if key_eq(k, "output_tokens") {
+            output_tokens = pull_opt_u64(mut p)? ?? 0u64
+        } else if key_eq(k, "cache_read_input_tokens") {
+            cached_tokens = pull_opt_u64(mut p)? ?? 0u64
+        } else if key_eq(k, "cache_creation_input_tokens") {
+            cache_write_tokens = pull_opt_u64(mut p)? ?? 0u64
+        } else {
+            p.skip_value()?
+        }
+    }
+    openvein.core.Usage {
+        input_tokens: input_tokens,
+        output_tokens: output_tokens,
+        cached_tokens: cached_tokens,
+        cache_write_tokens: cache_write_tokens,
+    }
+}
+
+priv fn pull_anthropic_message(mut p: std.json.Pull, mut ev: AnthropicEventData) fails { std.json.Bad } {
+    p.enter_object()?
+    loop {
+        let .Some(k) = p.next_field_key()? else { break }
+        if key_eq(k, "usage") {
+            let vk = p.peek_kind()?
+            if vk is .Object {
+                ev.msg_usage = .Some(pull_anthropic_usage(mut p)?)
+            } else {
+                p.skip_value()?
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+}
+
+priv fn pull_anthropic_content_block(mut p: std.json.Pull, mut ev: AnthropicEventData) fails { std.json.Bad } {
+    p.enter_object()?
+    loop {
+        let .Some(k) = p.next_field_key()? else { break }
+        if key_eq(k, "type") { ev.cb_type = pull_opt_str(mut p)? }
+        else if key_eq(k, "id") { ev.cb_id = pull_opt_str(mut p)? }
+        else if key_eq(k, "name") { ev.cb_name = pull_opt_str(mut p)? }
+        else if key_eq(k, "text") { ev.cb_text = pull_opt_str(mut p)? }
+        else { p.skip_value()? }
+    }
+}
+
+priv fn pull_anthropic_delta(mut p: std.json.Pull, mut ev: AnthropicEventData) fails { std.json.Bad } {
+    p.enter_object()?
+    loop {
+        let .Some(k) = p.next_field_key()? else { break }
+        if key_eq(k, "type") { ev.d_type = pull_opt_str(mut p)? }
+        else if key_eq(k, "text") { ev.d_text = pull_opt_str(mut p)? }
+        else if key_eq(k, "thinking") { ev.d_thinking = pull_opt_str(mut p)? }
+        else if key_eq(k, "partial_json") { ev.d_partial_json = pull_opt_str(mut p)? }
+        else if key_eq(k, "stop_reason") { ev.d_stop_reason = pull_opt_str(mut p)? }
+        else { p.skip_value()? }
+    }
+}
+
+priv fn pull_anthropic_error(mut p: std.json.Pull, mut ev: AnthropicEventData) fails { std.json.Bad } {
+    p.enter_object()?
+    loop {
+        let .Some(k) = p.next_field_key()? else { break }
+        if key_eq(k, "message") { ev.err_msg = pull_opt_str(mut p)? }
+        else { p.skip_value()? }
+    }
+}
+
+@inline
+priv fn anthropic_root_key_tag(k: [u8]) -> u8 {
+    if key_eq(k, "type") { return 1u8 }
+    if key_eq(k, "index") { return 2u8 }
+    if key_eq(k, "message") { return 3u8 }
+    if key_eq(k, "content_block") { return 4u8 }
+    if key_eq(k, "delta") { return 5u8 }
+    if key_eq(k, "usage") { return 6u8 }
+    if key_eq(k, "error") { return 7u8 }
+    0u8
+}
+
+priv fn pull_anthropic_root_obj_field(
+    mut p: std.json.Pull,
+    tag: u8,
+    mut ev: AnthropicEventData,
+) fails { std.json.Bad } {
+    if tag == 1u8 { ev.ev_type = pull_opt_str(mut p)?; return }
+    if tag == 2u8 { ev.index = pull_opt_u64(mut p)? ?? 0u64; return }
+    let vk = p.peek_kind()?
+    if !(vk is .Object) { p.skip_value()?; return }
+    match tag {
+        3u8 => pull_anthropic_message(mut p, mut ev)?
+        4u8 => pull_anthropic_content_block(mut p, mut ev)?
+        5u8 => pull_anthropic_delta(mut p, mut ev)?
+        6u8 => { ev.top_usage = .Some(pull_anthropic_usage(mut p)?) }
+        7u8 => pull_anthropic_error(mut p, mut ev)?
+        _ => p.skip_value()?
+    }
+}
+
+priv fn build_anthropic_block_start(ev: AnthropicEventData) -> Option<ParsedStreamItem> {
+    if ev.cb_type == "tool_use" {
+        return .Some(single_tool_item(ev.index, ev.cb_id, ev.cb_name, ""))
+    }
+    if ev.cb_type == "text" && !ev.cb_text.is_empty() {
+        return .Some(plain_item(move (openvein.core.StreamChunk { delta_text: ev.cb_text.clone() }), true))
+    }
+    .None
+}
+
+priv fn build_anthropic_block_delta(ev: AnthropicEventData) -> Option<ParsedStreamItem> {
+    if ev.d_type == "text_delta" {
+        return if ev.d_text.is_empty() {
+            .None
+        } else {
+            .Some(plain_item(move (openvein.core.StreamChunk { delta_text: ev.d_text.clone() }), true))
+        }
+    }
+    if ev.d_type == "thinking_delta" {
+        return if ev.d_thinking.is_empty() {
+            .None
+        } else {
+            .Some(plain_item(move (openvein.core.StreamChunk { reasoning_delta: ev.d_thinking.clone() }), true))
+        }
+    }
+    if ev.d_type == "input_json_delta" && !ev.d_partial_json.is_empty() {
+        return .Some(single_tool_item(ev.index, "", "", ev.d_partial_json))
+    }
+    .None
+}
+
+priv fn build_anthropic_item(event_name: str, ev: AnthropicEventData) -> Result<Option<ParsedStreamItem>, str> {
+    let trimmed_ev = event_name.trim()
+    let name = if trimmed_ev.is_empty() { ev.ev_type.clone() } else { trimmed_ev.clone() }
+    match name {
+        "message_start" => match ev.msg_usage {
+            .Some(u) => .Ok(.Some(plain_item(move (openvein.core.StreamChunk { usage: .Some(u.clone()) }), true)))
+            .None => .Ok(.None)
+        }
+        "content_block_start" => .Ok(build_anthropic_block_start(ev))
+        "content_block_delta" => .Ok(build_anthropic_block_delta(ev))
+        "message_delta" => {
+            let fr = sse_map_anthropic_stop_reason(ev.d_stop_reason)
+            let chunk = openvein.core.StreamChunk { finish_reason: fr, usage: ev.top_usage.clone() }
+            if is_empty_chunk(chunk) { .Ok(.None) } else { .Ok(.Some(plain_item(move chunk, true))) }
+        }
+        "message_stop" => .Ok(.Some(plain_item(move (openvein.core.StreamChunk { done: true }), true)))
+        "error" => .Err(if ev.err_msg.is_empty() { "Anthropic stream error" } else { ev.err_msg.clone() })
+        _ => .Ok(.None)
+    }
+}
+
+priv fn parse_anthropic_internal(event_name: str, data: str) -> Result<Option<ParsedStreamItem>, str> {
+    let raw: [u8] = data
+    let (s, e) = trim_bytes_bounds(raw, 0u64, raw.len)
+    if s >= e { return .Ok(.None) }
+    let slice = raw[s..e]
+    if slice.len < 2u64 || slice[0u64] != '{' || slice[slice.len - 1u64] != '}' {
+        return .Err("invalid Anthropic SSE JSON")
+    }
+    let ev = AnthropicEventData {}
+    let p = std.json.Pull.new(slice)
+    let ok = try {
+        p.enter_object()?
+        loop {
+            let .Some(k) = p.next_field_key()? else { break }
+            let tag = anthropic_root_key_tag(k)
+            pull_anthropic_root_obj_field(mut p, tag, mut ev)?
+        }
+        p.offset() == slice.len
+    } catch { std.json.Bad { .. } => false }
+    if !ok { return .Err("invalid Anthropic SSE JSON") }
+    build_anthropic_item(event_name, ev)
+}
+
+pub fn parse_sse_event_anthropic(event_name: str, data: str) -> Result<Option<openvein.core.StreamChunk>, str> {
+    match parse_anthropic_internal(event_name, data)? {
+        .Some(item) => .Ok(.Some(item.chunk))
+        .None => .Ok(.None)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gemini Single-Pass SSE Parser
+// ---------------------------------------------------------------------------
+
+priv fn sse_map_gemini_finish_reason(raw: str) -> Option<openvein.core.FinishReason> {
+    match raw {
+        "STOP" => .Some(.Stop)
+        "MAX_TOKENS" => .Some(.Length)
+        "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => .Some(.ContentFilter)
+        "MALFORMED_FUNCTION_CALL" | "OTHER" => .Some(.Error)
+        _ => .None
+    }
+}
+
+priv fn pull_gemini_usage_obj(mut p: std.json.Pull) -> openvein.core.Usage fails { std.json.Bad } {
+    let inp: u64 = 0u64
+    let outp: u64 = 0u64
+    let cached: u64 = 0u64
+    p.enter_object()?
+    loop {
+        let .Some(k) = p.next_field_key()? else { break }
+        if key_eq(k, "promptTokenCount") { inp = pull_opt_u64(mut p)? ?? 0u64 }
+        else if key_eq(k, "candidatesTokenCount") { outp = pull_opt_u64(mut p)? ?? 0u64 }
+        else if key_eq(k, "cachedContentTokenCount") { cached = pull_opt_u64(mut p)? ?? 0u64 }
+        else { p.skip_value()? }
+    }
+    openvein.core.Usage { input_tokens: inp, output_tokens: outp, cached_tokens: cached }
+}
+
+priv fn pull_gemini_fn_call(mut p: std.json.Pull) -> openvein.core.ToolCall fails { std.json.Bad } {
+    let id = ""
+    let name = ""
+    let args = "{}"
+    p.enter_object()?
+    loop {
+        let .Some(k) = p.next_field_key()? else { break }
+        if key_eq(k, "id") { id = pull_opt_str(mut p)? }
+        else if key_eq(k, "name") { name = pull_opt_str(mut p)? }
+        else if key_eq(k, "args") { args = pull_json_or_str(mut p, "{}")? }
+        else { p.skip_value()? }
+    }
+    openvein.core.ToolCall { id: id, name: name, arguments_json: args }
+}
+
+priv struct GeminiDraft {
+    finish_reason: Option<openvein.core.FinishReason> = .None
+    text_buf: std.bytes.Bytes
+    thought_buf: std.bytes.Bytes
+    tools: Vec<openvein.core.ToolCall> = []
+}
+
+priv fn pull_gemini_part_obj(mut p: std.json.Pull, mut g: GeminiDraft) fails { std.json.Bad } {
+    let txt = ""
+    let is_thought = false
+    p.enter_object()?
+    loop {
+        let .Some(k) = p.next_field_key()? else { break }
+        if key_eq(k, "text") { txt = pull_opt_str(mut p)? }
+        else if key_eq(k, "thought") { is_thought = pull_opt_bool(mut p)? }
+        else if key_eq(k, "functionCall") {
+            let vk = p.peek_kind()?
+            if vk is .Object { g.tools.push(pull_gemini_fn_call(mut p)?) }
+            else { p.skip_value()? }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if !txt.is_empty() {
+        if is_thought { g.thought_buf.push_str(txt) } else { g.text_buf.push_str(txt) }
+    }
+}
+
+priv fn pull_gemini_parts(mut p: std.json.Pull, mut g: GeminiDraft) fails { std.json.Bad } {
+    p.enter_array()?
+    loop {
+        let .Some(ek) = p.next_elem_kind()? else { break }
+        if ek is .Object { pull_gemini_part_obj(mut p, mut g)? }
+        else { p.skip_value()? }
+    }
+}
+
+priv fn pull_gemini_content_obj(mut p: std.json.Pull, mut g: GeminiDraft) fails { std.json.Bad } {
+    p.enter_object()?
+    loop {
+        let .Some(k) = p.next_field_key()? else { break }
+        if key_eq(k, "parts") {
+            let vk = p.peek_kind()?
+            if vk is .Array { pull_gemini_parts(mut p, mut g)? }
+            else { p.skip_value()? }
+        } else {
+            p.skip_value()?
+        }
+    }
+}
+
+priv fn pull_gemini_candidate0(mut p: std.json.Pull, mut g: GeminiDraft) fails { std.json.Bad } {
+    p.enter_object()?
+    loop {
+        let .Some(k) = p.next_field_key()? else { break }
+        if key_eq(k, "finishReason") {
+            g.finish_reason = sse_map_gemini_finish_reason(pull_opt_str(mut p)?)
+        } else if key_eq(k, "content") {
+            let vk = p.peek_kind()?
+            if vk is .Object { pull_gemini_content_obj(mut p, mut g)? }
+            else { p.skip_value()? }
+        } else {
+            p.skip_value()?
+        }
+    }
+}
+
+priv fn pull_gemini_candidates(mut p: std.json.Pull, mut g: GeminiDraft) fails { std.json.Bad } {
+    let vk = p.peek_kind()?
+    if !(vk is .Array) {
+        p.skip_value()?
+        return
+    }
+    p.enter_array()?
+    let .Some(ek) = p.next_elem_kind()? else { return }
+    if ek is .Object { pull_gemini_candidate0(mut p, mut g)? }
+    else { p.skip_value()? }
+    pull_skip_rest_array(mut p)?
+}
+
+pub fn parse_sse_line_gemini(data: str) -> Result<Option<openvein.core.StreamChunk>, str> {
+    let raw: [u8] = data
+    let .Some((s, e, is_done)) = trim_sse_payload(raw) else { return .Ok(.None) }
+    if is_done { return .Ok(.Some(openvein.core.StreamChunk { done: true })) }
+    let slice = raw[s..e]
+    if slice.len < 2u64 || slice[0u64] != '{' || slice[slice.len - 1u64] != '}' {
+        return .Err("invalid Gemini SSE JSON")
+    }
+    let usage: Option<openvein.core.Usage> = .None
+    let g = GeminiDraft {
+        text_buf: std.bytes.Bytes.new(),
+        thought_buf: std.bytes.Bytes.new(),
+    }
+    let p = std.json.Pull.new(slice)
+    let ok = try {
+        p.enter_object()?
+        loop {
+            let .Some(k) = p.next_field_key()? else { break }
+            if key_eq(k, "usageMetadata") {
+                let vk = p.peek_kind()?
+                if vk is .Object { usage = .Some(pull_gemini_usage_obj(mut p)?) }
+                else { p.skip_value()? }
+            } else if key_eq(k, "candidates") {
+                pull_gemini_candidates(mut p, mut g)?
+            } else {
+                p.skip_value()?
+            }
+        }
+        p.offset() == slice.len
+    } catch { std.json.Bad { .. } => false }
+    if !ok { return .Err("invalid Gemini SSE JSON") }
+    let chunk = openvein.core.StreamChunk {
+        delta_text: std.bytes.Bytes.into_str_lossy(move g.text_buf),
+        reasoning_delta: std.bytes.Bytes.into_str_lossy(move g.thought_buf),
+        tool_calls: move g.tools,
+        finish_reason: g.finish_reason,
+        usage: move usage,
+        done: false,
+    }
+    if is_empty_chunk(chunk) { .Ok(.None) } else { .Ok(.Some(chunk)) }
+}
+
+// ---------------------------------------------------------------------------
+// Ollama Single-Pass NDJSON Parser
+// ---------------------------------------------------------------------------
+
+priv fn sse_map_ollama_done_reason(done: bool, raw: str) -> Option<openvein.core.FinishReason> {
+    if !done { return .None }
+    match raw { "length" => .Some(.Length), _ => .Some(.Stop) }
+}
+
+priv fn pull_ollama_fn_obj(mut p: std.json.Pull) -> (str, str) fails { std.json.Bad } {
+    let name = ""
+    let args = "{}"
+    p.enter_object()?
+    loop {
+        let .Some(k) = p.next_field_key()? else { break }
+        if key_eq(k, "name") { name = pull_opt_str(mut p)? }
+        else if key_eq(k, "arguments") { args = pull_json_or_str(mut p, "{}")? }
+        else { p.skip_value()? }
+    }
+    (name, args)
+}
+
+priv fn pull_ollama_tool_elem(mut p: std.json.Pull) -> Option<openvein.core.ToolCall> fails { std.json.Bad } {
+    let id = ""
+    let has_fn = false
+    let name = ""
+    let args = "{}"
+    p.enter_object()?
+    loop {
+        let .Some(k) = p.next_field_key()? else { break }
+        if key_eq(k, "id") { id = pull_opt_str(mut p)? }
+        else if key_eq(k, "function") {
+            let vk = p.peek_kind()?
+            if vk is .Object {
+                let (fn_name, fn_args) = pull_ollama_fn_obj(mut p)?
+                name = fn_name
+                args = fn_args
+                has_fn = true
+            } else {
+                p.skip_value()?
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if has_fn {
+        .Some(openvein.core.ToolCall { id: id, name: name, arguments_json: args })
+    } else {
+        .None
+    }
+}
+
+priv fn pull_ollama_tools_arr(mut p: std.json.Pull) -> Vec<openvein.core.ToolCall> fails { std.json.Bad } {
+    let out: Vec<openvein.core.ToolCall> = []
+    p.enter_array()?
+    loop {
+        let .Some(ek) = p.next_elem_kind()? else { break }
+        if ek is .Object {
+            if pull_ollama_tool_elem(mut p)? is .Some(tc) { out.push(tc) }
+        } else {
+            p.skip_value()?
+        }
+    }
+    out
+}
+
+priv fn pull_ollama_msg_obj(
+    mut p: std.json.Pull,
+    mut delta_text: str,
+    mut reasoning_delta: str,
+    mut tools: Vec<openvein.core.ToolCall>,
+) fails { std.json.Bad } {
+    p.enter_object()?
+    loop {
+        let .Some(k) = p.next_field_key()? else { break }
+        if key_eq(k, "content") { delta_text = pull_opt_str(mut p)? }
+        else if key_eq(k, "thinking") { reasoning_delta = pull_opt_str(mut p)? }
+        else if key_eq(k, "tool_calls") {
+            let vk = p.peek_kind()?
+            if vk is .Array { tools = pull_ollama_tools_arr(mut p)? }
+            else { p.skip_value()? }
+        } else {
+            p.skip_value()?
+        }
+    }
+}
+
+priv fn parse_ollama_bytes(raw: [u8]) -> Result<Option<openvein.core.StreamChunk>, str> {
+    let (s, e) = trim_bytes_bounds(raw, 0u64, raw.len)
+    if s >= e { return .Ok(.None) }
+    let slice = raw[s..e]
+    if slice.len < 2u64 || slice[0u64] != '{' || slice[slice.len - 1u64] != '}' {
+        return .Err("invalid Ollama NDJSON")
+    }
+    let done = false
+    let done_reason = ""
+    let p_opt: Option<u64> = .None
+    let e_opt: Option<u64> = .None
+    let delta_text = ""
+    let reasoning_delta = ""
+    let tools: Vec<openvein.core.ToolCall> = []
+    let p = std.json.Pull.new(slice)
+    let ok = try {
+        p.enter_object()?
+        loop {
+            let .Some(k) = p.next_field_key()? else { break }
+            if key_eq(k, "done") { done = pull_opt_bool(mut p)? }
+            else if key_eq(k, "done_reason") { done_reason = pull_opt_str(mut p)? }
+            else if key_eq(k, "prompt_eval_count") { p_opt = pull_opt_u64(mut p)? }
+            else if key_eq(k, "eval_count") { e_opt = pull_opt_u64(mut p)? }
+            else if key_eq(k, "message") {
+                let vk = p.peek_kind()?
+                if vk is .Object { pull_ollama_msg_obj(mut p, mut delta_text, mut reasoning_delta, mut tools)? }
+                else { p.skip_value()? }
+            } else {
+                p.skip_value()?
+            }
+        }
+        p.offset() == slice.len
+    } catch { std.json.Bad { .. } => false }
+    if !ok { return .Err("invalid Ollama NDJSON") }
+    let usage: Option<openvein.core.Usage> = if p_opt.is_some() || e_opt.is_some() {
+        .Some(openvein.core.Usage { input_tokens: p_opt ?? 0u64, output_tokens: e_opt ?? 0u64, cached_tokens: 0u64 })
+    } else {
+        .None
+    }
+    let chunk = openvein.core.StreamChunk {
+        delta_text: move delta_text,
+        reasoning_delta: move reasoning_delta,
+        tool_calls: move tools,
+        finish_reason: sse_map_ollama_done_reason(done, done_reason),
+        usage: move usage,
+        done: done,
+    }
+    if is_empty_chunk(chunk) { .Ok(.None) } else { .Ok(.Some(chunk)) }
+}
+
+pub fn parse_ndjson_line_ollama(line: str) -> Result<Option<openvein.core.StreamChunk>, str> {
+    parse_ollama_bytes(line)
+}

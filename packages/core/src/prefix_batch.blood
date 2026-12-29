@@ -1,0 +1,670 @@
+namespace openvein.core
+
+// ---------------------------------------------------------------------------
+// Shared-Prefix KV Cache Batch Planner & Types (caps: [])
+// Pure, zero-I/O canonical prefix hashing, grouping, and local-only $0 guard
+// ---------------------------------------------------------------------------
+
+pub const LOCAL_BATCH_MIN_CONCURRENCY: u32 = 1u32
+pub const LOCAL_BATCH_DEFAULT_CONCURRENCY: u32 = 8u32
+pub const LOCAL_BATCH_MAX_CONCURRENCY: u32 = 16u32
+pub const LOCAL_BATCH_DEFAULT_MAX_ITEMS: u64 = 64u64
+pub const LOCAL_BATCH_HARD_MAX_ITEMS: u64 = 256u64
+pub const LOCAL_BATCH_DEFAULT_PREFIX_TTL_MS: i64 = 300_000i64
+
+priv const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325u64
+priv const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3u64
+priv const PREFIX_FIELD_DELIM: u8 = 0x1Fu8
+priv const PREFIX_ITEM_DELIM: u8 = 0x1Eu8
+priv const PREFIX_SECTION_DELIM: u8 = 0x1Du8
+
+@derive(Copy, Eq, Show)
+pub enum LocalBatchBackend {
+    LlamaCpp,
+    BloodCpp,
+    Ollama,
+    Mock,
+    Vllm,
+}
+
+/// Dispatch schedule: `Continuous` refills a freed slot immediately (prefix-affinity first);
+/// `Wave` waits for every in-flight request to finish before the next wave (baseline).
+@derive(Copy, Eq, Show)
+pub enum BatchSchedule {
+    Continuous,
+    Wave,
+}
+
+/// vLLM structured-output wire dialect: `StructuredOutputs` (vLLM >= 0.12 `structured_outputs`
+/// object) or `LegacyGuided` (`guided_json` / `guided_choice` / `guided_grammar`, removed in 0.12).
+@derive(Copy, Eq, Show)
+pub enum VllmGuidedApi {
+    StructuredOutputs,
+    LegacyGuided,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PrefixWarmupMode {
+    Auto,
+    FirstPrompt,
+    PrimeMinimal,
+    None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BatchSlotPolicy {
+    AutoSlot,
+    PinnedRoundRobin,
+    SharedSlotZero,
+}
+
+@derive(Eq, Show)
+pub struct LocalBatchLane {
+    pub lane_name: str = "gpu_metal"
+    pub node_id: str = "mac-henry"
+    pub keep_alive: str = "15m"
+}
+
+/// One local or private-mesh inference node. `max_slots` bounds in-flight requests on the node;
+/// `weight` scales its share when routing prefix groups. `bearer_token` is optional (sent as
+/// `Authorization: Bearer`) and never logged.
+@derive(Eq, Show)
+pub struct LocalBatchNode {
+    pub base_url: str = ""
+    pub node_id: str = ""
+    pub lane_name: str = ""
+    pub weight: u32 = 1u32
+    pub max_slots: u32 = 4u32
+    pub bearer_token: str = ""
+}
+
+/// Host policy for local batch nodes. Loopback is always allowed. With `allow_private_lan`,
+/// RFC1918 (10/8, 172.16/12, 192.168/16) and CGNAT/Tailscale (100.64/10) IPv4 literals are
+/// allowed only when also listed in `allowed_hosts` (`a.b.c.d` or `a.b.c.d:port`).
+/// Public hosts and DNS names stay forbidden ($0 guarantee).
+@derive(Eq, Show)
+pub struct LocalBatchPolicy {
+    pub allow_private_lan: bool = false
+    pub allowed_hosts: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct LocalBatchConfig {
+    pub backend: LocalBatchBackend = .LlamaCpp
+    pub max_concurrency: u32 = LOCAL_BATCH_DEFAULT_CONCURRENCY
+    pub warmup_mode: PrefixWarmupMode = .Auto
+    pub slot_policy: BatchSlotPolicy = .PinnedRoundRobin
+    pub cache_prompt: bool = true
+    pub prefix_ttl_ms: i64 = LOCAL_BATCH_DEFAULT_PREFIX_TTL_MS
+    pub lane: LocalBatchLane = LocalBatchLane {}
+    pub max_batch_size: u64 = LOCAL_BATCH_DEFAULT_MAX_ITEMS
+    pub nodes: Vec<LocalBatchNode> = []
+    pub policy: LocalBatchPolicy = LocalBatchPolicy {}
+    pub schedule: BatchSchedule = .Continuous
+    pub grammar: str = ""
+    pub guided_choice: Vec<str> = []
+    pub vllm_guided_api: VllmGuidedApi = .StructuredOutputs
+}
+
+@derive(Eq, Show)
+pub struct PrefixKey {
+    pub hash_u64: u64
+    pub hex: str
+    pub system_tokens: u64
+    pub model: str
+}
+
+@derive(Eq, Show)
+pub struct PrefixGroup {
+    pub key: PrefixKey
+    pub item_indices: Vec<u64>
+    pub shared_system_prompt: str
+    pub estimated_saved_prefill_tokens: u64
+}
+
+@derive(Eq, Show)
+pub struct BatchPlan {
+    pub groups: Vec<PrefixGroup>
+    pub total_items: u64
+    pub total_estimated_saved_prefill_tokens: u64
+    pub effective_concurrency: u32
+}
+
+@derive(Eq, Show)
+pub struct BatchItemResult {
+    pub index: u64
+    pub prefix_hash: str
+    pub slot_id: i32
+    pub cache_warm: bool
+    pub response: Option<CompletionResponse> = .None
+    pub error: Option<RouterError> = .None
+    pub node_id: str = ""
+    pub ttft_ms: u64 = 0u64
+    pub decode_ms: u64 = 0u64
+    pub reported_cached_tokens: u64 = 0u64
+    pub has_timings: bool = false
+}
+
+pub fn BatchItemResult.is_ok(r: BatchItemResult) -> bool {
+    r.response is .Some(_) && r.error is .None
+}
+
+@derive(Eq, Show)
+pub struct LocalBatchMetrics {
+    pub total_items: u64 = 0u64
+    pub succeeded: u64 = 0u64
+    pub failed: u64 = 0u64
+    pub prefix_groups: u64 = 0u64
+    pub prefix_cache_hits: u64 = 0u64
+    pub warmup_calls: u64 = 0u64
+    pub estimated_saved_prefill_tokens: u64 = 0u64
+    pub total_input_tokens: u64 = 0u64
+    pub total_output_tokens: u64 = 0u64
+    pub total_cached_tokens: u64 = 0u64
+    pub total_cost_usd_micros: u64 = 0u64
+    pub wall_ms: u64 = 0u64
+    pub peak_in_flight: u32 = 0u32
+    pub output_tok_per_sec: f64 = 0.0
+    pub total_tok_per_sec: f64 = 0.0
+    pub lane_name: str = "gpu_metal"
+    pub node_id: str = "mac-henry"
+    pub ttft_p50_ms: u64 = 0u64
+    pub ttft_p95_ms: u64 = 0u64
+    pub tpot_ms: f64 = 0.0
+    pub actual_kv_hit_ratio: f64 = 0.0
+    pub reported_cached_tokens: u64 = 0u64
+    pub nodes_used: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub struct LocalBatchResult {
+    pub items: Vec<BatchItemResult>
+    pub metrics: LocalBatchMetrics
+}
+
+pub fn local_batch_backend_name(b: LocalBatchBackend) -> str {
+    match b {
+        .LlamaCpp => "llamacpp"
+        .BloodCpp => "bloodcpp"
+        .Ollama => "ollama"
+        .Mock => "mock"
+        .Vllm => "vllm"
+    }
+}
+
+pub fn parse_local_batch_backend(s: str) -> Option<LocalBatchBackend> {
+    let low = std.text.ascii_lower_str(s.trim())
+    match low {
+        "llamacpp" | "llama.cpp" | "llama-cpp" => .Some(.LlamaCpp)
+        "bloodcpp" | "blood.cpp" | "omega" | "omega.blood" => .Some(.BloodCpp)
+        "ollama" => .Some(.Ollama)
+        "mock" | "offline" => .Some(.Mock)
+        "vllm" => .Some(.Vllm)
+        _ => .None
+    }
+}
+
+pub fn batch_schedule_name(s: BatchSchedule) -> str {
+    match s {
+        .Continuous => "continuous"
+        .Wave => "wave"
+    }
+}
+
+pub fn parse_batch_schedule(s: str) -> Option<BatchSchedule> {
+    let low = std.text.ascii_lower_str(s.trim())
+    match low {
+        "continuous" | "refill" => .Some(.Continuous)
+        "wave" | "barrier" => .Some(.Wave)
+        _ => .None
+    }
+}
+
+/// Nearest-rank percentile (`pct` in 0..=100) over `values`; 0 when empty.
+pub fn latency_percentile(values: [u64], pct: u32) -> u64 {
+    if values.len == 0u64 { return 0u64 }
+    let sorted = Vec.with_capacity<u64>(values.len)
+    for v in values { sorted.push(v) }
+    sorted.sort()
+    let p = std.num.min(pct, 100u32).to_u64()
+    let rank = (p * sorted.len() + 99u64) / 100u64
+    let idx = if rank == 0u64 { 0u64 } else { rank - 1u64 }
+    sorted[std.num.min(idx, sorted.len() - 1u64)]
+}
+
+/// Server-reported KV reuse ratio: cached prompt tokens / prompt tokens, clamped to [0, 1].
+pub fn kv_hit_ratio(reported_cached: u64, input_tokens: u64) -> f64 {
+    if input_tokens == 0u64 { return 0.0 }
+    let c = std.num.min(reported_cached, input_tokens)
+    c.to_f64() / input_tokens.to_f64()
+}
+
+pub fn prefix_warmup_mode_name(m: PrefixWarmupMode) -> str {
+    match m {
+        .Auto => "auto"
+        .FirstPrompt => "first_prompt"
+        .PrimeMinimal => "prime_minimal"
+        .None => "none"
+    }
+}
+
+pub fn parse_prefix_warmup_mode(s: str) -> Option<PrefixWarmupMode> {
+    let low = std.text.ascii_lower_str(s.trim())
+    match low {
+        "auto" => .Some(.Auto)
+        "first_prompt" | "first-prompt" | "first" => .Some(.FirstPrompt)
+        "prime_minimal" | "prime-minimal" | "prime" => .Some(.PrimeMinimal)
+        "none" | "off" | "disabled" => .Some(.None)
+        _ => .None
+    }
+}
+
+priv fn local_batch_backend_provider(b: LocalBatchBackend) -> ProviderKind {
+    match b {
+        .LlamaCpp | .BloodCpp | .Vllm => .LlamaCpp
+        .Ollama => .Ollama
+        .Mock => .Mock
+    }
+}
+
+/// Clamps requested batch concurrency: 0 -> default (8), < 1 -> 1, > 16 -> 16.
+pub fn clamp_batch_concurrency(requested: u32) -> u32 {
+    if requested == 0u32 {
+        return LOCAL_BATCH_DEFAULT_CONCURRENCY
+    }
+    if requested < LOCAL_BATCH_MIN_CONCURRENCY {
+        return LOCAL_BATCH_MIN_CONCURRENCY
+    }
+    if requested > LOCAL_BATCH_MAX_CONCURRENCY {
+        return LOCAL_BATCH_MAX_CONCURRENCY
+    }
+    requested
+}
+
+/// Fail-closed validation: permits ONLY local providers (LlamaCpp, Ollama, Mock) for $0 API cost.
+pub fn validate_local_batch_target(target: RouteTarget) -> Result<bool, RouterError> {
+    if is_local_provider(target.provider) {
+        return .Ok(true)
+    }
+    .Err(make_router_err(
+        "batch_cloud_forbidden",
+        "local shared-prefix batch mode only permits local providers (llamacpp, ollama, mock) to enforce $0 API cost",
+        target.provider,
+        0u16,
+        false,
+    ))
+}
+
+priv fn join_system_messages(msgs: [Message], total_len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    let emitted: u64 = 0u64
+    for m in msgs {
+        if m.role is .System {
+            let trimmed = m.content.trim()
+            if !trimmed.is_empty() {
+                if emitted > 0u64 { out.push_str("\n\n") }
+                out.push_str(trimmed)
+                emitted += 1u64
+            }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Joins all `.System` messages in order separated by "\n\n", trimmed safely.
+pub fn canonical_system_prefix(msgs: [Message]) -> str {
+    let total_len: u64 = 0u64
+    let count: u64 = 0u64
+    let first_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < msgs.len {
+        let m = msgs[i]
+        if m.role is .System {
+            let trimmed = m.content.trim()
+            if !trimmed.is_empty() {
+                if count == 0u64 {
+                    first_idx = i
+                } else {
+                    total_len += 2u64
+                }
+                total_len += trimmed.len()
+                count += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if count == 0u64 {
+        return ""
+    }
+    if count == 1u64 {
+        return msgs[first_idx].content.trim().clone()
+    }
+    join_system_messages(msgs, total_len)
+}
+
+@inline
+priv fn fnv1a_64_feed_byte(seed: u64, b: u8) -> u64 {
+    (seed ^ b.to_u64()).wrapping_mul(FNV1A_64_PRIME)
+}
+
+priv fn fnv1a_64_feed_bytes(seed: u64, data: [u8]) -> u64 {
+    let h = seed
+    let i: u64 = 0u64
+    while i < data.len {
+        h = fnv1a_64_feed_byte(h, data[i])
+        i += 1u64
+    }
+    h
+}
+
+@inline
+priv fn fnv1a_64_feed_str(seed: u64, s: str) -> u64 {
+    let bs: [u8] = s
+    fnv1a_64_feed_bytes(seed, bs)
+}
+
+/// Standard 64-bit FNV-1a hash over a byte slice.
+pub fn fnv1a_64(data: [u8]) -> u64 {
+    fnv1a_64_feed_bytes(FNV1A_64_OFFSET_BASIS, data)
+}
+
+@inline
+priv fn hex_digit_lower(nib: u8) -> u8 {
+    if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+}
+
+/// Formats a 64-bit unsigned integer as 16 lowercase hexadecimal characters.
+pub fn format_hex_u64(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = ((v >> shift) & 0x0Fu64).to_u8()
+        out.push_byte(hex_digit_lower(nib))
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn hash_tools_into(seed: u64, tools: [ToolDef]) -> u64 {
+    let h = seed
+    for t in tools {
+        h = fnv1a_64_feed_byte(h, PREFIX_ITEM_DELIM)
+        h = fnv1a_64_feed_str(h, t.name)
+        h = fnv1a_64_feed_byte(h, PREFIX_FIELD_DELIM)
+        h = fnv1a_64_feed_str(h, t.description)
+        h = fnv1a_64_feed_byte(h, PREFIX_FIELD_DELIM)
+        h = fnv1a_64_feed_str(h, t.parameters_schema_json)
+        h = fnv1a_64_feed_byte(h, PREFIX_FIELD_DELIM)
+        let ro_byte = if t.read_only { 1u8 } else { 0u8 }
+        h = fnv1a_64_feed_byte(h, ro_byte)
+    }
+    fnv1a_64_feed_byte(h, PREFIX_SECTION_DELIM)
+}
+
+priv fn hash_response_format_into(seed: u64, fmt: ResponseFormat) -> u64 {
+    match fmt {
+        .Text => {
+            let h = fnv1a_64_feed_str(seed, "text")
+            fnv1a_64_feed_byte(h, PREFIX_FIELD_DELIM)
+        }
+        .JsonObject => {
+            let h = fnv1a_64_feed_str(seed, "json_object")
+            fnv1a_64_feed_byte(h, PREFIX_FIELD_DELIM)
+        }
+        .JsonSchema { name, schema_json, strict } => {
+            let h = fnv1a_64_feed_str(seed, "json_schema")
+            h = fnv1a_64_feed_byte(h, PREFIX_FIELD_DELIM)
+            h = fnv1a_64_feed_str(h, name)
+            h = fnv1a_64_feed_byte(h, PREFIX_FIELD_DELIM)
+            h = fnv1a_64_feed_str(h, schema_json)
+            h = fnv1a_64_feed_byte(h, PREFIX_FIELD_DELIM)
+            let strict_byte = if strict { 1u8 } else { 0u8 }
+            h = fnv1a_64_feed_byte(h, strict_byte)
+            fnv1a_64_feed_byte(h, PREFIX_FIELD_DELIM)
+        }
+    }
+}
+
+priv fn estimate_tool_defs_tokens(tools: [ToolDef]) -> u64 {
+    let total: u64 = 0u64
+    for t in tools {
+        total += 6u64 + estimate_tokens(t.name) + estimate_tokens(t.description) + estimate_tokens(t.parameters_schema_json)
+    }
+    total
+}
+
+priv fn compute_prefix_key_with_sys(
+    model: str,
+    sys: str,
+    tools: [ToolDef],
+    fmt: ResponseFormat,
+) -> PrefixKey {
+    let clean_model = model.trim()
+    let h = fnv1a_64_feed_str(FNV1A_64_OFFSET_BASIS, clean_model)
+    h = fnv1a_64_feed_byte(h, PREFIX_FIELD_DELIM)
+    h = fnv1a_64_feed_str(h, sys)
+    h = fnv1a_64_feed_byte(h, PREFIX_SECTION_DELIM)
+    h = hash_tools_into(h, tools)
+    h = hash_response_format_into(h, fmt)
+    let sys_tokens = estimate_tokens(sys) + estimate_tool_defs_tokens(tools)
+    PrefixKey {
+        hash_u64: h,
+        hex: format_hex_u64(h),
+        system_tokens: sys_tokens,
+        model: clean_model.clone(),
+    }
+}
+
+/// Computes a deterministic canonical PrefixKey for a completion request's shared prefix.
+pub fn compute_prefix_key(
+    model: str,
+    msgs: [Message],
+    tools: [ToolDef],
+    fmt: ResponseFormat,
+) -> PrefixKey {
+    let sys = canonical_system_prefix(msgs)
+    compute_prefix_key_with_sys(model, sys, tools, fmt)
+}
+
+/// Computes the target KV cache slot ID for an item within its prefix group.
+pub fn compute_slot_id(policy: BatchSlotPolicy, item_pos_in_group: u64, concurrency: u32) -> i32 {
+    match policy {
+        .AutoSlot => -1i32
+        .SharedSlotZero => 0i32
+        .PinnedRoundRobin => {
+            let eff = clamp_batch_concurrency(concurrency).to_u64()
+            (item_pos_in_group % eff).to_i32()
+        }
+    }
+}
+
+@inline
+priv fn bytes_eq_str(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    ab.len == bb.len && std.bytes.eq(ab, bb)
+}
+
+@inline
+priv fn is_plain_prefix_req(req: CompletionRequest) -> bool {
+    req.tools.is_empty() && req.response_format is .Text
+}
+
+@inline
+priv fn single_or_empty_system_eq(msgs: [Message], expected_sys: str) -> bool {
+    let found = false
+    for m in msgs {
+        if m.role is .System {
+            let trimmed = m.content.trim()
+            if !trimmed.is_empty() {
+                if found || !bytes_eq_str(trimmed, expected_sys) {
+                    return false
+                }
+                found = true
+            }
+        }
+    }
+    if !found {
+        return expected_sys.is_empty()
+    }
+    true
+}
+
+@inline
+priv fn matches_existing_group_fast(
+    req: CompletionRequest,
+    group: PrefixGroup,
+    group_has_no_tools_and_text: bool,
+) -> bool {
+    if !group_has_no_tools_and_text || !is_plain_prefix_req(req) {
+        return false
+    }
+    if !bytes_eq_str(req.model.trim(), group.key.model) {
+        return false
+    }
+    single_or_empty_system_eq(req.messages.view_of(), group.shared_system_prompt)
+}
+
+priv fn find_matching_group_fast(
+    req: CompletionRequest,
+    groups: [PrefixGroup],
+    group_plain: [bool],
+    last_gi: u64,
+) -> Option<u64> {
+    if groups.len == 0u64 || !is_plain_prefix_req(req) {
+        return .None
+    }
+    if last_gi < groups.len && matches_existing_group_fast(req, groups[last_gi], group_plain[last_gi]) {
+        return .Some(last_gi)
+    }
+    let i: u64 = 0u64
+    while i < groups.len {
+        if i != last_gi && matches_existing_group_fast(req, groups[i], group_plain[i]) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_matching_group(groups: [PrefixGroup], key: PrefixKey, sys: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < groups.len {
+        let g = groups[i]
+        if g.key.hash_u64 == key.hash_u64 && g.key.model == key.model && g.shared_system_prompt == sys {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn effective_max_batch_items(configured: u64) -> u64 {
+    let raw = if configured == 0u64 {
+        LOCAL_BATCH_DEFAULT_MAX_ITEMS
+    } else {
+        configured
+    }
+    std.num.min(raw, LOCAL_BATCH_HARD_MAX_ITEMS)
+}
+
+priv fn append_or_create_group(
+    mut groups: Vec<PrefixGroup>,
+    mut group_plain: Vec<bool>,
+    req: CompletionRequest,
+    idx: u64,
+    total_reqs: u64,
+) -> u64 {
+    let sys = canonical_system_prefix(req.messages.view_of())
+    let key = compute_prefix_key_with_sys(req.model, sys, req.tools.view_of(), req.response_format)
+    match find_matching_group(groups.view_of(), key, sys) {
+        .Some(gi) => {
+            groups[gi].item_indices.push(idx)
+            gi
+        }
+        .None => {
+            let cap = if groups.is_empty() { total_reqs } else { 4u64 }
+            let indices = Vec.with_capacity<u64>(cap)
+            indices.push(idx)
+            let new_gi = groups.len()
+            groups.push(PrefixGroup {
+                key: key,
+                item_indices: indices,
+                shared_system_prompt: sys,
+                estimated_saved_prefill_tokens: 0u64,
+            })
+            group_plain.push(is_plain_prefix_req(req))
+            new_gi
+        }
+    }
+}
+
+priv fn finalize_group_savings(mut groups: Vec<PrefixGroup>) -> u64 {
+    let total_saved: u64 = 0u64
+    let i: u64 = 0u64
+    while i < groups.len() {
+        let count = groups[i].item_indices.len()
+        let saved = if count > 1u64 {
+            groups[i].key.system_tokens * (count - 1u64)
+        } else {
+            0u64
+        }
+        groups[i].estimated_saved_prefill_tokens = saved
+        total_saved += saved
+        i += 1u64
+    }
+    total_saved
+}
+
+/// Plans a shared-prefix local batch by grouping requests with identical canonical prefixes.
+pub fn plan_shared_prefix_batch(
+    reqs: [CompletionRequest],
+    cfg: LocalBatchConfig,
+) -> Result<BatchPlan, RouterError> {
+    let prov = local_batch_backend_provider(cfg.backend)
+    if reqs.len == 0u64 {
+        return .Err(make_router_err(
+            "empty_batch",
+            "shared-prefix batch request list cannot be empty",
+            prov,
+            0u16,
+            false,
+        ))
+    }
+    let max_items = effective_max_batch_items(cfg.max_batch_size)
+    if reqs.len > max_items {
+        return .Err(make_router_err(
+            "batch_too_large",
+            "shared-prefix batch exceeds configured max_batch_size or hard 256-item cap",
+            prov,
+            0u16,
+            false,
+        ))
+    }
+    let groups = Vec.with_capacity<PrefixGroup>(4u64)
+    let group_plain = Vec.with_capacity<bool>(4u64)
+    let last_gi: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < reqs.len {
+        let req = reqs[idx]
+        match find_matching_group_fast(req, groups.view_of(), group_plain.view_of(), last_gi) {
+            .Some(gi) => {
+                groups[gi].item_indices.push(idx)
+                last_gi = gi
+            }
+            .None => {
+                last_gi = append_or_create_group(mut groups, mut group_plain, req, idx, reqs.len)
+            }
+        }
+        idx += 1u64
+    }
+    let total_saved = finalize_group_savings(mut groups)
+    let eff_conc = std.num.min(clamp_batch_concurrency(cfg.max_concurrency).to_u64(), reqs.len).to_u32()
+    .Ok(BatchPlan {
+        groups: groups,
+        total_items: reqs.len,
+        total_estimated_saved_prefill_tokens: total_saved,
+        effective_concurrency: eff_conc,
+    })
+}

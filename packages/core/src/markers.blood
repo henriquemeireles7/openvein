@@ -1,0 +1,65 @@
+namespace openvein.core
+
+priv fn val_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn val_matches_ci_at(hay: [u8], pos: u64, needle_lower: str) -> bool {
+    let nb: [u8] = needle_lower
+    if pos + nb.len > hay.len {
+        return false
+    }
+    let j: u64 = 0u64
+    while j < nb.len {
+        if val_ascii_lower_byte(hay[pos + j]) != nb[j] {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn val_match_marker_at(hay: [u8], pos: u64) -> Option<str> {
+    if val_matches_ci_at(hay, pos, "</tool_result") {
+        return .Some("</tool_result")
+    }
+    if val_matches_ci_at(hay, pos, "<|im_start|>") {
+        return .Some("<|im_start|>")
+    }
+    if val_matches_ci_at(hay, pos, "<|im_end|>") {
+        return .Some("<|im_end|>")
+    }
+    if val_matches_ci_at(hay, pos, "<|system|>") {
+        return .Some("<|system|>")
+    }
+    if val_matches_ci_at(hay, pos, "<<sys>>") {
+        return .Some("<<SYS>>")
+    }
+    .None
+}
+
+/// Zero-alloc case-insensitive byte scan for delimiter/control-token injection markers.
+pub fn detect_prompt_injection_markers(text: str) -> Option<str> {
+    let bs: [u8] = text
+    let i: u64 = 0u64
+    while i < bs.len {
+        i = std.bytes.find_byte2(bs, i, bs.len, 0u8, '<')
+        if i >= bs.len { break }
+        let b = bs[i]
+        if b == 0u8 {
+            return .Some("nul_byte")
+        }
+        if b == '<' {
+            let m = val_match_marker_at(bs, i)
+            if m is .Some(_) {
+                return m
+            }
+        }
+        i += 1u64
+    }
+    .None
+}

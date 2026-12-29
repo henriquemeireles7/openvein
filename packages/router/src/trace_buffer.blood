@@ -1,0 +1,84 @@
+namespace openvein.router
+
+/// Bounded, opt-in collection. Parent costs include their children's costs.
+pub struct TraceBuffer {
+    pub spans: Vec<openvein.core.TraceSpan> = []
+    priv active: Option<u64> = .None
+    priv frames: Vec<TraceFrame> = []
+    priv trace_id: str = ""
+    pub dropped: u64 = 0u64
+}
+
+priv struct TraceFrame {
+    parent: Option<u64>
+    started_ns: u64
+}
+
+pub fn Router.start_span(mut r: Router, name: str) -> Option<u64> needs { std.sys.Clock } {
+    if !r.config.trace_enabled { return .None }
+    let i = r.trace.spans.len()
+    if i >= 4096u64 {
+        r.trace.dropped += 1u64
+        return .None
+    }
+    let now = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall().ns
+    let parent = ""
+    if r.trace.active is .Some(idx) {
+        parent = r.trace.spans[idx].context.span_id.clone()
+    } else {
+        let hash = openvein.core.trace_digest("${wall}/${now}/${i}")
+        r.trace.trace_id = hash[0u64..32u64].clone()
+    }
+    let context = openvein.core.trace_context(r.trace.trace_id, parent, i)
+    r.trace.spans.push(openvein.core.TraceSpan {
+        context: move context, name: name.clone(), started_us: nonneg_u64(wall / 1000i64),
+    })
+    r.trace.frames.push(TraceFrame { parent: r.trace.active, started_ns: now })
+    r.trace.active = .Some(i)
+    .Some(i)
+}
+
+pub fn Router.end_span(mut r: Router, token: Option<u64>, ok: bool, cost: u64) needs { std.sys.Clock } {
+    let .Some(i) = token else { return }
+    if r.trace.active != token { return }
+    let frame = r.trace.frames[i]
+    let duration = std.u64.saturating_sub(std.sys.Clock.now(), frame.started_ns) / 1000u64
+    let total = std.u64.saturating_add(r.trace.spans[i].cost_usd_micros, cost)
+    r.trace.spans[i].duration_us = duration
+    r.trace.spans[i].cost_usd_micros = total
+    r.trace.spans[i].ok = ok
+    if frame.parent is .Some(parent) {
+        let prev = r.trace.spans[parent].cost_usd_micros
+        r.trace.spans[parent].cost_usd_micros = std.u64.saturating_add(prev, total)
+    }
+    r.trace.active = frame.parent
+}
+
+priv fn trace_payload(cfg: RouterConfig, text: str) -> str {
+    if !cfg.trace_capture_payload || text.is_empty() { return "" }
+    if text.len() > 4096u64 { return "[oversized]" }
+    let clean = redact_with_key(text, cfg.vault_passphrase)
+    for target in cfg.targets {
+        if !target.vault_key_label.is_empty() || !target.api_key_pool.is_empty() { return "[redacted]" }
+        if !target.api_key_inline.is_empty() && clean.contains(target.api_key_inline) { return "[redacted]" }
+    }
+    let lower = std.text.ascii_lower_str(clean)
+    if lower.contains("password") || lower.contains("secret") || lower.contains("token") || lower.contains("authorization") {
+        return "[redacted]"
+    }
+    clean
+}
+
+priv fn finish_completion_trace(
+    mut r: Router, token: Option<u64>, res: Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) needs { std.sys.Clock } {
+    let .Some(i) = token else { return }
+    match res {
+        .Ok(reply) => {
+            r.trace.spans[i].payload = trace_payload(r.config, reply.content)
+            Router.end_span(mut r, token, true, reply.usage.cost_usd_micros)
+        }
+        .Err(reason) => Router.end_span(mut r, token, false, reason.usage.cost_usd_micros)
+    }
+}

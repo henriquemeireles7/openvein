@@ -1,0 +1,239 @@
+namespace openvein.pi
+
+// ---------------------------------------------------------------------------
+// End-to-End Pi Agent Loop Tests (Tools, Host Registry, Compaction & Ceilings)
+// ---------------------------------------------------------------------------
+
+priv fn mock_router_single() -> openvein.router.Router {
+    openvein.router.Router.new(openvein.router.RouterConfig {
+        targets: [openvein.core.RouteTarget {
+            provider: .Mock,
+            model: "mock-pi",
+            max_retries: 0u32,
+        }],
+        retry_sleep_enabled: false,
+    })
+}
+
+priv fn custom_host_calculator(call: openvein.core.ToolCall) -> Result<str, str> {
+    if call.name == "calc_double" {
+        let cur = std.json.Cursor.new(call.arguments_json)
+        let n = try { cur.i64_or("n", 0i64)? } catch { std.json.Bad { .. } => 0i64 }
+        return .Ok("result=${n * 2i64}")
+    }
+    .Err("unknown host tool: ${call.name}")
+}
+
+test "agent: multi-step write -> edit -> read -> custom host tool completion" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-pi-loop-")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let router = mock_router_single()
+        let custom_tool = openvein.core.ToolDef {
+            name: "calc_double",
+            description: "Doubles an integer input.",
+            parameters_schema_json: "{\"type\":\"object\",\"required\":[\"n\"],\"properties\":{\"n\":{\"type\":\"integer\"}}}",
+            read_only: true,
+        }
+        let cfg = PiAgentConfig {
+            workspace_root: dir.path().clone(),
+            model: "mock-pi",
+            tool_access: .ReadWrite,
+            custom_tools: [custom_tool],
+            max_steps: 8u32,
+        }
+        let turn: u32 = 0u32
+        let res = run_agent_with_mock(mut router, cfg, "create notes.txt, update it, read it, and double 21", custom_host_calculator, |_target, req| {
+            turn += 1u32
+            if turn == 1u32 {
+                return .Ok(openvein.core.CompletionResponse {
+                    provider: .Mock,
+                    model: "mock-pi",
+                    finish_reason: .ToolCalls,
+                    tool_calls: [openvein.core.ToolCall {
+                        id: "c1",
+                        name: "write",
+                        arguments_json: "{\"path\":\"notes.txt\",\"content\":\"hello world\"}",
+                    }],
+                    usage: openvein.core.Usage { input_tokens: 40u64, output_tokens: 15u64 },
+                })
+            }
+            if turn == 2u32 {
+                return .Ok(openvein.core.CompletionResponse {
+                    provider: .Mock,
+                    model: "mock-pi",
+                    finish_reason: .ToolCalls,
+                    tool_calls: [openvein.core.ToolCall {
+                        id: "c2",
+                        name: "edit",
+                        arguments_json: "{\"path\":\"notes.txt\",\"old_text\":\"world\",\"new_text\":\"openvein\"}",
+                    }],
+                    usage: openvein.core.Usage { input_tokens: 55u64, output_tokens: 18u64 },
+                })
+            }
+            if turn == 3u32 {
+                return .Ok(openvein.core.CompletionResponse {
+                    provider: .Mock,
+                    model: "mock-pi",
+                    finish_reason: .ToolCalls,
+                    tool_calls: [
+                        openvein.core.ToolCall {
+                            id: "c3",
+                            name: "read",
+                            arguments_json: "{\"path\":\"notes.txt\"}",
+                        },
+                        openvein.core.ToolCall {
+                            id: "c4",
+                            name: "calc_double",
+                            arguments_json: "{\"n\":21}",
+                        },
+                    ],
+                    usage: openvein.core.Usage { input_tokens: 70u64, output_tokens: 20u64 },
+                })
+            }
+            // Verify previous tool outputs were framed properly
+            let last_msg = req.messages[req.messages.len() - 1u64].content
+            assert last_msg.contains("<tool_result name=\"calc_double\" status=\"ok\">")
+            assert last_msg.contains("result=42")
+            .Ok(openvein.core.CompletionResponse {
+                provider: .Mock,
+                model: "mock-pi",
+                content: "Done: notes.txt says hello openvein and 21*2=42.",
+                finish_reason: .Stop,
+                usage: openvein.core.Usage { input_tokens: 80u64, output_tokens: 12u64 },
+            })
+        })
+        assert res.stop_reason == .Completed
+        assert res.steps == 4u32
+        assert res.tool_calls_executed == 4u32
+        assert res.tool_calls_rejected == 0u32
+        assert res.final_text.contains("hello openvein")
+        assert res.total_usage.input_tokens == 245u64
+        assert res.total_usage.output_tokens == 65u64
+        let disk = std.sys.Fs.read_text(std.path.join(dir.path(), "notes.txt"))?
+        assert disk == "hello openvein"
+    }
+}
+
+test "agent: enforces hard step, token, cost ceilings and invalid tool loop stop" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-pi-ceil-")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        // 1. MaxStepsReached ceiling
+        let r1 = mock_router_single()
+        let cfg_steps = PiAgentConfig {
+            workspace_root: dir.path().clone(),
+            max_steps: 2u32,
+            tool_access: .ReadWrite,
+        }
+        let res_steps = run_agent_with_mock(mut r1, cfg_steps, "loop forever", default_noop_host_tool, |_t, _req| {
+            .Ok(openvein.core.CompletionResponse {
+                provider: .Mock,
+                model: "mock-pi",
+                finish_reason: .ToolCalls,
+                tool_calls: [openvein.core.ToolCall {
+                    id: "c_loop",
+                    name: "write",
+                    arguments_json: "{\"path\":\"a.txt\",\"content\":\"x\"}",
+                }],
+                usage: openvein.core.Usage { input_tokens: 10u64, output_tokens: 5u64 },
+            })
+        })
+        assert res_steps.stop_reason == .MaxStepsReached
+        assert res_steps.steps == 2u32
+
+        // 2. TokenBudgetExceeded ceiling
+        let r2 = mock_router_single()
+        let cfg_tok = PiAgentConfig {
+            workspace_root: dir.path().clone(),
+            max_steps: 10u32,
+            max_total_tokens: 100u64,
+            tool_access: .ReadWrite,
+        }
+        let res_tok = run_agent_with_mock(mut r2, cfg_tok, "burn tokens", default_noop_host_tool, |_t, _req| {
+            .Ok(openvein.core.CompletionResponse {
+                provider: .Mock,
+                model: "mock-pi",
+                finish_reason: .ToolCalls,
+                tool_calls: [openvein.core.ToolCall {
+                    id: "c_tok",
+                    name: "write",
+                    arguments_json: "{\"path\":\"b.txt\",\"content\":\"y\"}",
+                }],
+                usage: openvein.core.Usage { input_tokens: 80u64, output_tokens: 40u64 },
+            })
+        })
+        assert res_tok.stop_reason == .TokenBudgetExceeded
+        assert res_tok.steps == 1u32
+
+        // 3. InvalidToolLoop protection (3 consecutive steps of rejected/unknown tool calls)
+        let r3 = mock_router_single()
+        let cfg_inv = PiAgentConfig {
+            workspace_root: dir.path().clone(),
+            max_steps: 10u32,
+            tool_access: .ReadOnly,
+        }
+        let res_inv = run_agent_with_mock(mut r3, cfg_inv, "try forbidden tool", default_noop_host_tool, |_t, _req| {
+            .Ok(openvein.core.CompletionResponse {
+                provider: .Mock,
+                model: "mock-pi",
+                finish_reason: .ToolCalls,
+                tool_calls: [openvein.core.ToolCall {
+                    id: "c_bad",
+                    name: "exec",
+                    arguments_json: "{\"program\":\"echo\"}",
+                }],
+                usage: openvein.core.Usage { input_tokens: 10u64, output_tokens: 5u64 },
+            })
+        })
+        assert res_inv.stop_reason == .InvalidToolLoop
+        assert res_inv.steps == 3u32
+        assert res_inv.tool_calls_rejected == 3u32
+        assert res_inv.tool_calls_executed == 0u32
+    }
+}
+
+test "agent: deterministic context compaction triggers inside long multi-step run" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-pi-comp-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let router = mock_router_single()
+        let cfg = PiAgentConfig {
+            workspace_root: dir.path().clone(),
+            max_steps: 8u32,
+            max_context_tokens: 160u64,
+            keep_recent_messages: 2u64,
+            tool_access: .ReadWrite,
+        }
+        let step_i: u32 = 0u32
+        let res = run_agent_with_mock(mut router, cfg, "generate several notes", default_noop_host_tool, |_t, _req| {
+            step_i += 1u32
+            if step_i <= 4u32 {
+                return .Ok(openvein.core.CompletionResponse {
+                    provider: .Mock,
+                    model: "mock-pi",
+                    content: "Working on chunk ${step_i} with detailed reasoning context for compaction testing.",
+                    finish_reason: .ToolCalls,
+                    tool_calls: [openvein.core.ToolCall {
+                        id: "cc_${step_i}",
+                        name: "write",
+                        arguments_json: "{\"path\":\"f${step_i}.txt\",\"content\":\"payload-${step_i}-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+                    }],
+                    usage: openvein.core.Usage { input_tokens: 50u64, output_tokens: 20u64 },
+                })
+            }
+            .Ok(openvein.core.CompletionResponse {
+                provider: .Mock,
+                model: "mock-pi",
+                content: "All chunks written cleanly.",
+                finish_reason: .Stop,
+                usage: openvein.core.Usage { input_tokens: 50u64, output_tokens: 10u64 },
+            })
+        })
+        assert res.stop_reason == .Completed
+        assert res.compactions >= 1u32
+        assert res.tool_calls_executed == 4u32
+    }
+}

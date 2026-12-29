@@ -1,0 +1,470 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Multimodal ContentPart + extended request param encoders shared by the
+// OpenAI, Anthropic, Gemini and Ollama wire adapters.
+// ---------------------------------------------------------------------------
+
+priv const OPENAI_MAX_STOP: u64 = 4u64
+priv const GEMINI_MAX_STOP: u64 = 5u64
+
+/// `Message.content` followed by its `Text` parts (newline-joined). Non-text parts are skipped.
+pub fn message_text(m: openvein.core.Message) -> str {
+    if m.parts.is_empty() { return m.content.clone() }
+    let buf = std.bytes.Bytes.with_capacity(m.content.len() + 64u64)
+    buf.push_str(m.content)
+    for p in m.parts {
+        if p is .Text { text } {
+            if !buf.is_empty() { buf.push_str("\n") }
+            buf.push_str(text)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+priv fn data_url(media_type: str, data: str) -> str {
+    "data:${media_type};base64,${data}"
+}
+
+/// Guesses an image media type from a URL path extension (default `image/jpeg`).
+priv fn guess_image_media_type(url: str) -> str {
+    let low = std.text.ascii_lower_str(url)
+    if low.ends_with(".png") { return "image/png" }
+    if low.ends_with(".gif") { return "image/gif" }
+    if low.ends_with(".webp") { return "image/webp" }
+    "image/jpeg"
+}
+
+/// Provider-specific limits the shared core check cannot know (stop caps, part support).
+pub fn wire_check_provider_limits(
+    provider: openvein.core.ProviderKind,
+    req: openvein.core.CompletionRequest,
+) -> Result<bool, openvein.core.RouterError> {
+    let stop_cap = match provider {
+        .OpenAI | .OpenRouter | .DeepSeek | .LlamaCpp => OPENAI_MAX_STOP
+        .Gemini => GEMINI_MAX_STOP
+        _ => openvein.core.MAX_STOP_SEQUENCES
+    }
+    if req.stop.len() > stop_cap {
+        return .Err(openvein.core.make_router_err(
+            "invalid_request",
+            "${openvein.core.provider_name(provider)} accepts at most ${stop_cap} stop sequences",
+            provider,
+            0u16,
+            false,
+        ))
+    }
+    if provider == .Ollama { return ollama_check_parts(req.messages.view_of()) }
+    .Ok(true)
+}
+
+priv fn ollama_check_parts(msgs: [openvein.core.Message]) -> Result<bool, openvein.core.RouterError> {
+    for m in msgs {
+        for p in m.parts {
+            let bad = match p {
+                .ImageUrl { url, detail: _ } => openvein.core.split_data_url(url).is_none()
+                .DocumentBase64 { media_type: _, data: _, title: _ } => true
+                _ => false
+            }
+            if bad {
+                return .Err(openvein.core.make_router_err(
+                    "unsupported_content_part",
+                    "ollama accepts text and base64 images only (no remote image urls or documents)",
+                    .Ollama,
+                    0u16,
+                    false,
+                ))
+            }
+        }
+    }
+    .Ok(true)
+}
+
+priv fn write_stop_array(mut w: std.json.Writer, key: str, stop: [str]) {
+    w.key(key)
+    w.begin_array()
+    for s in stop { w.str(s) }
+    w.end_array()
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI-compatible
+// ---------------------------------------------------------------------------
+
+priv fn write_openai_part(mut w: std.json.Writer, p: openvein.core.ContentPart) {
+    w.begin_object()
+    match p {
+        .Text { text } => {
+            w.field_str("type", "text")
+            w.field_str("text", text)
+        }
+        .ImageUrl { url, detail } => {
+            w.field_str("type", "image_url")
+            w.key("image_url")
+            w.begin_object()
+            w.field_str("url", url)
+            if !detail.is_empty() { w.field_str("detail", detail) }
+            w.end_object()
+        }
+        .ImageBase64 { media_type, data } => {
+            w.field_str("type", "image_url")
+            w.key("image_url")
+            w.begin_object()
+            w.field_str("url", data_url(media_type, data))
+            w.end_object()
+        }
+        .DocumentBase64 { media_type, data, title } => {
+            w.field_str("type", "file")
+            w.key("file")
+            w.begin_object()
+            w.field_str("filename", if title.is_empty() { "document" } else { title })
+            w.field_str("file_data", data_url(media_type, data))
+            w.end_object()
+        }
+    }
+    w.end_object()
+}
+
+/// Writes `"content"`: a plain string unless a user message carries parts.
+pub fn write_openai_content(mut w: std.json.Writer, m: openvein.core.Message) {
+    if m.parts.is_empty() || m.role != .User {
+        w.field_str("content", message_text(m))
+        return
+    }
+    w.key("content")
+    w.begin_array()
+    if !m.content.is_empty() {
+        write_openai_part(mut w, .Text { text: m.content.clone() })
+    }
+    for p in m.parts { write_openai_part(mut w, p) }
+    w.end_array()
+}
+
+priv fn write_openai_tool_choice(mut w: std.json.Writer, choice: openvein.core.ToolChoice) {
+    match choice {
+        .Auto => ()
+        .None => w.field_str("tool_choice", "none")
+        .Required => w.field_str("tool_choice", "required")
+        .Named { name } => {
+            w.key("tool_choice")
+            w.begin_object()
+            w.field_str("type", "function")
+            w.key("function")
+            w.begin_object()
+            w.field_str("name", name)
+            w.end_object()
+            w.end_object()
+        }
+    }
+}
+
+priv fn write_openai_reasoning(mut w: std.json.Writer, provider: openvein.core.ProviderKind, e: openvein.core.ReasoningEffort) {
+    if e == .None { return }
+    let name = openvein.core.reasoning_effort_name(e)
+    match provider {
+        .OpenAI => w.field_str("reasoning_effort", name)
+        .OpenRouter => {
+            w.key("reasoning")
+            w.begin_object()
+            w.field_str("effort", name)
+            w.end_object()
+        }
+        _ => ()
+    }
+}
+
+/// stop, top_p, seed, tool_choice (only with tools) and reasoning effort.
+pub fn write_openai_extras(mut w: std.json.Writer, provider: openvein.core.ProviderKind, req: openvein.core.CompletionRequest) {
+    if !req.stop.is_empty() { write_stop_array(mut w, "stop", req.stop.view_of()) }
+    if req.top_p is .Some(p) { w.field_f64("top_p", wire_safe_f64(p)) }
+    if req.seed is .Some(s) { w.field_i64("seed", s) }
+    if !req.tools.is_empty() { write_openai_tool_choice(mut w, req.tool_choice) }
+    write_openai_reasoning(mut w, provider, req.reasoning_effort)
+}
+
+// ---------------------------------------------------------------------------
+// Anthropic
+// ---------------------------------------------------------------------------
+
+/// Writes `"cache_control":{"type":"ephemeral"}` into the open object.
+pub fn write_cache_control_ephemeral(mut w: std.json.Writer) {
+    w.key("cache_control")
+    w.begin_object()
+    w.field_str("type", "ephemeral")
+    w.end_object()
+}
+
+priv fn write_anthropic_source(mut w: std.json.Writer, kind: str, media_type: str, data: str) {
+    w.key("source")
+    w.begin_object()
+    w.field_str("type", kind)
+    w.field_str("media_type", media_type)
+    w.field_str("data", data)
+    w.end_object()
+}
+
+priv fn write_anthropic_image_url(mut w: std.json.Writer, url: str) {
+    w.field_str("type", "image")
+    if openvein.core.split_data_url(url) is .Some((media, payload)) {
+        write_anthropic_source(mut w, "base64", media, payload)
+        return
+    }
+    w.key("source")
+    w.begin_object()
+    w.field_str("type", "url")
+    w.field_str("url", url)
+    w.end_object()
+}
+
+priv fn decode_b64_text(data: str) -> str {
+    let raw = try { std.enc.base64_decode_vec_with(data, .Standard, .Lenient)? } catch {
+        std.Malformed { .. } => return ""
+    }
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+priv fn write_anthropic_document(mut w: std.json.Writer, media_type: str, data: str, title: str) {
+    w.field_str("type", "document")
+    if media_type == "text/plain" {
+        write_anthropic_source(mut w, "text", media_type, decode_b64_text(data))
+    } else {
+        write_anthropic_source(mut w, "base64", media_type, data)
+    }
+    if !title.is_empty() { w.field_str("title", title) }
+}
+
+priv fn write_anthropic_part(mut w: std.json.Writer, p: openvein.core.ContentPart, cache_here: bool) {
+    w.begin_object()
+    match p {
+        .Text { text } => {
+            w.field_str("type", "text")
+            w.field_str("text", text)
+        }
+        .ImageUrl { url, detail: _ } => write_anthropic_image_url(mut w, url)
+        .ImageBase64 { media_type, data } => {
+            w.field_str("type", "image")
+            write_anthropic_source(mut w, "base64", media_type, data)
+        }
+        .DocumentBase64 { media_type, data, title } => write_anthropic_document(mut w, media_type, data, title)
+    }
+    if cache_here { write_cache_control_ephemeral(mut w) }
+    w.end_object()
+}
+
+/// Writes user `"content"`: plain string, or a block array when parts exist or the
+/// message carries the cache breakpoint (marked on its last block).
+pub fn write_anthropic_user_content(mut w: std.json.Writer, m: openvein.core.Message, cache_here: bool) {
+    if m.parts.is_empty() && !cache_here {
+        w.field_str("content", m.content)
+        return
+    }
+    w.key("content")
+    w.begin_array()
+    let n = m.parts.len()
+    if !m.content.is_empty() || n == 0u64 {
+        write_anthropic_part(mut w, .Text { text: m.content.clone() }, cache_here && n == 0u64)
+    }
+    let i: u64 = 0u64
+    for p in m.parts {
+        i += 1u64
+        write_anthropic_part(mut w, p, cache_here && i == n)
+    }
+    w.end_array()
+}
+
+/// System prompt as a string, or a single cached text block when `cache` is set.
+pub fn write_anthropic_system(mut w: std.json.Writer, system_prompt: str, cache: bool) {
+    if system_prompt.is_empty() { return }
+    if !cache {
+        w.field_str("system", system_prompt)
+        return
+    }
+    w.key("system")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", system_prompt)
+    write_cache_control_ephemeral(mut w)
+    w.end_object()
+    w.end_array()
+}
+
+/// Thinking budget: 0 when effort is None or a tool is forced (Anthropic forbids both).
+pub fn anthropic_thinking_budget(req: openvein.core.CompletionRequest) -> u32 {
+    if req.reasoning_effort == .None { return 0u32 }
+    let forced = match req.tool_choice {
+        .Required => true
+        .Named { name: _ } => !req.tools.is_empty()
+        _ => false
+    }
+    if forced { 0u32 } else { openvein.core.reasoning_budget_tokens(req.reasoning_effort) }
+}
+
+priv fn write_anthropic_tool_choice(mut w: std.json.Writer, choice: openvein.core.ToolChoice) {
+    let kind = match choice {
+        .Auto => return
+        .None => "none"
+        .Required => "any"
+        .Named { name: _ } => "tool"
+    }
+    w.key("tool_choice")
+    w.begin_object()
+    w.field_str("type", kind)
+    if choice is .Named { name } { w.field_str("name", name) }
+    w.end_object()
+}
+
+/// stop_sequences, top_p (dropped while thinking), tool_choice, thinking and metadata.user_id.
+pub fn write_anthropic_extras(mut w: std.json.Writer, req: openvein.core.CompletionRequest, think_budget: u32) {
+    if !req.stop.is_empty() { write_stop_array(mut w, "stop_sequences", req.stop.view_of()) }
+    if think_budget == 0u32 && req.top_p is .Some(p) { w.field_f64("top_p", wire_safe_f64(p)) }
+    if !req.tools.is_empty() { write_anthropic_tool_choice(mut w, req.tool_choice) }
+    if think_budget > 0u32 {
+        w.key("thinking")
+        w.begin_object()
+        w.field_str("type", "enabled")
+        w.field_i64("budget_tokens", think_budget.to_i64())
+        w.end_object()
+    }
+    let uid = openvein.core.meta_value(req.metadata.view_of(), "user_id")
+    if !uid.is_empty() {
+        w.key("metadata")
+        w.begin_object()
+        w.field_str("user_id", uid)
+        w.end_object()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gemini
+// ---------------------------------------------------------------------------
+
+priv fn write_gemini_inline(mut w: std.json.Writer, media_type: str, data: str) {
+    w.key("inlineData")
+    w.begin_object()
+    w.field_str("mimeType", media_type)
+    w.field_str("data", data)
+    w.end_object()
+}
+
+priv fn write_gemini_part(mut w: std.json.Writer, p: openvein.core.ContentPart) {
+    w.begin_object()
+    match p {
+        .Text { text } => w.field_str("text", text)
+        .ImageUrl { url, detail: _ } => {
+            if openvein.core.split_data_url(url) is .Some((media, payload)) {
+                write_gemini_inline(mut w, media, payload)
+            } else {
+                w.key("fileData")
+                w.begin_object()
+                w.field_str("mimeType", guess_image_media_type(url))
+                w.field_str("fileUri", url)
+                w.end_object()
+            }
+        }
+        .ImageBase64 { media_type, data } => write_gemini_inline(mut w, media_type, data)
+        .DocumentBase64 { media_type, data, title: _ } => write_gemini_inline(mut w, media_type, data)
+    }
+    w.end_object()
+}
+
+/// Writes user `"parts"`: the text part, then each multimodal part.
+pub fn write_gemini_user_parts(mut w: std.json.Writer, m: openvein.core.Message) {
+    w.key("parts")
+    w.begin_array()
+    if !m.content.is_empty() || m.parts.is_empty() {
+        w.begin_object()
+        w.field_str("text", m.content)
+        w.end_object()
+    }
+    for p in m.parts { write_gemini_part(mut w, p) }
+    w.end_array()
+}
+
+/// generationConfig extras: stopSequences, topP, seed and thinkingConfig.
+pub fn write_gemini_config_extras(mut w: std.json.Writer, req: openvein.core.CompletionRequest) {
+    if !req.stop.is_empty() { write_stop_array(mut w, "stopSequences", req.stop.view_of()) }
+    if req.top_p is .Some(p) { w.field_f64("topP", wire_safe_f64(p)) }
+    if req.seed is .Some(s) { w.field_i64("seed", s) }
+    if req.reasoning_effort != .None {
+        w.key("thinkingConfig")
+        w.begin_object()
+        w.field_i64("thinkingBudget", openvein.core.reasoning_budget_tokens(req.reasoning_effort).to_i64())
+        w.field_bool("includeThoughts", true)
+        w.end_object()
+    }
+}
+
+/// toolConfig.functionCallingConfig for non-Auto choices (only with tools).
+pub fn write_gemini_tool_config(mut w: std.json.Writer, req: openvein.core.CompletionRequest) {
+    if req.tools.is_empty() { return }
+    let mode = match req.tool_choice {
+        .Auto => return
+        .None => "NONE"
+        .Required => "ANY"
+        .Named { name: _ } => "ANY"
+    }
+    w.key("toolConfig")
+    w.begin_object()
+    w.key("functionCallingConfig")
+    w.begin_object()
+    w.field_str("mode", mode)
+    if req.tool_choice is .Named { name } {
+        w.key("allowedFunctionNames")
+        w.begin_array()
+        w.str(name)
+        w.end_array()
+    }
+    w.end_object()
+    w.end_object()
+}
+
+// ---------------------------------------------------------------------------
+// Ollama
+// ---------------------------------------------------------------------------
+
+/// Writes `"images":[base64...]` for base64 / data-url image parts.
+pub fn write_ollama_images(mut w: std.json.Writer, m: openvein.core.Message) {
+    if m.parts.is_empty() { return }
+    let started = false
+    for p in m.parts {
+        let payload = match p {
+            .ImageBase64 { media_type: _, data } => data.clone()
+            .ImageUrl { url, detail: _ } => match openvein.core.split_data_url(url) {
+                .Some((_, b64)) => b64
+                .None => ""
+            }
+            _ => ""
+        }
+        if payload.is_empty() { continue }
+        if !started {
+            w.key("images")
+            w.begin_array()
+            started = true
+        }
+        w.str(payload)
+    }
+    if started { w.end_array() }
+}
+
+/// Tools Ollama should see: none for `ToolChoice.None`, only the named tool for `Named`.
+pub fn ollama_visible_tools(req: openvein.core.CompletionRequest) -> Vec<openvein.core.ToolDef> {
+    match req.tool_choice {
+        .None => []
+        .Named { name } => {
+            let out: Vec<openvein.core.ToolDef> = []
+            for t in req.tools {
+                if t.name == name { out.push(t.clone()) }
+            }
+            out
+        }
+        _ => req.tools.clone()
+    }
+}
+
+/// Ollama `options` extras (stop, top_p, seed); call inside the open `options` object.
+pub fn write_ollama_option_extras(mut w: std.json.Writer, req: openvein.core.CompletionRequest) {
+    if !req.stop.is_empty() { write_stop_array(mut w, "stop", req.stop.view_of()) }
+    if req.top_p is .Some(p) { w.field_f64("top_p", wire_safe_f64(p)) }
+    if req.seed is .Some(s) { w.field_i64("seed", s) }
+}

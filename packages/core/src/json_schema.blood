@@ -1,0 +1,648 @@
+namespace openvein.core
+
+// ---------------------------------------------------------------------------
+// Structured JSON Extraction & Bounded Recursive JSON Schema Compiler (caps: [])
+// ---------------------------------------------------------------------------
+// The schema is compiled once per call into a flat node arena, then
+// `json_validate.blood` walks the candidate with a single-pass `std.json.Pull`
+// cursor. Nesting is capped at 16 levels and the node/property/enum arenas are
+// capped so hostile schemas cannot exhaust memory.
+
+/// Maximum schema/candidate nesting the structured validator accepts.
+pub const JSON_SCHEMA_MAX_DEPTH: u64 = 16u64
+priv const JS_MAX_NODES: u64 = 2048u64
+priv const JS_MAX_PROPS: u64 = 4096u64
+priv const JS_MAX_ENUMS: u64 = 4096u64
+priv const JS_INDEX_THRESHOLD: u64 = 16u64
+priv const JS_PROP_HASH_SEED: u64 = 0x9e37_79b9_7f4a_7c15u64
+priv const JS_ENUM_STR_SEED: u64 = 0x517c_c1b7_2722_0a95u64
+priv const JS_ENUM_RAW_SEED: u64 = 0x2545_f491_4f6c_dd1du64
+
+priv const TM_OBJECT: u16 = 1u16
+priv const TM_ARRAY: u16 = 2u16
+priv const TM_STR: u16 = 4u16
+priv const TM_NUMBER: u16 = 8u16
+priv const TM_INTEGER: u16 = 16u16
+priv const TM_BOOL: u16 = 32u16
+priv const TM_NULL: u16 = 64u16
+
+/// One structured-output validation failure, e.g. `$.scenes[1].duration: expected integer`.
+@derive(Eq, Show)
+pub struct ValidationError {
+    pub pointer: str = "$"
+    pub expected: str = ""
+    pub detail: str = ""
+}
+
+/// Compiled node. Index 0 of the arena is the unconstrained "any" node, so a
+/// child index of 0 means "no constraint" everywhere (`items`, `addl`, props).
+@derive(Copy, Eq)
+priv struct SchemaNode {
+    types: u16 = 0u16
+    props_lo: u64 = 0u64
+    props_hi: u64 = 0u64
+    req_total: u64 = 0u64
+    items: u64 = 0u64
+    addl: u64 = 0u64
+    closed: bool = false
+    min_len: u64 = 0u64
+    max_len: u64 = 18_446_744_073_709_551_615u64
+    min_items: u64 = 0u64
+    max_items: u64 = 18_446_744_073_709_551_615u64
+    has_min: bool = false
+    minimum: f64 = 0.0
+    has_max: bool = false
+    maximum: f64 = 0.0
+    enum_lo: u64 = 0u64
+    enum_hi: u64 = 0u64
+    alt_lo: u64 = 0u64
+    alt_hi: u64 = 0u64
+    alt_one: bool = false
+    prop_ht_lo: u32 = 0u32
+    prop_ht_mask: u32 = 0u32
+    enum_ht_lo: u32 = 0u32
+    enum_ht_mask: u32 = 0u32
+}
+
+priv struct SchemaProp {
+    key: str
+    node: u64
+    required: bool
+}
+
+priv struct SchemaEnum {
+    is_str: bool
+    text: str
+}
+
+priv struct CompiledSchema {
+    root: u64
+    nodes: Vec<SchemaNode>
+    props: Vec<SchemaProp>
+    enums: Vec<SchemaEnum>
+    alts: Vec<u64>
+    ht: Vec<u32>
+}
+
+priv struct NodeDraft {
+    node: SchemaNode
+    props: Vec<SchemaProp>
+    enums: Vec<SchemaEnum>
+    alts: Vec<u64>
+    prop_map: u64 = 0u64
+}
+
+priv struct CompileEnv {
+    sch: CompiledSchema
+    maps: Vec<Map<str, u64>>
+}
+
+priv struct SchemaBad {
+    msg: str
+}
+
+@inline
+priv fn json_trim_bounds(bs: [u8], start: u64, end: u64) -> (u64, u64) {
+    if start < end && bs[start] > 32u8 && bs[end - 1u64] > 32u8 {
+        return (start, end)
+    }
+    let s = start
+    let e = end
+    while s < e && bs[s] <= 32u8 { s += 1u64 }
+    while e > s && bs[e - 1u64] <= 32u8 { e -= 1u64 }
+    (s, e)
+}
+
+@inline
+priv fn has_triple_backtick_at(bs: [u8], idx: u64) -> bool {
+    bs[idx] == '`' && bs[idx + 1u64] == '`' && bs[idx + 2u64] == '`'
+}
+
+priv fn strip_markdown_fence_bounds(bs: [u8]) -> (u64, u64) {
+    let (s, e) = json_trim_bounds(bs, 0u64, bs.len)
+    if e - s < 6u64 || !has_triple_backtick_at(bs, s) {
+        return (s, e)
+    }
+    let nl = std.bytes.find_byte(bs, s + 3u64, e, '\n')
+    if nl >= e { return (s, e) }
+    let body_start = nl + 1u64
+    let end = e
+    while end > body_start && (bs[end - 1u64] == ' ' || bs[end - 1u64] == '\r' || bs[end - 1u64] == '\n') {
+        end -= 1u64
+    }
+    if end >= body_start + 3u64 && has_triple_backtick_at(bs, end - 3u64) {
+        return json_trim_bounds(bs, body_start, end - 3u64)
+    }
+    (s, e)
+}
+
+@inline
+priv fn pull_at_eof(bs: [u8], pos: u64) -> bool {
+    let i = pos
+    while i < bs.len && (bs[i] == ' ' || bs[i] == '\t' || bs[i] == '\r' || bs[i] == '\n') {
+        i += 1u64
+    }
+    i == bs.len
+}
+
+// Matches the raw quoted token (e.g. `"object"`) so no string is allocated.
+priv fn type_name_bit(raw: [u8]) -> u16 {
+    if std.bytes.eq(raw, "\"object\"") { return TM_OBJECT }
+    if std.bytes.eq(raw, "\"string\"") { return TM_STR }
+    if std.bytes.eq(raw, "\"integer\"") { return TM_INTEGER }
+    if std.bytes.eq(raw, "\"array\"") { return TM_ARRAY }
+    if std.bytes.eq(raw, "\"number\"") { return TM_NUMBER }
+    if std.bytes.eq(raw, "\"boolean\"") { return TM_BOOL }
+    if std.bytes.eq(raw, "\"null\"") { return TM_NULL }
+    0u16
+}
+
+priv fn type_mask_names(mask: u16) -> str {
+    let names: Vec<str> = []
+    if (mask & TM_OBJECT) != 0u16 { names.push("object") }
+    if (mask & TM_ARRAY) != 0u16 { names.push("array") }
+    if (mask & TM_STR) != 0u16 { names.push("string") }
+    if (mask & TM_NUMBER) != 0u16 { names.push("number") }
+    if (mask & TM_INTEGER) != 0u16 { names.push("integer") }
+    if (mask & TM_BOOL) != 0u16 { names.push("boolean") }
+    if (mask & TM_NULL) != 0u16 { names.push("null") }
+    if names.is_empty() { return "any" }
+    std.text.join(names, " or ")
+}
+
+priv fn require_type(raw: [u8]) -> u16 fails { SchemaBad } {
+    let bit = type_name_bit(raw)
+    if bit == 0u16 { fail SchemaBad { msg: "invalid schema.type" } }
+    bit
+}
+
+priv fn parse_type_mask(mut p: std.json.Pull) -> u16 fails { std.json.Bad, SchemaBad } {
+    let k = p.peek_kind()?
+    if k is .Str { return require_type(p.read_raw()?)? }
+    if !(k is .Array) { fail SchemaBad { msg: "invalid schema.type" } }
+    let mask: u16 = 0u16
+    p.enter_array()?
+    loop {
+        let .Some(_) = p.next_elem_kind()? else { break }
+        mask = mask | require_type(p.read_raw()?)?
+    }
+    if mask == 0u16 { fail SchemaBad { msg: "schema.type cannot be empty" } }
+    mask
+}
+
+@inline
+priv fn enum_hash(is_str: bool, bytes: [u8]) -> u64 {
+    let seed = if is_str { JS_ENUM_STR_SEED } else { JS_ENUM_RAW_SEED }
+    std.hash.wyhash(bytes, seed)
+}
+
+priv fn next_hash_cap(count: u64) -> u64 {
+    let want = count * 2u64
+    let cap: u64 = 64u64
+    while cap < want { cap = cap << 1u64 }
+    cap
+}
+
+priv fn reserve_zero_slots(mut table: Vec<u32>, cap: u64) -> u64 {
+    let base = table.len()
+    table.reserve(cap)
+    let k: u64 = 0u64
+    while k < cap {
+        table.push(0u32)
+        k += 1u64
+    }
+    base
+}
+
+priv fn build_prop_index(mut sch: CompiledSchema, lo: u64, hi: u64) -> (u32, u32) {
+    let count = hi - lo
+    let cap = next_hash_cap(count)
+    let mask = cap - 1u64
+    let base = reserve_zero_slots(mut sch.ht, cap)
+    let pi = lo
+    while pi < hi {
+        let slot = std.hash.wyhash(sch.props[pi].key, JS_PROP_HASH_SEED) & mask
+        while sch.ht[base + slot] != 0u32 {
+            slot = (slot + 1u64) & mask
+        }
+        sch.ht[base + slot] = (pi + 1u64).to_u32()
+        pi += 1u64
+    }
+    (base.to_u32(), mask.to_u32())
+}
+
+priv fn insert_enum_slot(mut sch: CompiledSchema, base: u64, mask: u64, ei: u64) {
+    let is_str = sch.enums[ei].is_str
+    let text: [u8] = sch.enums[ei].text
+    let slot = enum_hash(is_str, text) & mask
+    loop {
+        let entry = sch.ht[base + slot]
+        if entry == 0u32 {
+            sch.ht[base + slot] = (ei + 1u64).to_u32()
+            return
+        }
+        let existing = (entry - 1u32).to_u64()
+        if sch.enums[existing].is_str == is_str && std.bytes.eq(sch.enums[existing].text, text) {
+            return
+        }
+        slot = (slot + 1u64) & mask
+    }
+}
+
+priv fn build_enum_index(mut sch: CompiledSchema, lo: u64, hi: u64) -> (u32, u32) {
+    let count = hi - lo
+    let cap = next_hash_cap(count)
+    let mask = cap - 1u64
+    let base = reserve_zero_slots(mut sch.ht, cap)
+    let ei = lo
+    while ei < hi {
+        insert_enum_slot(mut sch, base, mask, ei)
+        ei += 1u64
+    }
+    (base.to_u32(), mask.to_u32())
+}
+
+priv fn draft_push_prop(mut env: CompileEnv, mut d: NodeDraft, move prop: SchemaProp) {
+    let idx = d.props.len()
+    d.props.push(move prop)
+    if d.props.len() <= JS_INDEX_THRESHOLD { return }
+    if d.prop_map != 0u64 {
+        env.maps[d.prop_map - 1u64].insert_str_view(d.props[idx].key, idx)
+        return
+    }
+    let m: Map<str, u64> = Map.with_capacity(32u64)
+    let i: u64 = 0u64
+    while i < d.props.len() {
+        m.insert_str_view(d.props[i].key, i)
+        i += 1u64
+    }
+    env.maps.push(move m)
+    d.prop_map = env.maps.len()
+}
+
+// Required names land straight in the draft's property list (node 0 = any
+// until `properties` names a subschema), so no separate list is kept.
+priv fn draft_require(mut env: CompileEnv, mut d: NodeDraft, move name: str) fails { SchemaBad } {
+    if draft_find_prop(env, d, name) is .Some(idx) {
+        if !d.props[idx].required {
+            d.props[idx].required = true
+            d.node.req_total += 1u64
+        }
+        return
+    }
+    if env.sch.props.len() + d.props.len() >= JS_MAX_PROPS {
+        fail SchemaBad { msg: "schema has too many properties" }
+    }
+    draft_push_prop(mut env, mut d, SchemaProp { key: move name, node: 0u64, required: true })
+    d.node.req_total += 1u64
+}
+
+priv fn parse_schema_required(mut p: std.json.Pull, mut env: CompileEnv, mut d: NodeDraft) fails { std.json.Bad, SchemaBad } {
+    let k = p.peek_kind()?
+    if !(k is .Array) { fail SchemaBad { msg: "schema.required must be an array" } }
+    p.enter_array()?
+    loop {
+        let .Some(ek) = p.next_elem_kind()? else { break }
+        if !(ek is .Str) { fail SchemaBad { msg: "malformed schema.required entries" } }
+        draft_require(mut env, mut d, p.read_str()?)?
+    }
+}
+
+priv fn draft_find_prop(env: CompileEnv, d: NodeDraft, key: str) -> Option<u64> {
+    if d.prop_map != 0u64 { return env.maps[d.prop_map - 1u64].lookup_str(key) }
+    let i: u64 = 0u64
+    let n = d.props.len()
+    while i < n {
+        if d.props[i].key == key { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_schema_properties(
+    mut p: std.json.Pull,
+    mut env: CompileEnv,
+    mut d: NodeDraft,
+    depth: u64,
+) fails { std.json.Bad, SchemaBad } {
+    let k = p.peek_kind()?
+    if !(k is .Object) { fail SchemaBad { msg: "schema.properties must be an object" } }
+    p.enter_object()?
+    loop {
+        let .Some(fk) = p.next_field_key()? else { break }
+        let key = std.json.key_str(fk)?
+        let child = parse_schema_node(mut p, mut env, depth + 1u64)?
+        if draft_find_prop(env, d, key) is .Some(idx) {
+            d.props[idx].node = child
+        } else {
+            if env.sch.props.len() + d.props.len() >= JS_MAX_PROPS {
+                fail SchemaBad { msg: "schema has too many properties" }
+            }
+            draft_push_prop(mut env, mut d, SchemaProp { key: move key, node: child, required: false })
+        }
+    }
+}
+
+priv fn parse_schema_enum(mut p: std.json.Pull, mut sch: CompiledSchema, mut d: NodeDraft) fails { std.json.Bad, SchemaBad } {
+    let k = p.peek_kind()?
+    if !(k is .Array) { fail SchemaBad { msg: "schema.enum must be an array" } }
+    p.enter_array()?
+    loop {
+        let .Some(ek) = p.next_elem_kind()? else { break }
+        if sch.enums.len() + d.enums.len() >= JS_MAX_ENUMS {
+            fail SchemaBad { msg: "schema has too many enum values" }
+        }
+        if ek is .Str {
+            d.enums.push(SchemaEnum { is_str: true, text: p.read_str()? })
+        } else {
+            let raw = p.read_raw()?
+            let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => "" }
+            d.enums.push(SchemaEnum { is_str: false, text: text })
+        }
+    }
+    if d.enums.is_empty() { fail SchemaBad { msg: "empty schema.enum" } }
+}
+
+priv fn parse_schema_alts(
+    mut p: std.json.Pull,
+    mut env: CompileEnv,
+    mut d: NodeDraft,
+    depth: u64,
+    one: bool,
+) fails { std.json.Bad, SchemaBad } {
+    let k = p.peek_kind()?
+    if !(k is .Array) { fail SchemaBad { msg: "schema.anyOf/oneOf must be an array" } }
+    if !d.alts.is_empty() { fail SchemaBad { msg: "one anyOf or oneOf allowed per node" } }
+    d.node.alt_one = one
+    p.enter_array()?
+    loop {
+        let .Some(_) = p.next_elem_kind()? else { break }
+        let child = parse_schema_node(mut p, mut env, depth + 1u64)?
+        d.alts.push(child)
+    }
+    if d.alts.is_empty() { fail SchemaBad { msg: "empty schema alternatives" } }
+}
+
+priv fn parse_schema_addl(mut p: std.json.Pull, mut env: CompileEnv, mut d: NodeDraft, depth: u64) fails { std.json.Bad, SchemaBad } {
+    let k = p.peek_kind()?
+    if k is .Bool {
+        d.node.closed = !p.read_bool()?
+        return
+    }
+    d.node.addl = parse_schema_node(mut p, mut env, depth + 1u64)?
+}
+
+priv fn schema_key_tag_short(fk: [u8]) -> u8 {
+    if std.json.key_eq(fk, "type") { return 1u8 }
+    if std.json.key_eq(fk, "items") { return 4u8 }
+    if std.json.key_eq(fk, "enum") { return 6u8 }
+    if std.json.key_eq(fk, "anyOf") { return 7u8 }
+    if std.json.key_eq(fk, "oneOf") { return 8u8 }
+    if std.json.key_eq(fk, "required") { return 3u8 }
+    if std.json.key_eq(fk, "minimum") { return 11u8 }
+    if std.json.key_eq(fk, "maximum") { return 12u8 }
+    if std.json.key_eq(fk, "minItems") { return 13u8 }
+    if std.json.key_eq(fk, "maxItems") { return 14u8 }
+    if std.json.key_eq(fk, "minLength") { return 9u8 }
+    if std.json.key_eq(fk, "maxLength") { return 10u8 }
+    0u8
+}
+
+priv fn schema_key_tag(fk: [u8]) -> u8 {
+    if fk.len < 10u64 { return schema_key_tag_short(fk) }
+    if std.json.key_eq(fk, "properties") { return 2u8 }
+    if std.json.key_eq(fk, "additionalProperties") { return 5u8 }
+    0u8
+}
+
+priv fn parse_schema_bounds(mut p: std.json.Pull, mut d: NodeDraft, tag: u8) fails { std.json.Bad } {
+    match tag {
+        9u8 => d.node.min_len = p.read_u64()?
+        10u8 => d.node.max_len = p.read_u64()?
+        13u8 => d.node.min_items = p.read_u64()?
+        14u8 => d.node.max_items = p.read_u64()?
+        11u8 => {
+            d.node.has_min = true
+            d.node.minimum = p.read_f64()?
+        }
+        _ => {
+            d.node.has_max = true
+            d.node.maximum = p.read_f64()?
+        }
+    }
+}
+
+priv fn parse_schema_keyword(
+    mut p: std.json.Pull,
+    mut env: CompileEnv,
+    mut d: NodeDraft,
+    tag: u8,
+    depth: u64,
+) fails { std.json.Bad, SchemaBad } {
+    match tag {
+        0u8 => p.skip_value()?
+        1u8 => d.node.types = parse_type_mask(mut p)?
+        2u8 => parse_schema_properties(mut p, mut env, mut d, depth)?
+        3u8 => parse_schema_required(mut p, mut env, mut d)?
+        4u8 => d.node.items = parse_schema_node(mut p, mut env, depth + 1u64)?
+        5u8 => parse_schema_addl(mut p, mut env, mut d, depth)?
+        6u8 => parse_schema_enum(mut p, mut env.sch, mut d)?
+        7u8 => parse_schema_alts(mut p, mut env, mut d, depth, false)?
+        8u8 => parse_schema_alts(mut p, mut env, mut d, depth, true)?
+        _ => parse_schema_bounds(mut p, mut d, tag)?
+    }
+}
+
+priv fn finish_schema_draft(mut sch: CompiledSchema, idx: u64, move d: NodeDraft) {
+    let draft = move d
+    if !draft.props.is_empty() {
+        draft.node.props_lo = sch.props.len()
+        sch.props.append_move(move draft.props)
+        draft.node.props_hi = sch.props.len()
+        if draft.node.props_hi - draft.node.props_lo > JS_INDEX_THRESHOLD {
+            let (lo, mask) = build_prop_index(mut sch, draft.node.props_lo, draft.node.props_hi)
+            draft.node.prop_ht_lo = lo
+            draft.node.prop_ht_mask = mask
+        }
+    }
+    if !draft.enums.is_empty() {
+        draft.node.enum_lo = sch.enums.len()
+        sch.enums.append_move(move draft.enums)
+        draft.node.enum_hi = sch.enums.len()
+        if draft.node.enum_hi - draft.node.enum_lo > JS_INDEX_THRESHOLD {
+            let (lo, mask) = build_enum_index(mut sch, draft.node.enum_lo, draft.node.enum_hi)
+            draft.node.enum_ht_lo = lo
+            draft.node.enum_ht_mask = mask
+        }
+    }
+    if !draft.alts.is_empty() {
+        draft.node.alt_lo = sch.alts.len()
+        sch.alts.append_move(move draft.alts)
+        draft.node.alt_hi = sch.alts.len()
+    }
+    sch.nodes[idx] = draft.node
+}
+
+priv fn parse_schema_node(mut p: std.json.Pull, mut env: CompileEnv, depth: u64) -> u64 fails { std.json.Bad, SchemaBad } {
+    if depth > JSON_SCHEMA_MAX_DEPTH {
+        fail SchemaBad { msg: "schema nesting exceeds max depth ${JSON_SCHEMA_MAX_DEPTH}" }
+    }
+    let k = p.peek_kind()?
+    if !(k is .Object) { fail SchemaBad { msg: "subschema must be an object" } }
+    if env.sch.nodes.len() >= JS_MAX_NODES {
+        fail SchemaBad { msg: "schema has too many nodes" }
+    }
+    let idx = env.sch.nodes.len()
+    env.sch.nodes.push(SchemaNode {})
+    let d = NodeDraft { node: SchemaNode {}, props: [], enums: [], alts: [] }
+    p.enter_object()?
+    loop {
+        let .Some(fk) = p.next_field_key()? else { break }
+        let tag = schema_key_tag(fk)
+        parse_schema_keyword(mut p, mut env, mut d, tag, depth)?
+    }
+    finish_schema_draft(mut env.sch, idx, move d)
+    idx
+}
+
+priv fn new_compiled_schema() -> CompiledSchema {
+    let nodes = Vec.with_capacity<SchemaNode>(8u64)
+    nodes.push(SchemaNode {})
+    CompiledSchema { root: 0u64, nodes: nodes, props: [], enums: [], alts: [], ht: [] }
+}
+
+/// Legacy contract: a root without `type`, `enum`, or `anyOf`/`oneOf` must be an object.
+priv fn apply_root_default(mut sch: CompiledSchema) {
+    if sch.root == 0u64 {
+        sch.nodes.push(SchemaNode { types: TM_OBJECT })
+        sch.root = sch.nodes.len() - 1u64
+        return
+    }
+    let n = sch.nodes[sch.root]
+    if n.types == 0u16 && n.enum_hi == n.enum_lo && n.alt_hi == n.alt_lo {
+        sch.nodes[sch.root].types = TM_OBJECT
+    }
+}
+
+priv fn compile_schema(schema_json: str) -> Result<CompiledSchema, str> {
+    let env = CompileEnv { sch: new_compiled_schema(), maps: [] }
+    let sbs: [u8] = schema_json
+    let (ss, se) = json_trim_bounds(sbs, 0u64, sbs.len)
+    if ss >= se {
+        apply_root_default(mut env.sch)
+        return .Ok(move env.sch)
+    }
+    if se - ss > 1_048_576u64 { return .Err("schema exceeds 1 MiB") }
+    let slice = sbs[ss..se]
+    let p = std.json.Pull.new(slice)
+    let root = try {
+        let k = p.peek_kind()?
+        if !(k is .Object) { return .Err("invalid JSON schema") }
+        parse_schema_node(mut p, mut env, 0u64)?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid JSON schema")
+        SchemaBad { msg } => return .Err(msg)
+    }
+    if !pull_at_eof(slice, p.offset()) { return .Err("invalid JSON schema") }
+    env.sch.root = root
+    apply_root_default(mut env.sch)
+    .Ok(move env.sch)
+}
+
+priv fn schema_error(msg: str) -> ValidationError {
+    ValidationError { pointer: "$", expected: "valid JSON schema", detail: msg.clone() }
+}
+
+priv fn not_json_error(detail: str) -> ValidationError {
+    ValidationError { pointer: "$", expected: "valid JSON", detail: detail.clone() }
+}
+
+priv fn validate_json_syntax_bytes(bs: [u8]) -> Result<bool, ValidationError> {
+    if bs.len == 0u64 { return .Err(not_json_error("empty JSON payload")) }
+    let p = std.json.Pull.new(bs)
+    let valid = try {
+        p.skip_value()?
+        pull_at_eof(bs, p.offset())
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !valid { return .Err(not_json_error("response is not valid JSON")) }
+    .Ok(true)
+}
+
+priv fn validate_json_object_bytes(bs: [u8]) -> Result<bool, ValidationError> {
+    if bs.len == 0u64 { return .Err(not_json_error("empty JSON payload")) }
+    let p = std.json.Pull.new(bs)
+    let is_obj = try {
+        let k = p.peek_kind()?
+        p.skip_value()?
+        if !pull_at_eof(bs, p.offset()) {
+            return .Err(not_json_error("response is not valid JSON"))
+        }
+        k is .Object
+    } catch {
+        std.json.Bad { .. } => return .Err(not_json_error("response is not valid JSON"))
+    }
+    if !is_obj {
+        return .Err(ValidationError { pointer: "$", expected: "object", detail: "expected JSON object response" })
+    }
+    .Ok(true)
+}
+
+/// Renders a validation failure as `<pointer>: expected <what>` for logs and correction turns.
+pub fn validation_error_text(e: ValidationError) -> str {
+    "${e.pointer}: expected ${e.expected}"
+}
+
+/// Reports whether `schema_json` compiles (depth <= 16, bounded size, well-formed keywords).
+pub fn check_json_schema(schema_json: str) -> Result<bool, str> {
+    let _ = compile_schema(schema_json)?
+    .Ok(true)
+}
+
+/// Validates `raw` (markdown fences allowed) against `schema_json` and returns the
+/// clean JSON payload, or the first failure with its JSON pointer.
+pub fn validate_json_schema(raw: str, schema_json: str) -> Result<str, ValidationError> {
+    let bs: [u8] = raw
+    let (s, e) = strip_markdown_fence_bounds(bs)
+    let cand_bs = bs[s..e]
+    if cand_bs.len == 0u64 { return .Err(not_json_error("empty JSON payload")) }
+    let sch = match compile_schema(schema_json) {
+        .Ok(c) => c
+        .Err(msg) => return .Err(schema_error(msg))
+    }
+    let _ = validate_candidate_schema(cand_bs, sch)?
+    .Ok(raw[s..e].clone())
+}
+
+/// Validates structured output against a `ResponseFormat`, returning pointer-level errors.
+pub fn validate_structured_output_detailed(raw: str, fmt: ResponseFormat) -> Result<str, ValidationError> {
+    match fmt {
+        .Text => .Ok(raw.clone())
+        .JsonObject => {
+            let bs: [u8] = raw
+            let (s, e) = strip_markdown_fence_bounds(bs)
+            let _ = validate_json_object_bytes(bs[s..e])?
+            .Ok(raw[s..e].clone())
+        }
+        .JsonSchema { name: _, schema_json, strict: _ } => validate_json_schema(raw, schema_json)
+    }
+}
+
+/// Extracts a clean JSON object or array string from raw LLM output (stripping markdown fences).
+pub fn extract_json_payload(raw: str) -> Result<str, str> {
+    let bs: [u8] = raw
+    let (s, e) = strip_markdown_fence_bounds(bs)
+    match validate_json_syntax_bytes(bs[s..e]) {
+        .Ok(_) => .Ok(raw[s..e].clone())
+        .Err(err) => .Err(err.detail)
+    }
+}
+
+/// Validates structured JSON output against a `ResponseFormat` (Text, JsonObject, or JsonSchema).
+pub fn validate_structured_output(raw: str, fmt: ResponseFormat) -> Result<str, str> {
+    match validate_structured_output_detailed(raw, fmt) {
+        .Ok(clean) => .Ok(clean)
+        .Err(err) => .Err(err.detail)
+    }
+}

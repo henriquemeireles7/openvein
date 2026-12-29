@@ -1,0 +1,668 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Exact response cache: SQLite WAL `response_cache` keyed by a SHA-256 of the
+// canonical request (route + scope_id + model + messages + tools + params).
+// A custom middleware chain always runs, bypassing the cache.
+// ---------------------------------------------------------------------------
+
+pub const CACHE_KEY_VERSION: str = "ovc1"
+pub const CACHE_MIDDLEWARE_NAME: str = "response_cache"
+pub const CACHE_DEFAULT_TTL_MS: i64 = 300_000i64
+pub const CACHE_MIN_TTL_MS: i64 = 1_000i64
+pub const CACHE_MAX_TTL_MS: i64 = 604_800_000i64
+pub const CACHE_DEFAULT_MAX_BYTES: u64 = 67_108_864u64
+pub const CACHE_DEFAULT_MAX_ENTRY_BYTES: u64 = 1_048_576u64
+pub const CACHE_MAX_NAMESPACE_BYTES: u64 = 256u64
+
+priv const CACHE_SELECT_SQL: str = "SELECT body, expires_ms FROM response_cache WHERE key = ?1"
+priv const CACHE_INSERT_SQL: str = "INSERT INTO response_cache (key, model, body, size_bytes, created_ms, expires_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+priv const CACHE_EVICT_MAX_ROWS: u64 = 4096u64
+
+@derive(Copy, Eq, Show)
+pub enum CacheStatus {
+    Hit,
+    Miss,
+    Bypass,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CacheMode {
+    Default,
+    Force,
+    Bypass,
+}
+
+pub fn cache_status_name(s: CacheStatus) -> str {
+    match s {
+        .Hit => "HIT"
+        .Miss => "MISS"
+        .Bypass => "BYPASS"
+    }
+}
+
+@derive(Eq, Show)
+pub struct ResponseCacheConfig {
+    pub path: str = ":memory:"
+    pub default_ttl_ms: i64 = CACHE_DEFAULT_TTL_MS
+    pub max_bytes: u64 = CACHE_DEFAULT_MAX_BYTES
+    pub max_entry_bytes: u64 = CACHE_DEFAULT_MAX_ENTRY_BYTES
+}
+
+/// Per-request cache options. `scope_id` isolates tenants (user/session);
+/// `ttl_ms == 0` uses the configured default.
+@derive(Eq, Show)
+pub struct CacheScope {
+    pub scope_id: str = ""
+    pub ttl_ms: i64 = 0i64
+    pub mode: CacheMode = .Default
+}
+
+@derive(Eq, Show)
+pub struct CacheStats {
+    pub hits: u64 = 0u64
+    pub misses: u64 = 0u64
+    pub bypasses: u64 = 0u64
+    pub stores: u64 = 0u64
+    pub store_skips: u64 = 0u64
+    pub evictions: u64 = 0u64
+    pub errors: u64 = 0u64
+    pub bytes: u64 = 0u64
+}
+
+pub struct ResponseCache {
+    priv db: bsqlite.Database
+    pub config: ResponseCacheConfig
+    pub stats: CacheStats
+    priv busy: bloodkit.sqlite.BusyStats
+}
+
+/// Outcome of one cached completion: the router result plus cache status and key.
+pub struct CachedCompletion {
+    pub result: Result<openvein.core.CompletionResponse, openvein.core.RouterError>
+    pub status: CacheStatus
+    pub key: str
+}
+
+priv fn cache_migrations() -> Vec<bloodkit.sqlite.Migration> {
+    [
+        bloodkit.sqlite.Migration {
+            version: 1i64,
+            sql: "CREATE TABLE IF NOT EXISTS response_cache (key TEXT PRIMARY KEY, model TEXT NOT NULL, body TEXT NOT NULL, size_bytes INTEGER NOT NULL, created_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL)",
+        },
+        bloodkit.sqlite.Migration {
+            version: 2i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_response_cache_created ON response_cache(created_ms)",
+        },
+    ]
+}
+
+priv fn cache_apply_v3_ddl(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_response_cache_expires ON response_cache(expires_ms)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_response_cache_created_size ON response_cache(created_ms, size_bytes)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS response_cache_meta (id INTEGER PRIMARY KEY CHECK(id=1), total_bytes INTEGER NOT NULL)")?
+    let sum_rs = db.query("SELECT COALESCE(SUM(size_bytes), 0) FROM response_cache")?
+    let init_total = if sum_rs.rows.is_empty() { 0i64 } else { bloodkit.sqlite.row_i64(sum_rs.rows[0u64], 0u64) }
+    let init_params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(init_total)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO response_cache_meta (id, total_bytes) VALUES (1, ?1)", init_params.view_of())?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS tr_rc_ins AFTER INSERT ON response_cache BEGIN UPDATE response_cache_meta SET total_bytes = total_bytes + NEW.size_bytes WHERE id = 1; END")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS tr_rc_del AFTER DELETE ON response_cache BEGIN UPDATE response_cache_meta SET total_bytes = total_bytes - OLD.size_bytes WHERE id = 1; END")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS tr_rc_upd AFTER UPDATE OF size_bytes ON response_cache BEGIN UPDATE response_cache_meta SET total_bytes = total_bytes - OLD.size_bytes + NEW.size_bytes WHERE id = 1; END")?
+    let _ = db.exec("PRAGMA user_version = 3")?
+}
+
+priv fn cache_apply_v3(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if bloodkit.sqlite.current_user_version(mut db)? >= 3i64 { return }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res = try {
+        if bloodkit.sqlite.current_user_version(mut db)? < 3i64 {
+            cache_apply_v3_ddl(mut db)?
+        }
+        let _ = db.exec("COMMIT")?
+    }
+    if res is .Err(e) {
+        let _rb = try db.exec("ROLLBACK")
+        fail e
+    }
+}
+
+priv fn cache_wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+@inline
+priv fn cache_nonneg(v: i64) -> u64 {
+    if v > 0i64 { v.to_u64() } else { 0u64 }
+}
+
+priv fn cache_meta_bytes(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT total_bytes FROM response_cache_meta WHERE id = 1")?
+    if rs.rows.is_empty() { return 0u64 }
+    cache_nonneg(bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64))
+}
+
+priv fn cache_enable_recursive_triggers(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match try db.exec("PRAGMA recursive_triggers=ON") {
+        .Ok(_) | .Err(.Unsupported) => ()
+        .Err(e) => fail e
+    }
+}
+
+priv fn init_cache_db(move db: bsqlite.Database, cfg: ResponseCacheConfig) -> ResponseCache needs { std.sys.Fs } fails { bsqlite.Error } {
+    let migs = cache_migrations()
+    let ready = try {
+        cache_enable_recursive_triggers(mut db)?
+        let _ = bloodkit.sqlite.apply_migrations(mut db, migs.view_of())?
+        cache_apply_v3(mut db)?
+        cache_meta_bytes(mut db)?
+    }
+    let bytes = match ready {
+        .Ok(n) => n
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
+    ResponseCache {
+        db: move db,
+        config: cfg.clone(),
+        stats: CacheStats { bytes: bytes },
+        busy: bloodkit.sqlite.BusyStats {},
+    }
+}
+
+/// Opens (or creates) the cache database at `cfg.path` (`:memory:` for in-process only).
+pub fn ResponseCache.open(cfg: ResponseCacheConfig) -> ResponseCache needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = if cfg.path == ":memory:" { bloodkit.sqlite.open_memory_db()? } else { bloodkit.sqlite.open_wal_db(cfg.path)? }
+    init_cache_db(move db, cfg)?
+}
+
+pub fn ResponseCache.close(move c: ResponseCache) needs { std.sys.Fs } {
+    bsqlite.Database.close(move c.db)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical key
+// ---------------------------------------------------------------------------
+
+priv fn ck_tool_calls(mut w: std.json.Writer, calls: [openvein.core.ToolCall]) {
+    w.begin_array()
+    for tc in calls {
+        w.begin_array()
+        w.str(tc.id)
+        w.str(tc.name)
+        w.str(tc.arguments_json)
+        w.end_array()
+    }
+    w.end_array()
+}
+
+priv fn ck_part(mut w: std.json.Writer, p: openvein.core.ContentPart) {
+    w.begin_array()
+    match p {
+        .Text { text } => { w.str("t"); w.str(text) }
+        .ImageUrl { url, detail } => { w.str("iu"); w.str(url); w.str(detail) }
+        .ImageBase64 { media_type, data } => { w.str("ib"); w.str(media_type); w.str(data) }
+        .DocumentBase64 { media_type, data, title } => { w.str("db"); w.str(media_type); w.str(data); w.str(title) }
+    }
+    w.end_array()
+}
+
+priv fn ck_messages(mut w: std.json.Writer, msgs: [openvein.core.Message]) {
+    w.begin_array()
+    for m in msgs {
+        w.begin_array()
+        w.str(openvein.core.role_name(m.role))
+        w.str(m.content)
+        w.str(m.name)
+        w.str(m.tool_call_id)
+        ck_tool_calls(mut w, m.tool_calls.view_of())
+        w.begin_array()
+        for p in m.parts { ck_part(mut w, p) }
+        w.end_array()
+        w.end_array()
+    }
+    w.end_array()
+}
+
+priv fn ck_tools(mut w: std.json.Writer, tools: [openvein.core.ToolDef]) {
+    w.begin_array()
+    for t in tools {
+        w.begin_array()
+        w.str(t.name)
+        w.str(t.description)
+        w.str(t.parameters_schema_json)
+        w.end_array()
+    }
+    w.end_array()
+}
+
+priv fn ck_format(mut w: std.json.Writer, fmt: openvein.core.ResponseFormat) {
+    w.begin_array()
+    match fmt {
+        .Text => w.str("text")
+        .JsonObject => w.str("json_object")
+        .JsonSchema { name, schema_json, strict } => {
+            w.str("json_schema")
+            w.str(name)
+            w.str(schema_json)
+            w.bool(strict)
+        }
+    }
+    w.end_array()
+}
+
+priv fn ck_tool_choice(c: openvein.core.ToolChoice) -> str {
+    match c {
+        .Auto => "auto"
+        .None => "none"
+        .Required => "required"
+        .Named { name } => "named:${name}"
+    }
+}
+
+priv fn ck_params(mut w: std.json.Writer, req: openvein.core.CompletionRequest) {
+    w.field_f64("temp", if std.f64.is_finite(req.temperature) { req.temperature } else { -1.0 })
+    w.field_u64("max_tokens", req.max_tokens.to_u64())
+    match req.top_p {
+        .Some(p) => w.field_f64("top_p", if std.f64.is_finite(p) { p } else { -1.0 })
+        .None => w.field_null("top_p")
+    }
+    match req.seed {
+        .Some(s) => w.field_i64("seed", s)
+        .None => w.field_null("seed")
+    }
+    w.key("stop")
+    w.begin_array()
+    for s in req.stop { w.str(s) }
+    w.end_array()
+    w.field_str("tool_choice", ck_tool_choice(req.tool_choice))
+    w.field_str("effort", openvein.core.reasoning_effort_name(req.reasoning_effort))
+}
+
+/// Canonical, order-fixed serialization of everything that changes the answer.
+/// Stream is excluded. User and session are included. Extra tenant isolation comes
+/// from `scope_id`, backend isolation from `route_fingerprint`.
+pub fn cache_canonical_request(req: openvein.core.CompletionRequest, scope_id: str, route_fingerprint: str) -> str {
+    let w = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_str("v", CACHE_KEY_VERSION)
+    w.field_str("ns", scope_id)
+    w.field_str("user", req.user_tag)
+    w.field_str("session", req.session_id)
+    w.field_str("route", route_fingerprint)
+    w.field_str("model", req.model.trim())
+    w.key("messages")
+    ck_messages(mut w, req.messages.view_of())
+    w.key("tools")
+    ck_tools(mut w, req.tools.view_of())
+    w.key("format")
+    ck_format(mut w, req.response_format)
+    ck_params(mut w, req)
+    w.end_object()
+    w.finish()
+}
+
+/// Hex SHA-256 of `cache_canonical_request`.
+pub fn cache_key(req: openvein.core.CompletionRequest, scope_id: str, route_fingerprint: str) -> str {
+    let canon = cache_canonical_request(req, scope_id, route_fingerprint)
+    let bs: [u8] = canon
+    std.enc.hex_32(std.crypto.sha256(bs))
+}
+
+/// Identifies the backend chain (provider, base URL, model per target). Never
+/// includes API keys or vault labels.
+pub fn router_cache_fingerprint(r: Router) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 * r.config.targets.len())
+    for t in r.config.targets {
+        out.push_str(openvein.core.provider_name(t.provider))
+        out.push_byte('|')
+        out.push_str(t.base_url.trim())
+        out.push_byte('|')
+        out.push_str(t.model.trim())
+        out.push_byte(';')
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Why a request skips the cache, or `.None` when it is cacheable.
+pub fn cache_bypass_reason(req: openvein.core.CompletionRequest, scope: CacheScope) -> Option<str> {
+    if scope.mode == .Bypass { return .Some("bypass requested") }
+    if scope.scope_id.len() > CACHE_MAX_NAMESPACE_BYTES { return .Some("scope_id too long") }
+    if !req.metadata.is_empty() || !req.tools.is_empty() { return .Some("dynamic request") }
+    if scope.mode == .Force { return .None }
+    if !std.f64.is_finite(req.temperature) || req.temperature > 0.0 {
+        return .Some("temperature > 0")
+    }
+    .None
+}
+
+priv fn cache_effective_ttl(cfg: ResponseCacheConfig, scope: CacheScope) -> i64 {
+    let base = if scope.ttl_ms > 0i64 { scope.ttl_ms } else { cfg.default_ttl_ms }
+    std.num.clamp(base, CACHE_MIN_TTL_MS, CACHE_MAX_TTL_MS)
+}
+
+// ---------------------------------------------------------------------------
+// Lookup / store / eviction
+// ---------------------------------------------------------------------------
+
+priv fn cache_delete_by_key(mut db: bsqlite.Database, key: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(key)]
+    let rs = db.query_params("SELECT rowid FROM response_cache WHERE key = ?1", params.view_of())?
+    if rs.rows.is_empty() { return 0u64 }
+    let rid = bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64)
+    let del_params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(rid)]
+    cache_nonneg(db.exec_params("DELETE FROM response_cache WHERE rowid = ?1", del_params.view_of())?)
+}
+
+priv fn cache_delete_key(mut c: ResponseCache, key: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if cache_delete_by_key(mut c.db, key)? > 0u64 {
+        c.stats.bytes = cache_meta_bytes(mut c.db)?
+    }
+}
+
+/// Returns the stored response body JSON for `key` when present and unexpired.
+/// Expired rows are deleted on read.
+pub fn ResponseCache.lookup_raw(mut c: ResponseCache, key: str, now_ms: i64) -> Option<str> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(key)]
+    let rs = match try c.db.query_params(CACHE_SELECT_SQL, params.view_of()) {
+        .Ok(r) => r
+        .Err(_) => {
+            c.stats.errors += 1u64
+            return .None
+        }
+    }
+    if rs.rows.is_empty() { return .None }
+    let row = rs.rows[0u64]
+    if bloodkit.sqlite.row_i64(row, 1u64) <= now_ms {
+        if (try cache_delete_key(mut c, key)) is .Err(_) { c.stats.errors += 1u64 }
+        return .None
+    }
+    .Some(bloodkit.sqlite.row_str(row, 0u64))
+}
+
+priv fn cache_sleep_busy(mut busy: bloodkit.sqlite.BusyStats, attempt: i64) needs { std.sys.Clock } {
+    let a = if attempt < 0i64 { 0u64 } else { attempt.to_u64() & 0xFFFFu64 }
+    let now = std.sys.Clock.now()
+    let entropy = now ^ (now >> 13u64) ^ (a << 7u64) ^ busy.retries
+    let ms = bloodkit.sqlite.busy_backoff_ms_jittered(attempt, entropy)
+    busy.retries += 1u64
+    busy.total_backoff_ms += ms.to_u64()
+    std.time.sleep(std.time.millis(ms))
+}
+
+priv fn cache_begin_immediate(mut db: bsqlite.Database, mut busy: bloodkit.sqlite.BusyStats) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let limit = bloodkit.sqlite.DEFAULT_BUSY_MAX_TRIES
+    let attempt = 0i64
+    while attempt + 1i64 < limit {
+        match try db.exec("BEGIN IMMEDIATE") {
+            .Ok(_) => return
+            .Err(.Busy) => cache_sleep_busy(mut busy, attempt)
+            .Err(e) => fail e
+        }
+        attempt += 1i64
+    }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+}
+
+priv fn sort_evict_group(mut rids: Vec<i64>, mut sizes: Vec<u64>) {
+    let n = rids.len()
+    let i: u64 = 1u64
+    while i < n {
+        let rid = rids[i]
+        let sz = sizes[i]
+        let j = i
+        while j > 0u64 && rids[j - 1u64] > rid {
+            rids[j] = rids[j - 1u64]
+            sizes[j] = sizes[j - 1u64]
+            j -= 1u64
+        }
+        rids[j] = rid
+        sizes[j] = sz
+        i += 1u64
+    }
+}
+
+priv fn flush_evict_group(
+    mut group_rids: Vec<i64>,
+    mut group_sizes: Vec<u64>,
+    need_bytes: u64,
+    mut out_rids: Vec<i64>,
+    mut freed: u64,
+) {
+    if group_rids.len() > 1u64 {
+        sort_evict_group(mut group_rids, mut group_sizes)
+    }
+    let i: u64 = 0u64
+    while i < group_rids.len() && freed < need_bytes && out_rids.len() < CACHE_EVICT_MAX_ROWS {
+        out_rids.push(group_rids[i])
+        freed += group_sizes[i]
+        i += 1u64
+    }
+    group_rids.clear()
+    group_sizes.clear()
+}
+
+priv fn cache_collect_evict_batch(rows: [bsqlite.OutRow], limit: u64, need_bytes: u64) -> (Vec<i64>, u64, u64) {
+    let rowids: Vec<i64> = []
+    let group_rids: Vec<i64> = []
+    let group_sizes: Vec<u64> = []
+    let has_group = false
+    let group_ts: i64 = 0i64
+    let freed: u64 = 0u64
+    let seen_bytes: u64 = 0u64
+    for row in rows {
+        let rid = bloodkit.sqlite.row_i64(row, 0u64)
+        let ts = bloodkit.sqlite.row_i64(row, 1u64)
+        let sz = cache_nonneg(bloodkit.sqlite.row_i64(row, 2u64))
+        seen_bytes += sz
+        if has_group && ts != group_ts {
+            flush_evict_group(mut group_rids, mut group_sizes, need_bytes, mut rowids, mut freed)
+            if freed >= need_bytes || rowids.len() >= CACHE_EVICT_MAX_ROWS { break }
+        }
+        has_group = true
+        group_ts = ts
+        group_rids.push(rid)
+        group_sizes.push(sz)
+    }
+    let complete = rows.len < limit || limit >= CACHE_EVICT_MAX_ROWS
+    if complete && freed < need_bytes && rowids.len() < CACHE_EVICT_MAX_ROWS && !group_rids.is_empty() {
+        flush_evict_group(mut group_rids, mut group_sizes, need_bytes, mut rowids, mut freed)
+    }
+    (move rowids, freed, seen_bytes)
+}
+
+priv fn cache_next_evict_limit(cur_limit: u64, row_count: u64, seen_bytes: u64, need_bytes: u64) -> u64 {
+    let avg = if row_count > 0u64 && seen_bytes >= row_count { seen_bytes / row_count } else { 1u64 }
+    let est = (need_bytes / avg) + 32u64
+    let grown = if cur_limit * 4u64 > est { cur_limit * 4u64 } else { est }
+    if grown > CACHE_EVICT_MAX_ROWS { CACHE_EVICT_MAX_ROWS } else { grown }
+}
+
+priv fn cache_plan_evict_rowids(mut db: bsqlite.Database, need_bytes: u64) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let limit: u64 = 16u64
+    loop {
+        let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(limit.to_i64())]
+        let rs = db.query_params(
+            "SELECT rowid, created_ms, size_bytes FROM response_cache ORDER BY created_ms ASC LIMIT ?1",
+            params.view_of(),
+        )?
+        let n = rs.rows.len()
+        let (rowids, freed, seen_bytes) = cache_collect_evict_batch(rs.rows.view_of(), limit, need_bytes)
+        if freed >= need_bytes || rowids.len() >= CACHE_EVICT_MAX_ROWS || n < limit || limit >= CACHE_EVICT_MAX_ROWS {
+            return move rowids
+        }
+        limit = cache_next_evict_limit(limit, n, seen_bytes, need_bytes)
+    }
+}
+
+priv fn cache_delete_rowids(mut db: bsqlite.Database, rowids: [i64]) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if rowids.is_empty() { return 0u64 }
+    let st = db.prepare("DELETE FROM response_cache WHERE rowid = ?1")?
+    let removed: u64 = 0u64
+    let del_res = try {
+        for rid in rowids {
+            st.reset(mut db)?
+            st.bind(1u32, bloodkit.sqlite.sql_int(rid))?
+            while st.step(mut db)? is .Row { () }
+            removed += 1u64
+        }
+    }
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    if del_res is .Err(e) { fail e }
+    removed
+}
+
+priv fn cache_evict_expired_in_tx(mut db: bsqlite.Database, now_ms: i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(now_ms)]
+    let rs = db.query_params("SELECT rowid FROM response_cache WHERE expires_ms <= ?1", params.view_of())?
+    if rs.rows.is_empty() { return 0u64 }
+    let rowids = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        rowids.push(bloodkit.sqlite.row_i64(row, 0u64))
+    }
+    cache_delete_rowids(mut db, rowids.view_of())?
+}
+
+priv fn cache_enforce_cap_in_tx(mut db: bsqlite.Database, max_bytes: u64, now_ms: i64) -> (u64, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let total = cache_meta_bytes(mut db)?
+    if total <= max_bytes { return (0u64, total) }
+    let evicted = cache_evict_expired_in_tx(mut db, now_ms)?
+    if evicted > 0u64 {
+        total = cache_meta_bytes(mut db)?
+    }
+    if total > max_bytes {
+        let rowids = cache_plan_evict_rowids(mut db, total - max_bytes)?
+        evicted += cache_delete_rowids(mut db, rowids.view_of())?
+        total = cache_meta_bytes(mut db)?
+    }
+    (evicted, total)
+}
+
+priv fn cache_store_tx_body(
+    mut db: bsqlite.Database,
+    max_bytes: u64,
+    key: str,
+    model: str,
+    body_json: str,
+    size: u64,
+    ttl: i64,
+    now_ms: i64,
+) -> (u64, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = cache_delete_by_key(mut db, key)?
+    let ins_params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(key),
+        bloodkit.sqlite.sql_text(model),
+        bloodkit.sqlite.sql_text(body_json),
+        bloodkit.sqlite.sql_int(size.to_i64()),
+        bloodkit.sqlite.sql_int(now_ms),
+        bloodkit.sqlite.sql_int(now_ms + ttl),
+    ]
+    let _ = db.exec_params(CACHE_INSERT_SQL, ins_params.view_of())?
+    cache_enforce_cap_in_tx(mut db, max_bytes, now_ms)?
+}
+
+/// Stores `body_json` under `key` with `ttl_ms`. Returns false (and stores
+/// nothing) when the entry exceeds `max_entry_bytes` or the write fails.
+pub fn ResponseCache.store_raw(
+    mut c: ResponseCache,
+    key: str,
+    model: str,
+    body_json: str,
+    ttl_ms: i64,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let size = body_json.len() + key.len() + model.len()
+    if now_ms < 0i64 || now_ms > 9223372036249975807i64 || size > c.config.max_entry_bytes || size > c.config.max_bytes {
+        c.stats.store_skips += 1u64
+        return false
+    }
+    let ttl = std.num.clamp(ttl_ms, CACHE_MIN_TTL_MS, CACHE_MAX_TTL_MS)
+    if (try cache_begin_immediate(mut c.db, mut c.busy)) is .Err(_) {
+        c.stats.errors += 1u64
+        return false
+    }
+    let tx_res = try {
+        let out = cache_store_tx_body(mut c.db, c.config.max_bytes, key, model, body_json, size, ttl, now_ms)?
+        let _ = c.db.exec("COMMIT")?
+        out
+    }
+    match tx_res {
+        .Ok((evicted, total)) => {
+            c.busy.transactions += 1u64
+            c.stats.stores += 1u64
+            c.stats.evictions += evicted
+            c.stats.bytes = total
+            true
+        }
+        .Err(_) => {
+            let _rb = try c.db.exec("ROLLBACK")
+            c.busy.rollbacks += 1u64
+            c.stats.errors += 1u64
+            false
+        }
+    }
+}
+
+/// Number of rows currently stored (diagnostics and tests).
+pub fn ResponseCache.entry_count(mut c: ResponseCache) -> u64 needs { std.sys.Fs } {
+    let rs = match try c.db.query("SELECT COUNT(*) FROM response_cache") {
+        .Ok(r) => r
+        .Err(_) => return 0u64
+    }
+    if rs.rows.is_empty() { 0u64 } else { cache_nonneg(bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64)) }
+}
+
+// ---------------------------------------------------------------------------
+// Middleware + cached completion
+// ---------------------------------------------------------------------------
+
+priv fn cacheable_response(resp: openvein.core.CompletionResponse) -> bool {
+    match resp.finish_reason {
+        .Error | .ContentFilter => return false
+        _ => ()
+    }
+    if resp.content.is_empty() || !resp.tool_calls.is_empty() { return false }
+    if redact_text(resp.model) != resp.model { return false }
+    redact_text(resp.content) == resp.content && redact_text(resp.reasoning) == resp.reasoning
+}
+
+/// Exact-cache wrapper around `Router.complete_with_mock`: BYPASS (temperature > 0
+/// unless forced, or explicit bypass), HIT (replayed without dispatch,
+/// cost 0) or MISS (dispatched, then stored when the response is cacheable).
+pub fn ResponseCache.complete_with_mock(
+    mut c: ResponseCache,
+    mut r: Router,
+    req: openvein.core.CompletionRequest,
+    scope: CacheScope,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> CachedCompletion
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+
+    if cache_bypass_reason(req, scope) is .Some(_) || router_has_chain(r) || openvein.core.validate_request_params(req) is .Err(_) {
+        c.stats.bypasses += 1u64
+        return CachedCompletion { result: Router.complete_with_mock(mut r, req, on_chunk, mock_fn), status: .Bypass, key: "" }
+    }
+    let key = cache_key(req, scope.scope_id, router_cache_fingerprint(r))
+    let now = cache_wall_ms()
+    if ResponseCache.lookup_raw(mut c, key, now) is .Some(raw) {
+        if decode_cached_response(raw) is .Some(resp) && cacheable_response(resp) {
+            c.stats.hits += 1u64
+            if req.stream { let _ = replay_response_chunks(resp, 0u64, on_chunk) }
+            return CachedCompletion { result: .Ok(resp), status: .Hit, key: key }
+        }
+        c.stats.errors += 1u64
+    }
+    c.stats.misses += 1u64
+    let res = Router.complete_with_mock(mut r, req, on_chunk, mock_fn)
+    if res is .Ok(resp) {
+        if cacheable_response(resp) {
+            let _ = ResponseCache.store_raw(mut c, key, resp.model, encode_cached_response(resp), cache_effective_ttl(c.config, scope), now)
+        } else {
+            c.stats.store_skips += 1u64
+        }
+    }
+    CachedCompletion { result: res, status: .Miss, key: key }
+}

@@ -1,0 +1,10 @@
+namespace openvein.cli_lite
+
+/// Standalone lightweight zero-key/local CLI entry point (no SQLite or TOML call edges).
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let (code, output) = openvein.cli.run_cli_lite(args.view_of())
+        openvein.cli.emit_cli_reply(code, output)
+    }
+}

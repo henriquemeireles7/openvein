@@ -1,0 +1,89 @@
+namespace openvein.cli
+
+/// Commands in the order `openvein --help` lists them; aliases (`ps`, `usage`) share a block.
+const HELP_ORDER: str = "guard serve keys config experiments doctor complete agent mcp models eval redteam trace batch bench session tool context rerank route version help"
+
+const SHARED_FLAGS: str = "  Shared   [--system <text>] [--keep-alive <duration>] [--vault <file> --key-label <label>] [--trace-db <db> [--trace-payload]]\n"
+
+/// Usage block for one subcommand, or empty when `cmd` is not a command.
+priv fn command_help(cmd: str) -> str {
+    match cmd {
+        "guard" => "  guard    --prompt <text> [--iters N]      Check default rules without echoing the text\n"
+        "serve" => "  serve    [--provider mock|<local>|<cloud>] [--model m] [--base-url url] [--host h] [--port 14100]\n           [--cache-db path] [--keys-db path] [--config file --experiments-db path] [--vault f --key-label l]\n"
+        "keys" | "usage" => "  keys     create|list|revoke --db path [--id ID] [--label l] [--models m] [--budget-micros N] [--window w] [--rpm N] [--tpm N] [--max-parallel N]\n  keys     usage --db path  /  check --provider <cloud> --vault <file> --key-label <label> (OPENVEIN_VAULT_PASSPHRASE)\n"
+        "config" => "  config   validate [path]\n"
+        "experiments" => "  experiments report --function name [--db path] [--json]\n"
+        "doctor" => "  doctor   [--json]                         Print JSON diagnostics (packages, prices, prompt, RSS)\n"
+        "complete" => "  complete --prompt <text>                  Use - to read the prompt from stdin\n           [--provider mock|ollama|llamacpp|lmstudio|mlx|sglang|openai|anthropic|gemini|openrouter|deepseek] [--model <m>] [--base-url <url>] [--json] [--stream]\n           [--schema <json-schema>] [--max-validation-retries 0..3]\n${SHARED_FLAGS}"
+        "agent" => "  agent    --workspace <dir> --prompt <text> [--mode readonly|readwrite|exec] [--max-steps N]\n           Supports complete flags, including --stream (JSON lines), --schema and --prompt -\n  agent    --workspace <absolute-dir> --checkpoint-db <path> [--run-id ID] [--require-approval tool] [--resume ID --approve id|--deny id]\n${SHARED_FLAGS}"
+        "mcp" => "  mcp      --name <server> --allow </absolute/program> [--arg value]... [--tool mcp.server.name --args JSON] [--timeout-ms N]\n"
+        "models" | "ps" => "  models | ps [--provider ollama|llamacpp|bloodcpp|lmstudio|mlx|sglang] [--base-url <url>] [--json]\n"
+        "eval" => "  eval     --config FILE [--min-pass-rate N] [--max-cost-micros N] [--json]\n"
+        "redteam" => "  redteam  --workspace DIR [--json]\n"
+        "trace" => "  trace    list|show <id>|export --trace <id> --out <new.jsonl> [--db <db>]  (record with complete|agent --trace-db <db>)\n"
+        "batch" => "  batch    [--count N] [--concurrency N]    Run local shared-prefix KV-cache batch burst ($0)\n           [--system <text>] [--prompt <text>]... [--provider mock|llamacpp|ollama|lmstudio|mlx|sglang]\n           [--backend llamacpp|bloodcpp|vllm|ollama|lmstudio|mlx|sglang|mock] [--model <m>] [--base-url <url>]\n           [--lane <name>] [--node <id>] [--warmup auto|first|prime|none] [--json]\n           [--schedule continuous|wave] [--node-url <url>]... [--max-slots N] [--allow-lan]\n           [--allow-host <ip[:port]>]... [--bearer-env VAR] [--grammar <gbnf>] [--choice <s>]...\n"
+        "bench" => "  bench    [--iters N]                      Run zero-spend microbenchmarks (default 200, 1..=5000)\n"
+        "session" => "  session  tree <path>                      Show branches from agent --session <path> [--resume N|--fork N]\n"
+        "tool" => "  tool     <name> --workspace <dir> [--args <json>] [--mode m] [--bench N]  Run one sandboxed tool\n"
+        "context" => "  context  --workspace <dir>                Print bounded, sanitized AGENTS.md/OPENVEIN.md context\n"
+        "rerank" => "  rerank   --query <q> --doc <d>... [--provider mock|llamacpp|cohere|jina] [--model m] [--top-n N] [--json]\n"
+        "route" => "  route    --target p:m... [--model m:floor|:nitro|:fast|:local] [--catalog f.json] [--zdr] [--max-input N] [--run]\n"
+        "version" => "  version                                   Print openvein version\n"
+        "help" => "  help [command] | <command> --help | -h   Show all usage, or one command's\n"
+        _ => ""
+    }
+}
+
+priv fn usage_text() -> str {
+    let out = "openvein ${openvein.core.version()} (Blood ${CLI_TOOLCHAIN}) — Pure-Blood LLM Router & Pi Agent Harness\n\n"
+    out.push("USAGE:\n  openvein <command> [options]\n  openvein <command> --help\n\nCOMMANDS:\n")
+    for name in HELP_ORDER.split(" ") {
+        out.push(command_help(name))
+    }
+    without_final_newline(out)
+}
+
+priv fn without_final_newline(s: str) -> str {
+    if s.ends_with("\n") { s[0u64..s.len() - 1u64].clone() } else { s.clone() }
+}
+
+priv fn usage_block(block: str) -> (i32, str) {
+    (0i32, "usage:\n${without_final_newline(block)}")
+}
+
+priv fn is_help_flag(a: str) -> bool {
+    a == "--help" || a == "-h"
+}
+
+/// Which command's usage the arguments ask for: `<cmd> --help`, `keys <op> --help`, `help <cmd>`.
+priv fn help_target(args: [str]) -> Option<str> {
+    if args.len < 2u64 { return .None }
+    let cmd = args[0u64]
+    if cmd == "help" || is_help_flag(cmd) {
+        return .Some(if is_help_flag(args[1u64]) { "help" } else { args[1u64].clone() })
+    }
+    let asks = is_help_flag(args[1u64]) || (cmd == "keys" && args.len > 2u64 && is_help_flag(args[2u64]))
+    if asks { .Some(cmd.clone()) } else { .None }
+}
+
+/// `<cmd> --help`, `keys <op> --help` and `help <cmd>` print that command's block (exit 0).
+priv fn help_reply(args: [str]) -> Option<(i32, str)> {
+    let .Some(name) = help_target(args) else { return .None }
+    let block = command_help(name)
+    if block.is_empty() { return .Some(cli_err(2i32, "unknown_command", "unknown command '${name}'. Run 'openvein --help' for usage.")) }
+    .Some(usage_block(block))
+}
+
+/// A command that rejected its arguments (exit 2) prints its usage when `--help`/`-h` was among them;
+/// otherwise its JSON error carries a `usage` field so the caller can fix the call without a second run.
+priv fn help_on_bad_args(args: [str], move reply: (i32, str)) -> (i32, str) {
+    if reply.0 != 2i32 || args.is_empty() { return reply }
+    let block = command_help(args[0u64])
+    if block.is_empty() { return reply }
+    for a in args[1u64..] {
+        if is_help_flag(a) { return usage_block(block) }
+    }
+    let .Ok(err) = try std.json.decode<CliErrorJson>(reply.1) else { return reply }
+    err.usage = without_final_newline(block)
+    (reply.0, std.json.encode(err))
+}

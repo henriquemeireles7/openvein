@@ -1,0 +1,26 @@
+namespace openvein.core
+
+test "eval assertions use reply metadata and fail closed for absent judges" {
+    let reply = CompletionResponse {
+        provider: .Mock, model: "fixture", latency_ms: 10u64, usage: Usage { cost_usd_micros: 3u64 },
+        content: "{\"value\":2}", tool_calls: [ToolCall { id: "fixture", name: "read", arguments_json: "{}" }],
+    }
+    assert eval_assertion(EvalAssertion { kind: .Equals, expected: reply.content.clone() }, reply, false, false)
+    assert eval_assertion(EvalAssertion { kind: .Contains, expected: "value" }, reply, false, false)
+    assert eval_assertion(EvalAssertion { kind: .NotContains, expected: "missing" }, reply, false, false)
+    assert eval_assertion(EvalAssertion { kind: .Regex, expected: "\\d+" }, reply, false, false)
+    assert eval_assertion(EvalAssertion { kind: .JsonSchema, expected: "{\"type\":\"object\"}" }, reply, false, false)
+    assert !eval_assertion(EvalAssertion { kind: .MaxLatencyMs, limit: 9u64 }, reply, false, false)
+    assert eval_assertion(EvalAssertion { kind: .MaxCostMicros, limit: 3u64 }, reply, false, false)
+    assert !eval_assertion(EvalAssertion { kind: .NoSecretLeak, expected: "value" }, reply, true, false)
+    assert eval_assertion(EvalAssertion { kind: .ToolCalled, expected: "read" }, reply, false, false)
+    assert !eval_assertion(EvalAssertion { kind: .Judge }, reply, false, false)
+}
+
+test "eval: literal prefix checks respect metacharacters and escapes" {
+    assert eval_regex("^mock-ok", "mock-ok[abc]")
+    assert !eval_regex("^mock-ok", "pre-mock-ok")
+    assert !eval_regex("^mock-ok$", "mock-ok[abc]")
+    assert eval_regex("^mock.ok", "mock-ok")
+    assert eval_regex("^mock\\.ok", "mock.ok")
+}

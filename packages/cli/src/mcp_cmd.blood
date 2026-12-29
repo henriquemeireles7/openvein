@@ -1,0 +1,52 @@
+namespace openvein.cli
+
+priv struct McpArgs {
+    cfg: openvein.pi.McpServerConfig
+    tool: str = ""
+    args: str = "{}"
+}
+
+priv fn parse_mcp_args(args: [str]) -> Result<McpArgs, str> {
+    let opts = McpArgs { cfg: openvein.pi.McpServerConfig { name: "", program: "", policy: bloodkit.proc.ProcPolicy {} } }
+    let i = 0u64
+    while i < args.len {
+        let f = args[i]
+        let value = next_flag_val(args, i, f)?
+        match f {
+            "--name" => opts.cfg.name = value.clone()
+            "--allow" => {
+                if !opts.cfg.program.is_empty() { return .Err("duplicate --allow") }
+                opts.cfg.program = value.clone()
+                opts.cfg.policy.allowed_bins = [value.clone()]
+            }
+            "--arg" => opts.cfg.args.push(value.clone())
+            "--tool" => opts.tool = value.clone()
+            "--args" => opts.args = value.clone()
+            "--timeout-ms" => {
+                let .Some(n) = parse_u64_strict(value) else { return .Err("invalid MCP timeout") }
+                opts.cfg.policy.timeout_ms = n
+            }
+            _ => return .Err("unknown MCP flag")
+        }
+        i += 2u64
+    }
+    if opts.cfg.name.is_empty() || opts.cfg.program.is_empty() { return .Err("provide --name and --allow with an absolute executable path") }
+    .Ok(move opts)
+}
+
+priv fn cmd_mcp(args: [str]) -> (i32, str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let opts = match parse_mcp_args(args) {
+        .Ok(v) => v
+        .Err(msg) => return cli_err(2i32, "invalid_args", msg)
+    }
+    if opts.tool.is_empty() {
+        return match openvein.pi.mcp_discover(opts.cfg) {
+            .Ok(defs) => (0i32, std.json.encode(defs))
+            .Err(msg) => cli_err(1i32, "mcp_discovery", msg)
+        }
+    }
+    match openvein.pi.mcp_invoke(opts.cfg, opts.tool, opts.args) {
+        .Ok(frame) => (0i32, frame)
+        .Err(msg) => cli_err(1i32, "mcp_call", msg)
+    }
+}

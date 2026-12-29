@@ -1,0 +1,317 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Incremental Streaming Tests: Decoder Splits, Chunked TE, Live TTFT & Cancel
+// ---------------------------------------------------------------------------
+
+test "stream_decoder: incremental splits across OpenAI, Anthropic, Gemini, Ollama and early-stop" {
+    // 1. OpenAI split mid-JSON and mid-CRLF
+    let dec = StreamDecoder.new(.OpenAI)
+    let seen: u64 = 0u64
+    let p1: [u8] = "data: {\"choices\":[{\"delta\":{\"con"
+    let p2: [u8] = "tent\":\"Hel\"}}]}\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: [DO"
+    let p3: [u8] = "NE]\n"
+    assert StreamDecoder.feed_at(mut dec, p1, 10u64, |_| { seen += 1u64; true }) == .Ok(true)
+    assert seen == 0u64
+    assert !dec.has_ttft
+    assert StreamDecoder.feed_at(mut dec, p2, 25u64, |_| { seen += 1u64; true }) == .Ok(true)
+    assert seen == 2u64
+    assert dec.has_ttft && dec.ttft_ms == 25u64
+    assert StreamDecoder.feed_at(mut dec, p3, 80u64, |_| { seen += 1u64; true }) == .Ok(true)
+    assert seen == 3u64
+    assert StreamDecoder.finish_eof(mut dec, 85u64, |_| true) == .Ok(true)
+    let resp = StreamDecoder.into_response(move dec, .OpenAI, "gpt-4o-mini")
+    assert resp.content == "Hello"
+    assert resp.ttft_ms == 25u64
+
+    // 2. Anthropic split across event: and data: lines
+    let adec = StreamDecoder.new(.Anthropic)
+    let a1: [u8] = "event: content_block_del"
+    let a2: [u8] = "ta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"A\"}}\n\n"
+    assert StreamDecoder.feed(mut adec, a1, |_| true) == .Ok(true)
+    assert StreamDecoder.feed(mut adec, a2, |_| true) == .Ok(true)
+    let aresp = StreamDecoder.into_response(move adec, .Anthropic, "claude-sonnet-4")
+    assert aresp.content == "A"
+
+    // 3. Ollama NDJSON with unterminated trailing line flushed on finish_eof
+    let odec = StreamDecoder.new(.Ollama)
+    let o1: [u8] = "{\"message\":{\"content\":\"hi \"},\"done\":false}\n{\"message\":{\"content\":\"there\"},\"done\":true"
+    let o2: [u8] = "}"
+    assert StreamDecoder.feed(mut odec, o1, |_| true) == .Ok(true)
+    assert StreamDecoder.feed(mut odec, o2, |_| true) == .Ok(true)
+    assert StreamDecoder.finish_eof(mut odec, 12u64, |_| true) == .Ok(true)
+    let oresp = StreamDecoder.into_response(move odec, .Ollama, "llama3.2")
+    assert oresp.content == "hi there"
+
+    // 4. Early cancel halts immediately and ignores subsequent feeds
+    let cdec = StreamDecoder.new(.OpenAI)
+    let cseen: u64 = 0u64
+    let batch: [u8] = "data: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"two\"}}]}\n\n"
+    let keep = StreamDecoder.feed_at(mut cdec, batch, 14u64, |_| {
+        cseen += 1u64
+        false
+    })
+    assert keep == .Ok(false)
+    assert cdec.stopped
+    assert cseen == 1u64
+    assert StreamDecoder.feed_at(mut cdec, batch, 99u64, |_| { cseen += 1u64; true }) == .Ok(false)
+    assert cseen == 1u64
+    let cresp = StreamDecoder.into_response(move cdec, .OpenAI, "gpt-4o-mini")
+    assert cresp.content == "one"
+    assert cresp.ttft_ms == 14u64
+}
+
+test "chunked_stream_decoder: 1-byte splits, extensions, HTTP/2 100-continue head and cap enforcement" {
+    let wire: [u8] = "5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    let dec = ChunkedStreamDecoder.new(64u64)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < wire.len {
+        let keep = ChunkedStreamDecoder.feed(mut dec, wire[i..(i + 1u64)], |part| {
+            out.push_bytes(part)
+            true
+        })
+        assert keep == .Ok(true)
+        i += 1u64
+    }
+    assert ChunkedStreamDecoder.is_done(dec)
+    assert std.bytes.Bytes.into_str_lossy(move out) == "hello world"
+
+    // Enforce max_response_bytes cap
+    let capped = ChunkedStreamDecoder.new(4u64)
+    let too_big: [u8] = "5\r\nhello\r\n0\r\n\r\n"
+    assert ChunkedStreamDecoder.feed(mut capped, too_big, |_| true) is .Err(_)
+
+    // Wire state skips 100 Continue and parses HTTP/2 status line (curl -i format)
+    let st = new_stream_wire_state(1024u64, false)
+    let h2: [u8] = "HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200 \r\ncontent-type: text/event-stream\r\n\r\ndata: hi\n"
+    let got = std.bytes.Bytes.new()
+    assert feed_wire_chunk(mut st, h2, 7u64, |b, _, _| { got.push_bytes(b); true }) == .Ok(true)
+    assert st.header_done && st.status == 200u16
+    assert std.bytes.Bytes.into_str_lossy(move got) == "data: hi\n"
+}
+
+priv fn send_raw_bytes(conn: std.os.Fd, s: str) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(conn, std.bytes.of_str(s).view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+test "router_stream: real incremental TTFT before stream finishes and instant early-cancel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Real incremental TTFT: chunk 1 arrives quickly, chunk 2 arrives 240ms later
+        let (l_ttft, p_ttft) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l_ttft)
+        let router_t = Router.new(RouterConfig {
+            targets: [openvein.core.RouteTarget {
+                provider: .LlamaCpp,
+                model: "local-stream",
+                base_url: "http://127.0.0.1:${p_ttft}/v1",
+                max_retries: 0u32,
+                timeout_ms: 5_000i64,
+            }],
+            retry_sleep_enabled: false,
+        })
+        let req_t = openvein.core.CompletionRequest {
+            model: "local-stream",
+            messages: [openvein.core.msg_user("stream")],
+            stream: true,
+        }
+        let t0 = std.sys.Clock.now()
+        let first_cb_ms: i64 = -1i64
+        let res_t = scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(l_ttft)?
+                defer std.sys.Net.close_quiet(move conn)
+                let req_buf = std.bytes.Bytes.with_capacity(512u64)
+                let _ = std.sys.Net.recv_upto(conn, mut req_buf, 512u64)?
+                let _ = send_raw_bytes(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"first \"}}]}\n\n")
+                std.time.sleep(std.time.millis(240i64))
+                let _ = send_raw_bytes(conn, "data: {\"choices\":[{\"delta\":{\"content\":\"second\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+            }
+            let r = Router.complete_stream(mut router_t, req_t, |ch| {
+                if first_cb_ms < 0i64 && !ch.delta_text.is_empty() {
+                    first_cb_ms = elapsed_since_ms(t0).to_i64()
+                }
+                true
+            })
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        let .Ok(resp_t) = res_t else { assert false; return }
+        assert resp_t.content == "first second"
+        assert first_cb_ms >= 0i64 && first_cb_ms < 160i64
+        assert resp_t.ttft_ms < 160u64
+        assert resp_t.latency_ms >= 200u64
+
+        // 2. Instant early-cancel: client returns false on chunk 1; finishes well before 10x60ms stream
+        let (l_can, p_can) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l_can)
+        let router_c = Router.new(RouterConfig {
+            targets: [openvein.core.RouteTarget {
+                provider: .LlamaCpp,
+                model: "local-cancel",
+                base_url: "http://127.0.0.1:${p_can}/v1",
+                max_retries: 0u32,
+                timeout_ms: 5_000i64,
+            }],
+            retry_sleep_enabled: false,
+        })
+        let sent_chunks: u64 = 0u64
+        let c0 = std.sys.Clock.now()
+        let cancel_elapsed_ms: u64 = 0u64
+        let res_c = scope {
+            let srv = fork {
+                let count: u64 = 0u64
+                let conn = std.sys.Net.accept(l_can)?
+                defer std.sys.Net.close_quiet(move conn)
+                let req_buf = std.bytes.Bytes.with_capacity(512u64)
+                let _ = std.sys.Net.recv_upto(conn, mut req_buf, 512u64)?
+                if send_raw_bytes(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n") {
+                    let idx: u64 = 0u64
+                    while idx < 15u64 {
+                        if !send_raw_bytes(conn, "data: {\"choices\":[{\"delta\":{\"content\":\"tok${idx} \"}}]}\n\n") { break }
+                        count += 1u64
+                        std.time.sleep(std.time.millis(60i64))
+                        idx += 1u64
+                    }
+                }
+                count
+            }
+            let r = Router.complete_stream(mut router_c, req_t, |ch| {
+                ch.delta_text.is_empty()
+            })
+            cancel_elapsed_ms = elapsed_since_ms(c0)
+            sent_chunks = std.tasks.Task.join(move srv)?
+            r
+        }
+        let .Ok(resp_c) = res_c else { assert false; return }
+        assert resp_c.content == "tok0 "
+        assert cancel_elapsed_ms < 200u64
+        assert sent_chunks < 5u64
+    }
+}
+
+test "router_stream: chunked TE mid-line split, dropped mid-stream, timeout and non-2xx error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Chunked Transfer-Encoding split mid-SSE line across separate TCP packets
+        let (l_chk, p_chk) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l_chk)
+        let router_k = Router.new(RouterConfig {
+            targets: [openvein.core.RouteTarget {
+                provider: .LlamaCpp,
+                model: "local-chunked",
+                base_url: "http://127.0.0.1:${p_chk}/v1",
+                max_retries: 0u32,
+                timeout_ms: 5_000i64,
+            }],
+            retry_sleep_enabled: false,
+        })
+        let req = openvein.core.CompletionRequest {
+            model: "local-chunked",
+            messages: [openvein.core.msg_user("chunked")],
+            stream: true,
+        }
+        let res_k = scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(l_chk)?
+                defer std.sys.Net.close_quiet(move conn)
+                let req_buf = std.bytes.Bytes.with_capacity(512u64)
+                let _ = std.sys.Net.recv_upto(conn, mut req_buf, 512u64)?
+                let _ = send_raw_bytes(conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                // Split one SSE line across two HTTP chunks: 19 bytes (0x13) + 35 bytes (0x23)
+                let _ = send_raw_bytes(conn, "13\r\ndata: {\"choices\":[{\r\n")
+                std.time.sleep(std.time.millis(15i64))
+                let _ = send_raw_bytes(conn, "23\r\n\"delta\":{\"content\":\"split-ok\"}}]}\n\n\r\n")
+                let _ = send_raw_bytes(conn, "e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n")
+            }
+            let r = Router.complete_stream(mut router_k, req, |_| true)
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        let .Ok(resp_k) = res_k else { assert false; return }
+        assert resp_k.content == "split-ok"
+
+        // 2. Dropped connection mid-SSE JSON -> clean stream_parse_error (no hang/panic)
+        let (l_drop, p_drop) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l_drop)
+        let router_d = Router.new(RouterConfig {
+            targets: [openvein.core.RouteTarget {
+                provider: .LlamaCpp,
+                model: "local-drop",
+                base_url: "http://127.0.0.1:${p_drop}/v1",
+                max_retries: 0u32,
+                timeout_ms: 2_000i64,
+            }],
+            retry_sleep_enabled: false,
+        })
+        let res_d = scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(l_drop)?
+                defer std.sys.Net.close_quiet(move conn)
+                let req_buf = std.bytes.Bytes.with_capacity(512u64)
+                let _ = std.sys.Net.recv_upto(conn, mut req_buf, 512u64)?
+                let _ = send_raw_bytes(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[{\"delta\":")
+            }
+            let r = Router.complete_stream(mut router_d, req, |_| true)
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        assert res_d is .Err(e) && e.code == "stream_parse_error"
+
+        // 3. Mid-stream stall timeout -> clean retryable transport_error
+        let (l_to, p_to) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l_to)
+        let router_to = Router.new(RouterConfig {
+            targets: [openvein.core.RouteTarget {
+                provider: .LlamaCpp,
+                model: "local-stall",
+                base_url: "http://127.0.0.1:${p_to}/v1",
+                max_retries: 0u32,
+                timeout_ms: 150i64,
+            }],
+            retry_sleep_enabled: false,
+        })
+        let res_to = scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(l_to)?
+                defer std.sys.Net.close_quiet(move conn)
+                let req_buf = std.bytes.Bytes.with_capacity(512u64)
+                let _ = std.sys.Net.recv_upto(conn, mut req_buf, 512u64)?
+                let _ = send_raw_bytes(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n")
+                std.time.sleep(std.time.millis(350i64))
+            }
+            let r = Router.complete_stream(mut router_to, req, |_| true)
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        assert res_to is .Err(e) && e.code == "transport_error" && e.retryable
+
+        // 4. Non-2xx streaming error -> parsed cleanly with status & redaction
+        let (l_err, p_err) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l_err)
+        let router_e = Router.new(RouterConfig {
+            targets: [openvein.core.RouteTarget {
+                provider: .LlamaCpp,
+                model: "local-429",
+                base_url: "http://127.0.0.1:${p_err}/v1",
+                max_retries: 0u32,
+                timeout_ms: 2_000i64,
+            }],
+            retry_sleep_enabled: false,
+        })
+        let res_e = scope {
+            let srv = fork {
+                let cfg = bloodkit.http.ServerConfig { bind_host: "127.0.0.1", port: p_err }
+                let _ = bloodkit.http.serve_once(l_err, cfg, |_| {
+                    bloodkit.http.json_response(429u16, "{\"error\":{\"message\":\"rate limited\"}}")
+                })
+            }
+            let r = Router.complete_stream(mut router_e, req, |_| true)
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        assert res_e is .Err(e) && e.status == 429u16 && e.retryable
+    }
+}

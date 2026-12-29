@@ -1,0 +1,442 @@
+namespace openvein.core
+
+// ---------------------------------------------------------------------------
+// Core Pure Types (caps: []) shared across openvein.router, pi, and cli
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ProviderKind {
+    OpenAI,
+    Anthropic,
+    Gemini,
+    OpenRouter,
+    DeepSeek,
+    Ollama,
+    LlamaCpp,
+    Mock,
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FinishReason {
+    Stop,
+    Length,
+    ToolCalls,
+    ContentFilter,
+    Error,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub arguments_json: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ToolDef {
+    pub name: str
+    pub description: str
+    pub parameters_schema_json: str = "{\"type\":\"object\",\"properties\":{}}"
+    pub read_only: bool = false
+    pub requires_approval: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ToolApprovalDecision {
+    pub tool_call_id: str
+    pub approved: bool
+    pub reason: str = ""
+}
+
+/// One multimodal content block. `Message.content` stays the plain-text path;
+/// `Message.parts` (optional) adds blocks after it. `data` is base64 without a `data:` prefix.
+@derive(std.Json, Eq, Show)
+pub enum ContentPart {
+    Text { text: str },
+    ImageUrl { url: str, detail: str },
+    ImageBase64 { media_type: str, data: str },
+    DocumentBase64 { media_type: str, data: str, title: str },
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Message {
+    pub role: Role
+    pub content: str
+    pub name: str = ""
+    pub tool_call_id: str = ""
+    pub tool_calls: Vec<ToolCall> = []
+    pub parts: Vec<ContentPart> = []
+}
+
+/// Tool selection policy. `Auto` is the provider default and is never sent on the wire.
+@derive(Eq, Show)
+pub enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    Named { name: str },
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReasoningEffort {
+    None,
+    Low,
+    Medium,
+    High,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CacheControl {
+    None,
+    Ephemeral,
+}
+
+/// Router-side request tag (middleware, ledger, routing rules). Wire adapters can forward
+/// Anthropic `user_id` and Ollama `keep_alive`; all other keys stay local.
+@derive(std.Json, Eq, Show)
+pub struct MetaEntry {
+    pub key: str
+    pub value: str
+}
+
+@derive(std.Json, Eq, Show)
+pub enum ResponseFormat {
+    Text,
+    JsonObject,
+    JsonSchema { name: str, schema_json: str, strict: bool },
+}
+
+@derive(Eq, Show)
+pub struct CompletionRequest {
+    pub model: str
+    pub messages: Vec<Message>
+    pub tools: Vec<ToolDef> = []
+    pub response_format: ResponseFormat = .Text
+    pub temperature: f64 = 0.2
+    pub max_tokens: u32 = 1024u32
+    pub stream: bool = false
+    pub session_id: str = ""
+    pub user_tag: str = ""
+    pub stop: Vec<str> = []
+    pub top_p: Option<f64> = .None
+    pub seed: Option<i64> = .None
+    pub tool_choice: ToolChoice = .Auto
+    pub reasoning_effort: ReasoningEffort = .None
+    pub cache_control: CacheControl = .None
+    pub metadata: Vec<MetaEntry> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Usage {
+    pub input_tokens: u64 = 0u64
+    pub output_tokens: u64 = 0u64
+    pub cached_tokens: u64 = 0u64
+    pub cost_usd_micros: u64 = 0u64
+    pub cache_write_tokens: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct StreamChunk {
+    pub delta_text: str = ""
+    pub reasoning_delta: str = ""
+    pub tool_calls: Vec<ToolCall> = []
+    pub finish_reason: Option<FinishReason> = .None
+    pub usage: Option<Usage> = .None
+    pub done: bool = false
+}
+
+@derive(Eq, Show)
+pub struct CompletionResponse {
+    pub provider: ProviderKind
+    pub model: str
+    pub content: str = ""
+    pub reasoning: str = ""
+    pub tool_calls: Vec<ToolCall> = []
+    pub finish_reason: FinishReason = .Stop
+    pub usage: Usage = Usage {}
+    pub latency_ms: u64 = 0u64
+    pub ttft_ms: u64 = 0u64
+    pub fallback_used: bool = false
+    pub attempts: u32 = 1u32
+    pub raw_status: u16 = 200u16
+    /// Edits the bounded JSON repair pass applied before the reply validated (empty when it was clean).
+    pub structured_repairs: Vec<Coercion> = []
+}
+
+@derive(Eq, Show)
+pub struct KeyLabel {
+    pub label: str
+    pub weight: u64 = 1u64
+}
+
+@derive(Eq, Show)
+pub struct RouteTarget {
+    pub api_key_pool: Vec<KeyLabel> = []
+    pub provider: ProviderKind
+    pub model: str
+    pub base_url: str = ""
+    pub vault_key_label: str = ""
+    pub api_key_inline: str = ""
+    pub timeout_ms: i64 = 15_000i64
+    pub stream_idle_timeout_ms: i64 = 0i64
+    pub max_retries: u32 = 2u32
+    pub extra_referer: str = ""
+    pub extra_title: str = ""
+    pub keep_alive: str = ""
+}
+
+@derive(Eq, Show)
+pub struct RouterError {
+    pub retry_after_ms: u64 = 0u64
+    pub code: str
+    pub message: str
+    pub provider: ProviderKind = .Mock
+    pub status: u16 = 0u16
+    pub retryable: bool = false
+    /// Includes completed validation attempts even when all corrections fail.
+    pub usage: Usage = Usage {}
+}
+
+@derive(Eq, Show)
+pub struct ModelPrice {
+    pub provider: ProviderKind
+    pub model_prefix: str
+    pub input_per_1m_micros: u64
+    pub output_per_1m_micros: u64
+    pub cached_per_1m_micros: u64 = 0u64
+}
+
+pub fn provider_name(p: ProviderKind) -> str {
+    match p {
+        .OpenAI => "openai"
+        .Anthropic => "anthropic"
+        .Gemini => "gemini"
+        .OpenRouter => "openrouter"
+        .DeepSeek => "deepseek"
+        .Ollama => "ollama"
+        .LlamaCpp => "llamacpp"
+        .Mock => "mock"
+    }
+}
+
+pub fn parse_provider_kind(name: str) -> Option<ProviderKind> {
+    let low = std.text.ascii_lower_str(name.trim())
+    match low {
+        "openai" => .Some(.OpenAI)
+        "anthropic" | "claude" => .Some(.Anthropic)
+        "gemini" | "google" => .Some(.Gemini)
+        "openrouter" => .Some(.OpenRouter)
+        "deepseek" => .Some(.DeepSeek)
+        "ollama" => .Some(.Ollama)
+        "llamacpp" | "llama.cpp" | "llama-cpp" => .Some(.LlamaCpp)
+        "mock" | "offline" => .Some(.Mock)
+        _ => .None
+    }
+}
+
+pub fn role_name(r: Role) -> str {
+    match r {
+        .System => "system"
+        .User => "user"
+        .Assistant => "assistant"
+        .Tool => "tool"
+    }
+}
+
+pub fn finish_reason_name(r: FinishReason) -> str {
+    match r {
+        .Stop => "stop"
+        .Length => "length"
+        .ToolCalls => "tool_calls"
+        .ContentFilter => "content_filter"
+        .Error => "error"
+    }
+}
+
+pub fn is_local_provider(p: ProviderKind) -> bool {
+    match p {
+        .Ollama | .LlamaCpp | .Mock => true
+        _ => false
+    }
+}
+
+pub fn default_base_url(p: ProviderKind) -> str {
+    match p {
+        .OpenAI => "https://api.openai.com/v1"
+        .Anthropic => "https://api.anthropic.com/v1"
+        .Gemini => "https://generativelanguage.googleapis.com/v1beta"
+        .OpenRouter => "https://openrouter.ai/api/v1"
+        .DeepSeek => "https://api.deepseek.com/v1"
+        .Ollama => "http://127.0.0.1:11434"
+        .LlamaCpp => "http://127.0.0.1:8080/v1"
+        .Mock => "mock://local"
+    }
+}
+
+pub fn msg_system(content: str) -> Message {
+    Message { role: .System, content: content.clone() }
+}
+
+pub fn msg_user(content: str) -> Message {
+    Message { role: .User, content: content.clone() }
+}
+
+pub fn msg_assistant(content: str) -> Message {
+    Message { role: .Assistant, content: content.clone() }
+}
+
+pub fn msg_assistant_tools(content: str, tool_calls: Vec<ToolCall>) -> Message {
+    Message { role: .Assistant, content: content.clone(), tool_calls: tool_calls.clone() }
+}
+
+pub fn msg_tool(tool_call_id: str, name: str, content: str) -> Message {
+    Message { role: .Tool, content: content.clone(), name: name.clone(), tool_call_id: tool_call_id.clone() }
+}
+
+/// User message with optional leading text plus multimodal `parts`.
+pub fn msg_user_parts(text: str, parts: Vec<ContentPart>) -> Message {
+    Message { role: .User, content: text.clone(), parts: parts.clone() }
+}
+
+pub fn reasoning_effort_name(e: ReasoningEffort) -> str {
+    match e {
+        .None => "none"
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+    }
+}
+
+/// Thinking-token budget for providers that take a budget (Anthropic, Gemini).
+pub fn reasoning_budget_tokens(e: ReasoningEffort) -> u32 {
+    match e {
+        .None => 0u32
+        .Low => 1024u32
+        .Medium => 4096u32
+        .High => 16384u32
+    }
+}
+
+/// Returns the metadata value for `key`, or "" when absent.
+pub fn meta_value(entries: [MetaEntry], key: str) -> str {
+    for e in entries {
+        if e.key == key { return e.value.clone() }
+    }
+    ""
+}
+
+priv const MODEL_SPEC_MAX_BYTES: u64 = 256u64
+
+priv fn spec_has_ctl_or_space(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if b <= 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+/// Parses `"provider:model"` (e.g. `"anthropic:claude-sonnet-4"`). The split is at the
+/// first `:`, so `"ollama:llama3.2:latest"` keeps `llama3.2:latest` as the model.
+pub fn parse_model_spec(spec: str) -> Result<(ProviderKind, str), str> {
+    let s = spec.trim()
+    if s.is_empty() { return .Err("model spec is empty") }
+    if s.len() > MODEL_SPEC_MAX_BYTES { return .Err("model spec exceeds 256 bytes") }
+    if spec_has_ctl_or_space(s) { return .Err("model spec contains whitespace or control bytes") }
+    let colon_opt: Option<u64> = try { .Some(s.find(":")?) } catch { std.NotFound { .. } => .None }
+    let .Some(colon) = colon_opt else { return .Err("model spec must be provider:model") }
+    let prov_raw = s[0u64..colon].clone()
+    let model = s[(colon + 1u64)..s.len()].clone()
+    let .Some(kind) = parse_provider_kind(prov_raw) else {
+        return .Err("unknown provider '${prov_raw}' in model spec")
+    }
+    if model.is_empty() { return .Err("model spec has empty model after provider") }
+    .Ok((kind, model))
+}
+
+pub fn make_router_err(
+    code: str,
+    message: str,
+    provider: ProviderKind,
+    status: u16,
+    retryable: bool,
+) -> RouterError {
+    RouterError {
+        code: code.clone(),
+        message: message.clone(),
+        provider: provider,
+        status: status,
+        retryable: retryable,
+    }
+}
+
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 408u16 || status == 409u16 || status == 429u16 || (status >= 500u16 && status <= 599u16)
+}
+
+/// Deterministic fast token estimator (~4 UTF-8 bytes per token + framing overhead).
+pub fn estimate_tokens(text: str) -> u64 {
+    let n = text.len()
+    if n == 0u64 { return 0u64 }
+    (n + 3u64) / 4u64
+}
+
+/// Estimates token footprint for a slice of tool calls.
+pub fn estimate_tool_calls_tokens(tcs: [ToolCall]) -> u64 {
+    let total: u64 = 0u64
+    for tc in tcs {
+        total += 6u64 + estimate_tokens(tc.name) + estimate_tokens(tc.arguments_json)
+    }
+    total
+}
+
+/// Estimates total token footprint for a slice of chat messages.
+pub fn estimate_messages_tokens(msgs: [Message]) -> u64 {
+    let total: u64 = 0u64
+    for m in msgs {
+        total += 4u64 + estimate_tokens(m.content) + estimate_tokens(m.name)
+        total += estimate_tool_calls_tokens(m.tool_calls.view_of())
+        if !m.parts.is_empty() { total += estimate_parts_tokens(m.parts.view_of()) }
+    }
+    total
+}
+
+priv const IMAGE_PART_TOKENS: u64 = 765u64
+priv const DOCUMENT_MIN_TOKENS: u64 = 256u64
+
+/// Fixed ~765 tokens per image (one high-detail tile set); documents scale with payload size.
+pub fn estimate_parts_tokens(parts: [ContentPart]) -> u64 {
+    let total: u64 = 0u64
+    for p in parts {
+        total += match p {
+            .Text { text } => estimate_tokens(text)
+            .ImageUrl { url: _, detail: _ } => IMAGE_PART_TOKENS
+            .ImageBase64 { media_type: _, data: _ } => IMAGE_PART_TOKENS
+            .DocumentBase64 { media_type: _, data, title: _ } => {
+                let est = data.len() / 8u64
+                if est < DOCUMENT_MIN_TOKENS { DOCUMENT_MIN_TOKENS } else { est }
+            }
+        }
+    }
+    total
+}
+
+/// Computes cost in USD micro-dollars (1 USD = 1_000_000 micros) for given usage and price.
+pub fn compute_cost_micros(usage: Usage, price: ModelPrice) -> u64 {
+    let billable_in = if usage.input_tokens > usage.cached_tokens {
+        usage.input_tokens - usage.cached_tokens
+    } else {
+        0u64
+    }
+    let in_cost = per_million_cost(billable_in, price.input_per_1m_micros)
+    let cached_cost = per_million_cost(usage.cached_tokens, price.cached_per_1m_micros)
+    let out_cost = per_million_cost(usage.output_tokens, price.output_per_1m_micros)
+    std.u64.saturating_add(std.u64.saturating_add(in_cost, cached_cost), out_cost)
+}

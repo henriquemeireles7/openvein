@@ -1,0 +1,163 @@
+namespace openvein.core
+
+pub struct NamedTarget {
+    pub name: str
+    pub target: RouteTarget
+}
+
+pub struct WeightedVariant {
+    pub name: str
+    pub target: str
+    pub weight: u64
+}
+
+pub struct FunctionConfig {
+    pub name: str
+    pub variants: Vec<WeightedVariant> = []
+    pub total: u64 = 0u64
+}
+
+pub struct OpenVeinConfig {
+    pub providers: Vec<NamedTarget> = []
+    pub routes: Vec<NamedTarget> = []
+    pub functions: Vec<FunctionConfig> = []
+    pub cache_ttl_s: i64 = 0i64
+    pub max_input_bytes: i64 = 1048576i64
+    pub local_only: bool = false
+}
+
+priv fn cfg_credential(s: str) -> bool {
+    s.starts_with("ovk_") || s.starts_with("sk-") || s.starts_with("AIza") || s.starts_with("gsk_")
+}
+
+priv fn cfg_name(s: str) -> bool {
+    if cfg_credential(s) { return false }
+    if s.is_empty() || s.len() > 96u64 { return false }
+    let raw: [u8] = s
+    for b in raw {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { continue }
+        if b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn cfg_table(v: toml.Value, allowed: str) -> Result<Vec<toml.Entry>,str> {
+    let .Table { entries: entries } = v else { return .Err("expected table") }
+    if entries.len() > 128u64 { return .Err("table too large") }
+    for e in entries {
+        if !cfg_name(e.key) { return .Err("invalid config name") }
+        if !allowed.is_empty() && !allowed.contains(",${e.key},") { return .Err("unknown field or inline secret") }
+    }
+    .Ok(entries.clone())
+}
+
+priv fn cfg_local_url(url: str) -> bool {
+    if url.is_empty() { return true }
+    if !url.starts_with("http://127.0.0.1:") && !url.starts_with("http://localhost:") { return false }
+    let port: [u8] = url[17u64..]
+    if port.len == 0u64 || port.len > 5u64 { return false }
+    let n = 0u64
+    for b in port {
+        if b < '0' || b > '9' { return false }
+        n = n * 10u64 + (b - '0').to_u64()
+    }
+    n > 0u64 && n <= 65535u64
+}
+
+priv fn cfg_provider(v: toml.Value) -> Result<RouteTarget,str> {
+    let fields = cfg_table(v,",kind,model,base_url,vault_key_label,")?
+    for e in fields {
+        if !(e.value is .Str { .. }) { return .Err("expected string") }
+    }
+    let .Some(kind) = parse_provider_kind(v.get_str("kind") ?? "") else { return .Err("unknown provider") }
+    let model = v.get_str("model") ?? ""
+    let url = v.get_str("base_url") ?? ""
+    if !cfg_local_url(url) { return .Err("custom URLs must use loopback and a port") }
+    let vault = v.get_str("vault_key_label") ?? ""
+    if model.trim().is_empty() || model.len() > 256u64 || cfg_credential(model) || rc_has_ctl(model) { return .Err("expected model") }
+    if !vault.is_empty() && !cfg_name(vault) { return .Err("invalid vault label") }
+    if !is_local_provider(kind) && (vault.is_empty() || !url.is_empty()) { return .Err("cloud requires vault_key_label and default URL") }
+    .Ok(RouteTarget { provider:kind, model:model, base_url:url, vault_key_label:vault, max_retries:0u32 })
+}
+
+pub fn config_target(c: OpenVeinConfig, name: str) -> Option<RouteTarget> {
+    for p in c.providers { if p.name == name { return .Some(p.target.clone()) } }
+    for p in c.routes { if p.name == name { return .Some(p.target.clone()) } }
+    .None
+}
+
+priv fn cfg_function(c: OpenVeinConfig, name: str, table: toml.Value) -> Result<FunctionConfig,str> {
+    let _ = cfg_table(table,",variants,")?
+    let .Some(list) = table.get_table("variants") else { return .Err("missing variants") }
+    let f = FunctionConfig { name:name.clone() }
+    let variants = cfg_table(list,"")?
+    for v in variants {
+        let _ = cfg_table(v.value,",target,weight,")?
+        let target = v.value.get_str("target") ?? ""
+        if config_target(c,target) is .None { return .Err("unknown variant target") }
+        let w = v.value.get_int("weight") ?? -1i64
+        if w < 0i64 || w > 1000000i64 { return .Err("invalid weight") }
+        f.variants.push(WeightedVariant { name:v.key.clone(), target:target, weight:w.to_u64() })
+        f.total += w.to_u64()
+    }
+    if f.total == 0u64 { return .Err("no positive weight") }
+    .Ok(move f)
+}
+
+priv fn cfg_options(mut c: OpenVeinConfig, doc: toml.Value) -> Result<bool,str> {
+    if doc.get("cache") is .Some(v) {
+        let _ = cfg_table(v,",ttl_s,")?
+        let ttl = v.get_int("ttl_s") ?? -1i64
+        if ttl < 0i64 || ttl > 604800i64 { return .Err("invalid cache TTL") }
+        c.cache_ttl_s = ttl
+    }
+    if doc.get("guardrails") is .Some(g) {
+        let _ = cfg_table(g,",local_only,max_input_bytes,")?
+        if g.get("local_only") is .Some(_) {
+            let .Some(local) = g.get_bool("local_only") else { return .Err("expected boolean") }
+            c.local_only = local
+        }
+        if g.get("max_input_bytes") is .Some(_) {
+            let n = g.get_int("max_input_bytes") ?? 0i64
+            if n < 1i64 || n > 1048576i64 { return .Err("invalid input bound") }
+            c.max_input_bytes = n
+        }
+    }
+    .Ok(true)
+}
+
+priv fn cfg_routes(mut c: OpenVeinConfig, routes: toml.Value) -> Result<bool,str> {
+    let entries = cfg_table(routes,"")?
+    for e in entries {
+        let _ = cfg_table(e.value,",target,")?
+        if config_target(c,e.key) is .Some(_) { return .Err("duplicate target") }
+        let .Some(t) = config_target(c,e.value.get_str("target") ?? "") else { return .Err("unknown route target") }
+        c.routes.push(NamedTarget {name:e.key.clone(),target:t})
+    }
+    .Ok(true)
+}
+
+pub fn parse_openvein_config(text: str) -> Result<OpenVeinConfig,str> {
+    if text.len() > 262144u64 { return .Err("configuration too large") }
+    let .Ok(doc) = try toml.parse(text) else { return .Err("invalid TOML") }
+    let _ = cfg_table(doc,",providers,routes,functions,guardrails,cache,")?
+    let .Some(p) = doc.get_table("providers") else { return .Err("providers required") }
+    let c = OpenVeinConfig {}
+    let _ = cfg_options(mut c,doc)?
+    let providers = cfg_table(p,"")?
+    for e in providers {
+        let t = cfg_provider(e.value)?
+        if c.local_only && !is_local_provider(t.provider) { return .Err("local providers only") }
+        c.providers.push(NamedTarget {name:e.key.clone(),target:t})
+    }
+    if c.providers.is_empty() { return .Err("empty providers") }
+    if doc.get("routes") is .Some(routes) { let _ = cfg_routes(mut c,routes)? }
+    if doc.get("functions") is .Some(funcs) {
+        let entries = cfg_table(funcs,"")?
+        for e in entries {
+            let f = cfg_function(c,e.key,e.value)?
+            c.functions.push(move f)
+        }
+    }
+    .Ok(move c)
+}

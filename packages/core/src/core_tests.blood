@@ -1,0 +1,141 @@
+namespace openvein.core
+
+test "bootstrap package_name and version" {
+    assert package_name() == "openvein.core"
+    assert version() == "0.1.0"
+}
+
+test "provider parsing, local classification, and defaults" {
+    assert parse_provider_kind("OpenAI") == .Some(.OpenAI)
+    assert parse_provider_kind("claude") == .Some(.Anthropic)
+    assert parse_provider_kind("gemini") == .Some(.Gemini)
+    assert parse_provider_kind("openrouter") == .Some(.OpenRouter)
+    assert parse_provider_kind("deepseek") == .Some(.DeepSeek)
+    assert parse_provider_kind("ollama") == .Some(.Ollama)
+    assert parse_provider_kind("llama.cpp") == .Some(.LlamaCpp)
+    assert parse_provider_kind("mock") == .Some(.Mock)
+    assert parse_provider_kind("unknown") == .None
+
+    assert is_local_provider(.Ollama)
+    assert is_local_provider(.LlamaCpp)
+    assert is_local_provider(.Mock)
+    assert !is_local_provider(.OpenAI)
+    assert !is_local_provider(.Anthropic)
+    assert default_base_url(.Ollama) == "http://127.0.0.1:11434"
+}
+
+test "token estimation and cost metering math" {
+    assert estimate_tokens("") == 0u64
+    assert estimate_tokens("hello world!") == 3u64
+    let msgs: Vec<Message> = [msg_system("be concise"), msg_user("say hi")]
+    assert estimate_messages_tokens(msgs.view_of()) > 8u64
+
+    let price = ModelPrice {
+        provider: .OpenAI,
+        model_prefix: "gpt-4o-mini",
+        input_per_1m_micros: 150_000u64,
+        output_per_1m_micros: 600_000u64,
+        cached_per_1m_micros: 75_000u64,
+    }
+    let usage = Usage { input_tokens: 1_000_000u64, output_tokens: 500_000u64, cached_tokens: 200_000u64 }
+    // (800k * 0.15) + (200k * 0.075) + (500k * 0.60) = 120_000 + 15_000 + 300_000 = 435_000 micros ($0.435)
+    assert compute_cost_micros(usage, price) == 435_000u64
+}
+
+test "structured JSON extraction and schema validation" {
+    let fenced = "```json\n{\"title\":\"hello\",\"score\":42}\n```"
+    let schema = "{\"type\":\"object\",\"required\":[\"title\",\"score\"],\"properties\":{\"title\":{\"type\":\"string\"},\"score\":{\"type\":\"number\"}}}"
+    let ok = validate_structured_output(fenced, .JsonSchema { name: "item", schema_json: schema.clone(), strict: true })
+    assert ok == .Ok("{\"title\":\"hello\",\"score\":42}")
+
+    let missing = validate_structured_output("{\"title\":\"hello\"}", .JsonSchema { name: "item", schema_json: schema.clone(), strict: true })
+    assert missing.is_err()
+
+    let bad_type = validate_structured_output("{\"title\":\"hello\",\"score\":\"oops\"}", .JsonSchema { name: "item", schema_json: schema.clone(), strict: true })
+    assert bad_type.is_err()
+
+    assert validate_structured_output("[1,2,3]", .JsonObject).is_err()
+    assert validate_structured_output("{\"a\":1}", .JsonObject).is_ok()
+}
+
+test "structured JSON rejects trailing garbage on all modes" {
+    assert extract_json_payload("{\"a\":1} trailing").is_err()
+    assert validate_structured_output("{\"a\":1} trailing", .JsonObject).is_err()
+    assert validate_structured_output("```json\n{\"a\":1} junk\n```", .JsonObject).is_err()
+
+    let schema = "{\"type\":\"object\",\"required\":[\"title\",\"score\"],\"properties\":{\"title\":{\"type\":\"string\"},\"score\":{\"type\":\"integer\"}}}"
+    let fmt = ResponseFormat.JsonSchema { name: "item", schema_json: schema.clone(), strict: true }
+    assert validate_structured_output("{\"title\":\"ok\",\"score\":1} trailing", fmt).is_err()
+    assert validate_structured_output("{\"title\":\"ok\",\"score\":1}{\"x\":2}", fmt).is_err()
+
+    let arr_fmt = ResponseFormat.JsonSchema { name: "arr", schema_json: "{\"type\":\"array\"}", strict: true }
+    assert validate_structured_output("[1,2,3]", arr_fmt).is_ok()
+    assert validate_structured_output("[1,2,3] trailing", arr_fmt).is_err()
+
+    let bad_schema_fmt = ResponseFormat.JsonSchema {
+        name: "bad_schema",
+        schema_json: "{\"type\":\"object\"} trailing",
+        strict: true,
+    }
+    assert validate_structured_output("{\"a\":1}", bad_schema_fmt).is_err()
+}
+
+test "structured JSON integer, duplicate keys, nested objects, malformed schema, and overflow fields" {
+    let schema = "{\"type\":\"object\",\"required\":[\"title\",\"score\"],\"properties\":{\"title\":{\"type\":\"string\"},\"score\":{\"type\":\"integer\"}}}"
+    let fmt = ResponseFormat.JsonSchema { name: "item", schema_json: schema.clone(), strict: true }
+
+    // Integer validation accepts ints and rejects floats / exponents
+    assert validate_structured_output("{\"title\":\"ok\",\"score\":0}", fmt).is_ok()
+    assert validate_structured_output("{\"title\":\"ok\",\"score\":-42}", fmt).is_ok()
+    assert validate_structured_output("{\"title\":\"ok\",\"score\":3.14}", fmt) == .Err("field 'score' does not match expected type 'integer'")
+    assert validate_structured_output("{\"title\":\"ok\",\"score\":1e2}", fmt).is_err()
+
+    let num_fmt = ResponseFormat.JsonSchema {
+        name: "num",
+        schema_json: "{\"type\":\"object\",\"properties\":{\"score\":{\"type\":\"number\"}}}",
+        strict: true,
+    }
+    assert validate_structured_output("{\"score\":3.14}", num_fmt).is_ok()
+
+    let root_int_fmt = ResponseFormat.JsonSchema { name: "ri", schema_json: "{\"type\":\"integer\"}", strict: true }
+    assert validate_structured_output("42", root_int_fmt).is_ok()
+    assert validate_structured_output("3.14", root_int_fmt).is_err()
+
+    // Duplicate keys: must not double-count required fields or bypass type checks
+    assert validate_structured_output("{\"title\":\"a\",\"title\":\"b\"}", fmt) == .Err("missing required JSON field 'score'")
+    assert validate_structured_output("{\"title\":\"a\",\"title\":123,\"score\":1}", fmt) == .Err("field 'title' does not match expected type 'string'")
+    assert validate_structured_output("{\"title\":\"a\",\"title\":\"b\",\"score\":1}", fmt).is_ok()
+
+    // Deeply nested valid object vs malformed nested unmentioned field
+    let nested_ok = "{\"title\":\"ok\",\"score\":7,\"meta\":{\"a\":{\"b\":{\"c\":[1,{\"d\":true,\"e\":null}]}}}}"
+    assert validate_structured_output(nested_ok, fmt).is_ok()
+    let nested_bad = "{\"title\":\"ok\",\"score\":7,\"meta\":{\"a\":[1,2}}"
+    assert validate_structured_output(nested_bad, fmt).is_err()
+
+    // Malformed schemas fail closed
+    assert validate_structured_output("{\"a\":1}", .JsonSchema { name: "m1", schema_json: "{bad", strict: true }).is_err()
+    assert validate_structured_output("{\"a\":1}", .JsonSchema { name: "m2", schema_json: "[1,2]", strict: true }).is_err()
+    assert validate_structured_output("{\"a\":1}", .JsonSchema { name: "m3", schema_json: "{\"type\":\"object\",\"required\":\"a\"}", strict: true }).is_err()
+    assert validate_structured_output("{\"a\":1}", .JsonSchema { name: "m4", schema_json: "{\"type\":\"object\",\"required\":[123]}", strict: true }).is_err()
+    assert validate_structured_output("{\"a\":1}", .JsonSchema { name: "m5", schema_json: "{\"type\":\"object\",\"properties\":{\"a\":{bad}}}", strict: true }).is_err()
+
+    // Properties before required order independence
+    let rev_fmt = ResponseFormat.JsonSchema {
+        name: "rev",
+        schema_json: "{\"properties\":{\"title\":{\"type\":\"string\"},\"score\":{\"type\":\"integer\"}},\"required\":[\"title\",\"score\"],\"type\":\"object\"}",
+        strict: true,
+    }
+    assert validate_structured_output("{\"title\":\"hi\",\"score\":5}", rev_fmt).is_ok()
+    assert validate_structured_output("{\"title\":\"hi\"}", rev_fmt) == .Err("missing required JSON field 'score'")
+    assert validate_structured_output("{\"title\":\"hi\",\"score\":\"no\"}", rev_fmt).is_err()
+
+    // >8 fields exercises extra_fields overflow path
+    let big_schema = "{\"type\":\"object\",\"required\":[\"f0\",\"f1\",\"f2\",\"f3\",\"f4\",\"f5\",\"f6\",\"f7\",\"f8\",\"f9\"],\"properties\":{\"f9\":{\"type\":\"boolean\"}}}"
+    let big_fmt = ResponseFormat.JsonSchema { name: "big", schema_json: big_schema, strict: true }
+    let big_ok = "{\"f0\":0,\"f1\":1,\"f2\":2,\"f3\":3,\"f4\":4,\"f5\":5,\"f6\":6,\"f7\":7,\"f8\":8,\"f9\":true}"
+    let big_missing = "{\"f0\":0,\"f1\":1,\"f2\":2,\"f3\":3,\"f4\":4,\"f5\":5,\"f6\":6,\"f7\":7,\"f8\":8}"
+    let big_wrong = "{\"f0\":0,\"f1\":1,\"f2\":2,\"f3\":3,\"f4\":4,\"f5\":5,\"f6\":6,\"f7\":7,\"f8\":8,\"f9\":123}"
+    assert validate_structured_output(big_ok, big_fmt).is_ok()
+    assert validate_structured_output(big_missing, big_fmt) == .Err("missing required JSON field 'f9'")
+    assert validate_structured_output(big_wrong, big_fmt) == .Err("field 'f9' does not match expected type 'boolean'")
+}

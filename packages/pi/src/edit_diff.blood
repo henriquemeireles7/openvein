@@ -1,0 +1,161 @@
+namespace openvein.pi
+
+// ---------------------------------------------------------------------------
+// Compact `@@` Unified Diff (zero context) for the Built-in `edit` Tool
+// ---------------------------------------------------------------------------
+//
+// The edit tool knows exactly where each replacement landed, so instead of a
+// general LCS diff we expand every match to whole lines, merge matches that
+// share a line, and emit one `-U0` hunk per group. Cost is O(file) and output
+// is capped so a huge `replace_all` cannot flood the model context.
+
+pub const EDIT_DIFF_MAX_BYTES: u64 = 2048u64
+pub const EDIT_DIFF_MAX_LINES: u64 = 48u64
+
+priv struct DiffHunk {
+    old_start: u64
+    old_end: u64
+    first_match: u64
+    match_count: u64
+}
+
+priv struct DiffWriter {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    lines: u64 = 0u64
+    clipped: bool = false
+}
+
+priv fn diff_line_start(bs: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i > 0u64 && bs[i - 1u64] != '\n' { i -= 1u64 }
+    i
+}
+
+priv fn diff_line_end(bs: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < bs.len && bs[i] != '\n' { i += 1u64 }
+    i
+}
+
+priv fn diff_count_newlines(bs: [u8], from: u64, to: u64) -> u64 {
+    let n: u64 = 0u64
+    let i = from
+    while i < to {
+        if bs[i] == '\n' { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+/// Non-overlapping left-to-right match offsets (same scan as the replacement).
+priv fn diff_match_offsets(hb: [u8], nb: [u8]) -> Vec<u64> {
+    let offs: Vec<u64> = []
+    if nb.len == 0u64 || nb.len > hb.len { return offs }
+    let i = 0u64
+    let end = hb.len - nb.len + 1u64
+    while i < end {
+        i = tool_next_match(hb, nb, i, end)
+        if i >= end { break }
+        offs.push(i)
+        i += nb.len
+    }
+    offs
+}
+
+priv fn diff_group_hunks(hb: [u8], offs: [u64], nlen: u64) -> Vec<DiffHunk> {
+    let hunks: Vec<DiffHunk> = []
+    let idx: u64 = 0u64
+    while idx < offs.len {
+        let p = offs[idx]
+        if !hunks.is_empty() {
+            let prev = hunks.len() - 1u64
+            if p + nlen <= hunks[prev].old_end {
+                hunks[prev].match_count += 1u64
+                idx += 1u64
+                continue
+            }
+        }
+        let ls = diff_line_start(hb, p)
+        // A match ending in '\n' joins the following line, so that line changes too.
+        let tail = if hb[p + nlen - 1u64] == '\n' { p + nlen } else { p + nlen - 1u64 }
+        let le = diff_line_end(hb, tail)
+        let merged = false
+        if hunks.len() > 0u64 {
+            let last = hunks.len() - 1u64
+            if ls <= hunks[last].old_end + 1u64 {
+                hunks[last].old_end = if le > hunks[last].old_end { le } else { hunks[last].old_end }
+                hunks[last].match_count += 1u64
+                merged = true
+            }
+        }
+        if !merged {
+            hunks.push(DiffHunk { old_start: ls, old_end: le, first_match: idx, match_count: 1u64 })
+        }
+        idx += 1u64
+    }
+    hunks
+}
+
+priv fn diff_new_segment(hb: [u8], h: DiffHunk, offs: [u64], nlen: u64, new_text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(h.old_end - h.old_start + new_text.len())
+    let cursor = h.old_start
+    let k: u64 = 0u64
+    while k < h.match_count {
+        let p = offs[h.first_match + k]
+        if p > cursor { out.push_bytes(hb[cursor..p]) }
+        out.push_str(new_text)
+        cursor = p + nlen
+        k += 1u64
+    }
+    if h.old_end > cursor { out.push_bytes(hb[cursor..h.old_end]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn diff_push_lines(mut w: DiffWriter, prefix: u8, seg: [u8]) {
+    let pos: u64 = 0u64
+    loop {
+        if w.clipped { return }
+        let end = diff_line_end(seg, pos)
+        if w.lines >= EDIT_DIFF_MAX_LINES || w.out.len() + (end - pos) + 2u64 > EDIT_DIFF_MAX_BYTES {
+            w.clipped = true
+            return
+        }
+        w.out.push_byte('\n')
+        w.out.push_byte(prefix)
+        if end > pos { w.out.push_bytes(seg[pos..end]) }
+        w.lines += 1u64
+        if end >= seg.len { return }
+        pos = end + 1u64
+    }
+}
+
+/// Builds a compact zero-context unified diff for replacing every non-overlapping
+/// `old_text` occurrence in `before` with `new_text`. Hunks are capped at
+/// `EDIT_DIFF_MAX_LINES` lines / `EDIT_DIFF_MAX_BYTES` bytes.
+pub fn edit_unified_diff(before: str, old_text: str, new_text: str) -> str {
+    let hb: [u8] = before
+    let nlen = old_text.len()
+    let offs = diff_match_offsets(hb, old_text)
+    if offs.is_empty() { return "" }
+    let hunks = diff_group_hunks(hb, offs.view_of(), nlen)
+    let w = DiffWriter { out: std.bytes.Bytes.with_capacity(256u64) }
+    let line_no: u64 = 1u64
+    let counted_to: u64 = 0u64
+    let delta: i64 = 0i64
+    for h in hunks {
+        line_no += diff_count_newlines(hb, counted_to, h.old_start)
+        counted_to = h.old_start
+        let new_seg = diff_new_segment(hb, h, offs.view_of(), nlen, new_text)
+        let old_n = diff_count_newlines(hb, h.old_start, h.old_end) + 1u64
+        let new_n = diff_count_newlines(new_seg, 0u64, new_seg.len()) + 1u64
+        let new_start = (line_no.to_i64() + delta).to_u64()
+        if w.out.len() > 0u64 { w.out.push_byte('\n') }
+        w.out.push_str("@@ -${line_no},${old_n} +${new_start},${new_n} @@")
+        diff_push_lines(mut w, '-', hb[h.old_start..h.old_end])
+        diff_push_lines(mut w, '+', new_seg)
+        delta += new_n.to_i64() - old_n.to_i64()
+        if w.clipped { break }
+    }
+    if w.clipped { w.out.push_str("\n... diff truncated") }
+    std.bytes.Bytes.into_str_lossy(move w.out)
+}

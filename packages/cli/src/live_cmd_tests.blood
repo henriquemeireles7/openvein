@@ -1,0 +1,46 @@
+namespace openvein.cli
+
+test "cli: all cloud providers refuse missing credentials before completion or tool access" {
+    provide { std.sys.Host } {
+        let providers: Vec<str> = ["openai", "anthropic", "gemini", "deepseek", "openrouter"]
+        for p in providers {
+            let completion: Vec<str> = ["complete", "--prompt", "test", "--model", "m", "--provider", p.clone()]
+            let (cc, out) = run_cli(completion.view_of())
+            assert cc == 1i32 && out.contains("key_unavailable")
+            let agent: Vec<str> = ["agent", "--provider", p.clone(), "--model", "m", "--workspace", ".", "--prompt", "test"]
+            let (ac, reported) = run_cli(agent.view_of())
+            assert ac == 1i32 && reported.contains("key_unavailable")
+        }
+    }
+}
+
+test "cli: refuse credential forwarding and never print vault details" {
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["complete", "--provider", "openai", "--model", "m", "--prompt", "x", "--base-url", "http://localhost:9000"]
+        let (cc, _) = run_cli(args.view_of())
+        assert cc == 2i32
+        let key: Vec<str> = ["keys", "check", "--provider", "gemini", "--vault", "absent-test-file", "--key-label", "never-echo"]
+        let (kc, out) = run_cli(key.view_of())
+        assert kc == 1i32 && !out.contains("absent-test-file") && !out.contains("never-echo")
+    }
+}
+
+test "cli: agent accepts streaming and schema flags without allowing writes by default" {
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["--workspace", ".", "--prompt", "simple", "--schema", "{\"type\":\"object\"}", "--system", "bound", "--stream"]
+        let .Ok(opts) = parse_live_opts(args.view_of(), true) else { assert false; return }
+        assert opts.mode == .ReadOnly && opts.delivery == .Stream && opts.system == "bound"
+        let (status, out) = cmd_agent(args.view_of())
+        assert status == 0i32 && out.contains("\"ok\":true")
+    }
+}
+
+test "cli: stdin preserves UTF-8 and writes only the public stream fields" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("hello, świat")
+        assert stdin_prompt() == .Ok("hello, świat")
+        assert stream_chunk(openvein.core.StreamChunk { delta_text: "output", reasoning_delta: "private" })
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("output") && !out.contains("private")
+    }
+}

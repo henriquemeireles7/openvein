@@ -1,0 +1,459 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Live Loopback E2E Tests for Non-Blocking Poll Multiplexed Local Batch Client
+// ---------------------------------------------------------------------------
+
+priv struct BurstMockConn {
+    active: bool = false
+    raw_fd: i32 = -1i32
+    req_done: bool = false
+    reply_at_ns: u64 = 0u64
+    seq_body: str = ""
+    buf: std.bytes.Bytes
+}
+
+priv fn extract_seq_from_http(raw: str) -> Option<str> {
+    let needle = "{\"seq\":"
+    let idx_opt: Option<u64> = try { .Some(raw.find(needle)?) } catch { std.NotFound { .. } => .None }
+    let .Some(pos) = idx_opt else { return .None }
+    let rest = raw[(pos + needle.len())..raw.len()]
+    let end_opt: Option<u64> = try { .Some(rest.find("}")?) } catch { std.NotFound { .. } => .None }
+    let .Some(end_idx) = end_opt else { return .None }
+    .Some(rest[0u64..end_idx].trim().clone())
+}
+
+priv fn burst_accept_ready(
+    mut poller: std.sys.Poller,
+    listener: std.os.Fd,
+    mut conns: Vec<BurstMockConn>,
+) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let got: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(conn) = move got else { break }
+        let _nb = try std.sys.Net.set_nonblocking(conn, true)
+        let raw = std.os.into_raw(move conn)
+        let idx = conns.len()
+        let tok = std.sys.Token { raw: idx + 2u64 }
+        let ok = try {
+            std.sys.Poll.register(mut poller, raw, tok, std.sys.Interest.of(.Readable))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if ok {
+            conns.push(BurstMockConn { active: true, raw_fd: raw, buf: std.bytes.Bytes.with_capacity(512u64) })
+        } else {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+        }
+    }
+}
+
+priv fn burst_read_conn(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<BurstMockConn>,
+    idx: u64,
+    delay_ns: u64,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if idx >= conns.len() || !conns[idx].active || conns[idx].req_done { return }
+    let fd = std.os.from_raw(conns[idx].raw_fd)
+    loop {
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut conns[idx].buf, 1024u64)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(n) = got else { break }
+        if n == 0u64 { break }
+    }
+    let raw_kept = std.os.into_raw(move fd)
+    let wire = std.text.from_utf8_lossy(conns[idx].buf.view_of())
+    if extract_seq_from_http(wire) is .Some(seq) {
+        conns[idx].req_done = true
+        conns[idx].seq_body = "{\"seq\":${seq},\"ok\":true}"
+        conns[idx].reply_at_ns = std.sys.Clock.now() + delay_ns
+        try { std.sys.Poll.deregister(mut poller, raw_kept)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+priv fn burst_flush_due(
+    mut conns: Vec<BurstMockConn>,
+    now_ns: u64,
+) -> u64 needs { std.sys.Net } {
+    let sent: u64 = 0u64
+    let i: u64 = 0u64
+    while i < conns.len() {
+        if conns[i].active && conns[i].req_done && now_ns >= conns[i].reply_at_ns {
+            let body = conns[i].seq_body.clone()
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+            let fd = std.os.from_raw(conns[i].raw_fd)
+            conns[i].active = false
+            conns[i].raw_fd = -1i32
+            let _nb = try std.sys.Net.set_nonblocking(fd, false)
+            let _ = try std.sys.Net.send(fd, std.bytes.of_str(resp).view_of())
+            std.sys.Net.close_quiet(move fd)
+            sent += 1u64
+        }
+        i += 1u64
+    }
+    sent
+}
+
+priv fn burst_close_remaining(mut conns: Vec<BurstMockConn>) needs { std.sys.Net } {
+    let i: u64 = 0u64
+    while i < conns.len() {
+        if conns[i].raw_fd >= 0i32 {
+            let raw = conns[i].raw_fd
+            conns[i].raw_fd = -1i32
+            conns[i].active = false
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+        }
+        i += 1u64
+    }
+}
+
+priv fn run_delayed_burst_server(
+    listener: std.os.Fd,
+    expected: u64,
+    delay_ms: u64,
+) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    provide { std.sys.Poll.Live } {
+        let _nb = try std.sys.Net.set_nonblocking(listener, true)
+        let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return 0u64 }
+        defer { try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () } }
+        let lraw = listener.borrow().raw_fd()
+        let armed = try {
+            std.sys.Poll.register(mut poller, lraw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !armed { return 0u64 }
+
+        let conns = Vec.with_capacity<BurstMockConn>(expected)
+        let evs = Vec.with_capacity<std.sys.PollEvent>(32u64)
+        let replied: u64 = 0u64
+        let deadline = std.sys.Clock.now() + 10_000_000_000u64
+        let delay_ns = delay_ms * 1_000_000u64
+        while replied < expected && std.sys.Clock.now() < deadline {
+            let _n = try { std.sys.Poll.wait(mut poller, mut evs, .Some(5_000_000u64))? } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            for ev in evs.view_of() {
+                if ev.token.raw == 1u64 {
+                    burst_accept_ready(mut poller, listener, mut conns)
+                } else if ev.token.raw >= 2u64 {
+                    burst_read_conn(mut poller, mut conns, ev.token.raw - 2u64, delay_ns)
+                }
+            }
+            replied += burst_flush_due(mut conns, std.sys.Clock.now())
+        }
+        burst_close_remaining(mut conns)
+        replied
+    }
+}
+
+priv fn serve_mixed_chunked_batch(listener: std.os.Fd, count: u64) needs { std.sys.Net } {
+    let i: u64 = 0u64
+    while i < count {
+        let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => return }
+        defer std.sys.Net.close_quiet(move conn)
+        let req_buf = std.bytes.Bytes.with_capacity(1024u64)
+        let _ = try std.sys.Net.recv_upto(conn, mut req_buf, 1024u64)
+        let req_txt = std.text.from_utf8_lossy(req_buf.view_of())
+        let wire = if req_txt.starts_with("POST /ok-a ") {
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\n{\"id\":\"a\r\n8\r\n\",\"v\":1}\r\n0\r\n\r\n"
+        } else if req_txt.starts_with("POST /fail-503 ") {
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"error\":\"busy503\"}"
+        } else {
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n9\r\n{\"id\":\"b\"\r\n7\r\n,\"v\":2}\r\n0\r\n\r\n"
+        }
+        let _ = try std.sys.Net.send(conn, std.bytes.of_str(wire).view_of())
+        i += 1u64
+    }
+}
+
+test "local_batch_transport: 16-request parallel loopback burst preserves order and multiplexes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let plans = Vec.with_capacity<ProviderHttpPlan>(16u64)
+        let i: u64 = 0u64
+        while i < 16u64 {
+            plans.push(ProviderHttpPlan {
+                url: "http://127.0.0.1:${port}/v1/chat/completions",
+                headers: [bloodkit.http.HttpHeader { name: "X-Batch-Seq", value: "${i}" }],
+                body_json: "{\"seq\":${i}}",
+                is_local: true,
+            })
+            i += 1u64
+        }
+
+        let out = scope {
+            let srv = fork {
+                let _ = run_delayed_burst_server(listener, 16u64, 25u64)
+            }
+            let res = http_post_local_batch(plans.view_of(), 8u32, 5_000i64, 65_536u64)
+            let _ = std.tasks.Task.join(move srv)
+            res
+        }
+
+        assert out.items.len() == 16u64
+        assert out.peak_in_flight >= 4u32
+        assert out.peak_in_flight <= 8u32
+        assert out.wall_ms < 280u64
+
+        let j: u64 = 0u64
+        while j < 16u64 {
+            assert out.items[j].index == j
+            assert out.items[j].ok
+            assert out.items[j].status == 200u16
+            assert out.items[j].body == "{\"seq\":${j},\"ok\":true}"
+            assert out.items[j].error.is_empty()
+            j += 1u64
+        }
+    }
+}
+
+test "local_batch_transport: chunked transfer encoding and partial error isolation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let plans: Vec<ProviderHttpPlan> = [
+            ProviderHttpPlan {
+                url: "http://127.0.0.1:${port}/ok-a",
+                headers: [],
+                body_json: "{\"p\":\"a\"}",
+                is_local: true,
+            },
+            ProviderHttpPlan {
+                url: "https://api.openai.com/v1/chat/completions",
+                headers: [],
+                body_json: "{\"p\":\"remote\"}",
+                is_local: false,
+            },
+            ProviderHttpPlan {
+                url: "http://127.0.0.1:${port}/fail-503",
+                headers: [],
+                body_json: "{\"p\":\"503\"}",
+                is_local: true,
+            },
+            ProviderHttpPlan {
+                url: "http://127.0.0.1:${port}/ok-b",
+                headers: [],
+                body_json: "{\"p\":\"b\"}",
+                is_local: true,
+            },
+        ]
+
+        let out = scope {
+            let srv = fork {
+                serve_mixed_chunked_batch(listener, 3u64)
+            }
+            let res = http_post_local_batch(plans.view_of(), 4u32, 5_000i64, 65_536u64)
+            let _ = std.tasks.Task.join(move srv)
+            res
+        }
+
+        assert out.items.len() == 4u64
+        assert out.items[0u64].index == 0u64
+        assert out.items[0u64].ok
+        assert out.items[0u64].status == 200u16
+        assert out.items[0u64].body == "{\"id\":\"a\",\"v\":1}"
+
+        assert out.items[1u64].index == 1u64
+        assert !out.items[1u64].ok
+        assert out.items[1u64].status == 0u16
+        assert !out.items[1u64].error.is_empty()
+
+        assert out.items[2u64].index == 2u64
+        assert out.items[2u64].ok
+        assert out.items[2u64].status == 503u16
+        assert out.items[2u64].body == "{\"error\":\"busy503\"}"
+
+        assert out.items[3u64].index == 3u64
+        assert out.items[3u64].ok
+        assert out.items[3u64].status == 200u16
+        assert out.items[3u64].body == "{\"id\":\"b\",\"v\":2}"
+    }
+}
+
+test "local_batch_transport: header injection, non-loopback rejection, and empty batch" {
+    provide { std.sys.Host } {
+        let empty = http_post_local_batch([], 8u32, 2_000i64, 4_096u64)
+        assert empty.items.is_empty()
+        assert empty.peak_in_flight == 0u32
+        assert empty.wall_ms == 0u64
+
+        let bad_plans: Vec<ProviderHttpPlan> = [
+            ProviderHttpPlan {
+                url: "http://127.0.0.1:1/v1/chat/completions",
+                headers: [bloodkit.http.HttpHeader { name: "X-Test", value: "a\r\nEvil: b" }],
+                body_json: "{}",
+                is_local: true,
+            },
+            ProviderHttpPlan {
+                url: "http://192.168.1.50:8080/v1/chat/completions",
+                headers: [],
+                body_json: "{}",
+                is_local: true,
+            },
+            ProviderHttpPlan {
+                url: "http://169.254.169.254/latest/meta-data/",
+                headers: [],
+                body_json: "{}",
+                is_local: true,
+            },
+            ProviderHttpPlan {
+                url: "http://127.0.0.1:1/v1/chat/completions",
+                headers: [bloodkit.http.HttpHeader { name: "Transfer-Encoding", value: "chunked" }],
+                body_json: "{}",
+                is_local: true,
+            },
+        ]
+
+        let out = http_post_local_batch(bad_plans.view_of(), 4u32, 2_000i64, 4_096u64)
+        assert out.items.len() == 4u64
+        assert out.peak_in_flight == 0u32
+        let i: u64 = 0u64
+        while i < 4u64 {
+            assert out.items[i].index == i
+            assert !out.items[i].ok
+            assert out.items[i].status == 0u16
+            assert !out.items[i].error.is_empty()
+            i += 1u64
+        }
+    }
+}
+
+priv fn serve_fixed_response_once(listener: std.os.Fd, wire: str) needs { std.sys.Net } {
+    let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => return }
+    defer std.sys.Net.close_quiet(move conn)
+    let req_buf = std.bytes.Bytes.with_capacity(512u64)
+    let _ = try std.sys.Net.recv_upto(conn, mut req_buf, 512u64)
+    let wire_bs: [u8] = wire
+    let _ = try std.sys.Net.send(conn, wire_bs)
+}
+
+priv fn build_oversized_http_response(body_len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(body_len + 128u64)
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body_len}\r\nConnection: close\r\n\r\n")
+    let i: u64 = 0u64
+    while i < body_len {
+        out.push_byte('x')
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "local_batch_transport: huge timeout_ms clamps safely without u64 deadline overflow" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let wire = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+        let plans: Vec<ProviderHttpPlan> = [
+            ProviderHttpPlan {
+                url: "http://127.0.0.1:${port}/v1/chat/completions",
+                headers: [],
+                body_json: "{\"ping\":1}",
+                is_local: true,
+            },
+        ]
+
+        let out = scope {
+            let srv = fork { serve_fixed_response_once(listener, wire) }
+            let res = http_post_local_batch(plans.view_of(), 2u32, 9_000_000_000_000_000i64, 4_096u64)
+            let _ = std.tasks.Task.join(move srv)
+            res
+        }
+
+        assert out.items.len() == 1u64
+        assert out.items[0u64].index == 0u64
+        assert out.items[0u64].ok
+        assert out.items[0u64].status == 200u16
+        assert out.items[0u64].body == "{\"ok\":true}"
+        assert out.items[0u64].error.is_empty()
+    }
+
+    assert clamp_batch_timeout_ms(0i64) == BATCH_DEFAULT_TIMEOUT_MS
+    assert clamp_batch_timeout_ms(-500i64) == BATCH_DEFAULT_TIMEOUT_MS
+    assert clamp_batch_timeout_ms(4_200i64) == 4_200i64
+    assert clamp_batch_timeout_ms(9_000_000_000_000_000i64) == BATCH_MAX_TIMEOUT_MS
+}
+
+test "local_batch_transport: oversized response rejected at max_response_bytes cap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let huge_wire = build_oversized_http_response(2048u64)
+        let plans: Vec<ProviderHttpPlan> = [
+            ProviderHttpPlan {
+                url: "http://127.0.0.1:${port}/v1/chat/completions",
+                headers: [],
+                body_json: "{\"big\":1}",
+                is_local: true,
+            },
+        ]
+
+        let out = scope {
+            let srv = fork { serve_fixed_response_once(listener, huge_wire) }
+            let res = http_post_local_batch(plans.view_of(), 2u32, 5_000i64, 512u64)
+            let _ = std.tasks.Task.join(move srv)
+            res
+        }
+
+        assert out.items.len() == 1u64
+        assert out.items[0u64].index == 0u64
+        assert !out.items[0u64].ok
+        assert out.items[0u64].status == 0u16
+        assert out.items[0u64].error.contains("exceeded max_response_bytes")
+    }
+}
+
+test "local_batch_transport: exact max_response_bytes boundary succeeds while cap plus one rejects" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let exact_wire = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong"
+        let exact_len = exact_wire.len()
+
+        let (listener_ok, port_ok) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener_ok)
+        let ok_plans: Vec<ProviderHttpPlan> = [
+            ProviderHttpPlan {
+                url: "http://127.0.0.1:${port_ok}/exact",
+                headers: [],
+                body_json: "{}",
+                is_local: true,
+            },
+        ]
+        let ok_out = scope {
+            let srv = fork { serve_fixed_response_once(listener_ok, exact_wire) }
+            let res = http_post_local_batch(ok_plans.view_of(), 1u32, 5_000i64, exact_len)
+            let _ = std.tasks.Task.join(move srv)
+            res
+        }
+        assert ok_out.items.len() == 1u64
+        assert ok_out.items[0u64].ok
+        assert ok_out.items[0u64].status == 200u16
+        assert ok_out.items[0u64].body == "pong"
+
+        let (listener_over, port_over) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener_over)
+        let over_plans: Vec<ProviderHttpPlan> = [
+            ProviderHttpPlan {
+                url: "http://127.0.0.1:${port_over}/over",
+                headers: [],
+                body_json: "{}",
+                is_local: true,
+            },
+        ]
+        let over_out = scope {
+            let srv = fork { serve_fixed_response_once(listener_over, exact_wire) }
+            let res = http_post_local_batch(over_plans.view_of(), 1u32, 5_000i64, exact_len - 1u64)
+            let _ = std.tasks.Task.join(move srv)
+            res
+        }
+        assert over_out.items.len() == 1u64
+        assert !over_out.items[0u64].ok
+        assert over_out.items[0u64].error.contains("exceeded max_response_bytes")
+    }
+}

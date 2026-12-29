@@ -1,0 +1,98 @@
+namespace openvein.cli
+
+/// A loopback URL whose port was just released, so nothing accepts connections there.
+priv fn closed_loopback_url() -> str needs { std.sys.Net } {
+    let .Ok((listener, port)) = try bloodkit.http.bind_listener("127.0.0.1", 0u16) else { return "http://127.0.0.1:9/v1" }
+    std.sys.Net.close_quiet(move listener)
+    "http://127.0.0.1:${port}/v1"
+}
+
+test "cli presets: complete and agent resolve lmstudio, mlx and sglang to local defaults" {
+    provide { std.sys.Host } {
+        let lms_args: Vec<str> = ["--provider", "lmstudio", "--prompt", "hi"]
+        let .Ok(lms) = parse_live_opts(lms_args.view_of(), false) else { assert false; return }
+        assert lms.provider == .LlamaCpp && lms.local_name == "lmstudio"
+        assert lms.base_url == "http://127.0.0.1:1234/v1" && lms.model == "local-model"
+        let sg_args: Vec<str> = ["--provider", "sglang", "--prompt", "hi", "--base-url", "http://127.0.0.1:31000/v1"]
+        let .Ok(sg) = parse_live_opts(sg_args.view_of(), false) else { assert false; return }
+        assert sg.base_url == "http://127.0.0.1:31000/v1"
+        let mlx_args: Vec<str> = ["--provider", "mlx", "--prompt", "hi", "--workspace", "/tmp"]
+        let .Ok(mlx) = parse_live_opts(mlx_args.view_of(), true) else { assert false; return }
+        assert mlx.base_url == "http://127.0.0.1:8080/v1" && mlx.local_name == "mlx"
+        let cloud: Vec<str> = ["--provider", "openai", "--prompt", "hi", "--model", "m"]
+        let .Ok(c) = parse_live_opts(cloud.view_of(), false) else { assert false; return }
+        assert c.local_name.is_empty() && c.base_url == "https://api.openai.com/v1"
+    }
+}
+
+test "cli presets: a down local server reports the URL, that it is not running, and the fix" {
+    provide { std.sys.Host } {
+        let url = closed_loopback_url()
+        let args: Vec<str> = ["complete", "--provider", "lmstudio", "--base-url", url.clone(), "--model", "x", "--prompt", "hi"]
+        let (code, out) = run_cli(args.view_of())
+        assert code == 1i32
+        let cur = std.json.Cursor.new(out)
+        assert json_str(cur, "code") == "transport_error"
+        let msg = json_str(cur, "error")
+        assert msg.contains("lmstudio is not running") && msg.contains(url)
+        assert msg.contains("lms server start") && msg.contains("--base-url")
+        let dir = std.r#test.TempDir.with_prefix("ov-preset-agent-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let agent: Vec<str> = ["agent", "--workspace", dir.path().clone(), "--provider", "ollama", "--base-url", url.clone(), "--prompt", "hi"]
+        let (acode, aout) = run_cli(agent.view_of())
+        assert acode == 1i32 && aout.contains("\"code\":\"transport_error\"")
+        assert aout.contains("ollama is not running") && aout.contains("ollama serve")
+        let batch: Vec<str> = ["batch", "--backend", "lmstudio", "--base-url", url.clone(), "--count", "4"]
+        let (bcode, bout) = run_cli(batch.view_of())
+        assert bcode == 1i32 && bout.contains("\"code\":\"transport_error\"")
+        assert bout.contains("lmstudio is not running") && bout.contains(url) && bout.contains("lms server start")
+        let llama: Vec<str> = ["batch", "--provider", "llamacpp", "--backend", "llamacpp", "--base-url", url.clone(), "--count", "2"]
+        let (lcode, lout) = run_cli(llama.view_of())
+        assert lcode == 1i32 && lout.contains("llamacpp is not running") && lout.contains("llama-server")
+    }
+}
+
+test "cli presets: explain_local_error leaves other failures and mock untouched" {
+    let refused = "loopback TCP connect failed: nothing accepted 127.0.0.1:1234"
+    assert explain_local_error("lmstudio", "u", "http_500", refused) == refused
+    assert explain_local_error("", "u", "transport_error", refused) == refused
+    assert explain_local_error("mock", "u", "transport_error", refused) == refused
+    assert explain_local_error("mlx", "u", "transport_error", "local HTTP read timed out") == "local HTTP read timed out"
+    assert explain_local_error("mlx", "u", "transport_error", "local node TCP connect failed").contains("mlx_lm.server")
+}
+
+test "cli presets: batch --backend and --provider accept lmstudio, mlx and sglang" {
+    let lms_args: Vec<str> = ["--backend", "lmstudio"]
+    let .Ok(lms) = parse_batch_opts(lms_args.view_of()) else { assert false; return }
+    assert lms.provider == .LlamaCpp && lms.backend == .LlamaCpp
+    assert lms.base_url == "http://127.0.0.1:1234/v1" && batch_backend_label(lms) == "lmstudio"
+    let sg_args: Vec<str> = ["--provider", "sglang"]
+    let .Ok(sg) = parse_batch_opts(sg_args.view_of()) else { assert false; return }
+    assert sg.base_url == "http://127.0.0.1:30000/v1" && batch_backend_label(sg) == "sglang"
+    let mock_args: Vec<str> = ["--provider", "mock", "--backend", "mlx"]
+    let .Ok(m) = parse_batch_opts(mock_args.view_of()) else { assert false; return }
+    assert m.provider == .Mock && batch_backend_label(m) == "mlx"
+    let mixed: Vec<str> = ["--provider", "llamacpp", "--backend", "bloodcpp"]
+    let .Ok(bc) = parse_batch_opts(mixed.view_of()) else { assert false; return }
+    assert bc.backend == .BloodCpp && batch_backend_label(bc) == "bloodcpp" && bc.base_url == "http://127.0.0.1:8080/v1"
+    let grammar: Vec<str> = ["--backend", "sglang", "--grammar", "root ::= \"a\""]
+    let .Err(why) = parse_batch_opts(grammar.view_of()) else { assert false; return }
+    assert why.contains("sglang would ignore them")
+    let bad: Vec<str> = ["--backend", "koboldcpp"]
+    let .Err(bad_why) = parse_batch_opts(bad.view_of()) else { assert false; return }
+    assert bad_why.contains("lmstudio") && bad_why.contains("vllm")
+}
+
+test "cli presets: models --provider lmstudio is local-only and empty when offline" {
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["models", "--provider", "lmstudio", "--base-url", closed_loopback_url()]
+        let (code, out) = run_cli(args.view_of())
+        assert code == 0i32 && out == "[]"
+        let remote: Vec<str> = ["models", "--provider", "mlx", "--base-url", "http://192.168.1.5:8080/v1"]
+        let (rcode, rout) = run_cli(remote.view_of())
+        assert rcode == 2i32 && rout.contains("invalid_base_url")
+        let bad: Vec<str> = ["ps", "--provider", "openai"]
+        let (bcode, _) = run_cli(bad.view_of())
+        assert bcode == 2i32
+    }
+}

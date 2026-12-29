@@ -1,0 +1,351 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Coalesced Bulk Usage Batch Insert & Spend Rollup Maintenance
+// ---------------------------------------------------------------------------
+
+priv const DROP_TRG_KEY_SPEND_INS_SQL: str = "DROP TRIGGER IF EXISTS trg_key_spend_ins"
+priv const UPSERT_KEY_SPEND_SQL: str = "INSERT INTO key_spend(key_id,unit,bucket,cost) VALUES (?1,?2,?3,?4) ON CONFLICT(key_id,unit,bucket) DO UPDATE SET cost=cost+excluded.cost"
+priv const SPEND_MIN_MS: i64 = 60_000i64
+priv const SPEND_HOUR_MS: i64 = 3_600_000i64
+priv const BATCH_COALESCE_MIN_GOV_ROWS: u64 = 4u64
+priv const BATCH_CHUNK_ROWS: u64 = 32u64
+priv const UPSERT_CHUNK_ROWS: u64 = 32u64
+priv const INSERT_USAGE_HEAD_SQL: str = "INSERT INTO usage_events (session_id, user_tag, provider, model, input_tokens, output_tokens, cached_tokens, cost_usd_micros, latency_ms, ttft_ms, status, fallback_used, ts_ms, key_id, inference_id, function_name, variant_name) VALUES "
+priv const UPSERT_KEY_SPEND_HEAD_SQL: str = "INSERT INTO key_spend(key_id,unit,bucket,cost) VALUES "
+priv const UPSERT_KEY_SPEND_TAIL_SQL: str = " ON CONFLICT(key_id,unit,bucket) DO UPDATE SET cost=cost+excluded.cost"
+
+@inline
+priv fn spend_floor_bucket(ts_ms: i64, width: i64) -> i64 {
+    if ts_ms >= 0i64 { ts_ms / width } else { (ts_ms + 1i64) / width - 1i64 }
+}
+
+priv struct SpendBucketDelta {
+    key_idx: u64
+    unit: i64
+    bucket: i64
+    cost: i64
+}
+
+priv struct SpendKeyMaps {
+    mins: Map<i64, u64>
+    hours: Map<i64, u64>
+}
+
+priv struct SpendBatchAccum {
+    keys: Vec<str> = []
+    key_idx: Map<str, u64> = Map.new<str, u64>()
+    maps: Vec<SpendKeyMaps> = []
+    deltas: Vec<SpendBucketDelta> = []
+    has_hot: bool = false
+    hot_key_idx: u64 = 0u64
+    hot_key: str = ""
+    hot_min_b: i64 = 0i64
+    hot_min_delta: u64 = 0u64
+    hot_hr_b: i64 = 0i64
+    hot_hr_delta: u64 = 0u64
+}
+
+priv fn spend_accum_key(mut acc: SpendBatchAccum, key_id: str) -> u64 {
+    if acc.key_idx.lookup_str(key_id) is .Some(idx) {
+        return idx
+    }
+    let idx = acc.keys.len()
+    let owned = key_id.clone()
+    acc.key_idx.insert_str_view(owned, idx)
+    acc.keys.push(move owned)
+    acc.maps.push(SpendKeyMaps {
+        mins: Map.new<i64, u64>(),
+        hours: Map.new<i64, u64>(),
+    })
+    idx
+}
+
+priv fn spend_accum_unit(
+    mut acc: SpendBatchAccum,
+    ki: u64,
+    unit: i64,
+    bucket: i64,
+    cost: i64,
+) -> u64 {
+    let existing = if unit == 0i64 {
+        try acc.maps[ki].mins.get(bucket)
+    } else {
+        try acc.maps[ki].hours.get(bucket)
+    }
+    if existing is .Ok(di) {
+        acc.deltas[di].cost += cost
+        return di
+    }
+    let di = acc.deltas.len()
+    acc.deltas.push(SpendBucketDelta {
+        key_idx: ki,
+        unit: unit,
+        bucket: bucket,
+        cost: cost,
+    })
+    if unit == 0i64 {
+        acc.maps[ki].mins.insert(bucket, di)
+    } else {
+        acc.maps[ki].hours.insert(bucket, di)
+    }
+    di
+}
+
+priv fn spend_accum_add(mut acc: SpendBatchAccum, key_id: str, ts_ms: i64, cost: i64) {
+    if key_id.is_empty() || cost == 0i64 { return }
+    let min_b = spend_floor_bucket(ts_ms, SPEND_MIN_MS)
+    let hr_b = spend_floor_bucket(ts_ms, SPEND_HOUR_MS)
+    if acc.has_hot && acc.hot_key == key_id {
+        if min_b == acc.hot_min_b {
+            acc.deltas[acc.hot_min_delta].cost += cost
+        } else {
+            acc.hot_min_delta = spend_accum_unit(mut acc, acc.hot_key_idx, 0i64, min_b, cost)
+            acc.hot_min_b = min_b
+        }
+        if hr_b == acc.hot_hr_b {
+            acc.deltas[acc.hot_hr_delta].cost += cost
+        } else {
+            acc.hot_hr_delta = spend_accum_unit(mut acc, acc.hot_key_idx, 1i64, hr_b, cost)
+            acc.hot_hr_b = hr_b
+        }
+        return
+    }
+    let ki = spend_accum_key(mut acc, key_id)
+    acc.hot_min_delta = spend_accum_unit(mut acc, ki, 0i64, min_b, cost)
+    acc.hot_hr_delta = spend_accum_unit(mut acc, ki, 1i64, hr_b, cost)
+    acc.hot_key_idx = ki
+    acc.hot_key = key_id.clone()
+    acc.hot_min_b = min_b
+    acc.hot_hr_b = hr_b
+    acc.has_hot = true
+}
+
+priv fn count_governed_cost_rows(recs: [UsageRecord]) -> u64 {
+    let n: u64 = 0u64
+    for rec in recs {
+        if !rec.key_id.is_empty() && rec.cost_usd_micros.to_i64() != 0i64 {
+            n += 1u64
+            if n >= BATCH_COALESCE_MIN_GOV_ROWS { return n }
+        }
+    }
+    n
+}
+
+@inline
+priv fn bind_usage_record(
+    mut st: bsqlite.Statement,
+    base: u32,
+    rec: UsageRecord,
+) fails { bsqlite.Error } {
+    st.bind(base + 1u32, bloodkit.sqlite.sql_text(rec.session_id))?
+    st.bind(base + 2u32, bloodkit.sqlite.sql_text(rec.user_tag))?
+    st.bind(base + 3u32, bloodkit.sqlite.sql_text(rec.provider))?
+    st.bind(base + 4u32, bloodkit.sqlite.sql_text(rec.model))?
+    st.bind(base + 5u32, bloodkit.sqlite.sql_int(rec.input_tokens.to_i64()))?
+    st.bind(base + 6u32, bloodkit.sqlite.sql_int(rec.output_tokens.to_i64()))?
+    st.bind(base + 7u32, bloodkit.sqlite.sql_int(rec.cached_tokens.to_i64()))?
+    st.bind(base + 8u32, bloodkit.sqlite.sql_int(rec.cost_usd_micros.to_i64()))?
+    st.bind(base + 9u32, bloodkit.sqlite.sql_int(rec.latency_ms.to_i64()))?
+    st.bind(base + 10u32, bloodkit.sqlite.sql_int(rec.ttft_ms.to_i64()))?
+    st.bind(base + 11u32, bloodkit.sqlite.sql_int(rec.status.to_i64()))?
+    st.bind(base + 12u32, bloodkit.sqlite.sql_bool(rec.fallback_used))?
+    st.bind(base + 13u32, bloodkit.sqlite.sql_int(rec.ts_ms))?
+    st.bind(base + 14u32, bloodkit.sqlite.sql_text(rec.key_id))?
+    st.bind(base + 15u32, bloodkit.sqlite.sql_text(rec.inference_id))?
+    st.bind(base + 16u32, bloodkit.sqlite.sql_text(rec.function_name))?
+    st.bind(base + 17u32, bloodkit.sqlite.sql_text(rec.variant_name))?
+}
+
+priv fn usage_chunk_insert_sql(rows: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(INSERT_USAGE_HEAD_SQL.len() + rows * 72u64)
+    out.push_str(INSERT_USAGE_HEAD_SQL)
+    let r: u64 = 0u64
+    while r < rows {
+        if r > 0u64 { out.push_byte(',') }
+        let b = r * 17u64
+        out.push_str("(?${b + 1u64},?${b + 2u64},?${b + 3u64},?${b + 4u64},?${b + 5u64},?${b + 6u64},?${b + 7u64},?${b + 8u64},?${b + 9u64},?${b + 10u64},?${b + 11u64},?${b + 12u64},?${b + 13u64},?${b + 14u64},?${b + 15u64},?${b + 16u64},?${b + 17u64})")
+        r += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn insert_usage_chunks(
+    mut db: bsqlite.Database,
+    recs: [UsageRecord],
+    coalesce: bool,
+    mut acc: SpendBatchAccum,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if recs.len < BATCH_CHUNK_ROWS { return 0u64 }
+    let st = db.prepare(usage_chunk_insert_sql(BATCH_CHUNK_ROWS))?
+    let res = try {
+        let idx: u64 = 0u64
+        while idx + BATCH_CHUNK_ROWS <= recs.len {
+            st.reset(mut db)?
+            let k: u64 = 0u64
+            while k < BATCH_CHUNK_ROWS {
+                let rec = recs[idx + k]
+                bind_usage_record(mut st, (k * 17u64).to_u32(), rec)?
+                if coalesce {
+                    spend_accum_add(mut acc, rec.key_id, rec.ts_ms, rec.cost_usd_micros.to_i64())
+                }
+                k += 1u64
+            }
+            while st.step(mut db)? is .Row { () }
+            idx += BATCH_CHUNK_ROWS
+        }
+        idx
+    }
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    res?
+}
+
+priv fn insert_usage_rows_direct(
+    mut db: bsqlite.Database,
+    recs: [UsageRecord],
+    coalesce: bool,
+    mut acc: SpendBatchAccum,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let idx = insert_usage_chunks(mut db, recs, coalesce, mut acc)?
+    if idx >= recs.len { return idx }
+    let st = db.prepare(INSERT_USAGE_SQL)?
+    let res = try {
+        while idx < recs.len {
+            let rec = recs[idx]
+            st.reset(mut db)?
+            bind_usage_record(mut st, 0u32, rec)?
+            while st.step(mut db)? is .Row { () }
+            if coalesce {
+                spend_accum_add(mut acc, rec.key_id, rec.ts_ms, rec.cost_usd_micros.to_i64())
+            }
+            idx += 1u64
+        }
+        idx
+    }
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    res?
+}
+
+priv fn upsert_chunk_sql(rows: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(
+        UPSERT_KEY_SPEND_HEAD_SQL.len() + UPSERT_KEY_SPEND_TAIL_SQL.len() + rows * 20u64,
+    )
+    out.push_str(UPSERT_KEY_SPEND_HEAD_SQL)
+    let r: u64 = 0u64
+    while r < rows {
+        if r > 0u64 { out.push_byte(',') }
+        let b = r * 4u64
+        out.push_str("(?${b + 1u64},?${b + 2u64},?${b + 3u64},?${b + 4u64})")
+        r += 1u64
+    }
+    out.push_str(UPSERT_KEY_SPEND_TAIL_SQL)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@inline
+priv fn bind_spend_delta(
+    mut st: bsqlite.Statement,
+    base: u32,
+    key_id: str,
+    d: SpendBucketDelta,
+) fails { bsqlite.Error } {
+    st.bind(base + 1u32, bloodkit.sqlite.sql_text(key_id))?
+    st.bind(base + 2u32, bloodkit.sqlite.sql_int(d.unit))?
+    st.bind(base + 3u32, bloodkit.sqlite.sql_int(d.bucket))?
+    st.bind(base + 4u32, bloodkit.sqlite.sql_int(d.cost))?
+}
+
+priv fn flush_spend_chunks(
+    mut db: bsqlite.Database,
+    acc: SpendBatchAccum,
+    non_zero: [u64],
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if non_zero.len < UPSERT_CHUNK_ROWS { return 0u64 }
+    let st = db.prepare(upsert_chunk_sql(UPSERT_CHUNK_ROWS))?
+    let res = try {
+        let idx: u64 = 0u64
+        while idx + UPSERT_CHUNK_ROWS <= non_zero.len {
+            st.reset(mut db)?
+            let k: u64 = 0u64
+            while k < UPSERT_CHUNK_ROWS {
+                let d = acc.deltas[non_zero[idx + k]]
+                bind_spend_delta(mut st, (k * 4u64).to_u32(), acc.keys[d.key_idx], d)?
+                k += 1u64
+            }
+            while st.step(mut db)? is .Row { () }
+            idx += UPSERT_CHUNK_ROWS
+        }
+        idx
+    }
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    res?
+}
+
+priv fn flush_spend_accum(
+    mut db: bsqlite.Database,
+    acc: SpendBatchAccum,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if acc.deltas.is_empty() { return }
+    let non_zero = Vec.with_capacity<u64>(acc.deltas.len())
+    let i: u64 = 0u64
+    while i < acc.deltas.len() {
+        if acc.deltas[i].cost != 0i64 { non_zero.push(i) }
+        i += 1u64
+    }
+    if non_zero.is_empty() { return }
+    let idx = flush_spend_chunks(mut db, acc, non_zero.view_of())?
+    if idx >= non_zero.len() { return }
+    let st = db.prepare(UPSERT_KEY_SPEND_SQL)?
+    let res = try {
+        while idx < non_zero.len() {
+            let d = acc.deltas[non_zero[idx]]
+            st.reset(mut db)?
+            bind_spend_delta(mut st, 0u32, acc.keys[d.key_idx], d)?
+            while st.step(mut db)? is .Row { () }
+            idx += 1u64
+        }
+    }
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    res?
+}
+
+/// Inserts a batch atomically. When at least `BATCH_COALESCE_MIN_GOV_ROWS` rows
+/// carry a virtual key and non-zero cost, suspends `trg_key_spend_ins` inside
+/// the exclusive `BEGIN IMMEDIATE` transaction, coalesces minute/hour deltas
+/// in memory, upserts `key_spend` via indexed `ON CONFLICT DO UPDATE`, and
+/// restores the trigger before `COMMIT` (or rolls back everything atomically).
+priv fn record_usage_batch(
+    mut l: UsageLedger,
+    recs: [UsageRecord],
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if recs.is_empty() { return 0u64 }
+    let coalesce = count_governed_cost_rows(recs) >= BATCH_COALESCE_MIN_GOV_ROWS
+    bloodkit.sqlite.begin_immediate_retry(mut l.db, mut l.stats, bloodkit.sqlite.DEFAULT_BUSY_MAX_TRIES)?
+    let batch_res = try {
+        if coalesce {
+            let _ = l.db.exec(DROP_TRG_KEY_SPEND_INS_SQL)?
+        }
+        let acc = SpendBatchAccum {}
+        let inserted = insert_usage_rows_direct(mut l.db, recs, coalesce, mut acc)?
+        if coalesce {
+            flush_spend_accum(mut l.db, acc)?
+            let _ = l.db.exec(TRG_KEY_SPEND_INS_SQL)?
+        }
+        let _ = l.db.exec("COMMIT")?
+        inserted
+    }
+    match batch_res {
+        .Ok(inserted) => {
+            l.stats.transactions += 1u64
+            l.stats.rows_affected += inserted
+            inserted
+        }
+        .Err(e) => {
+            if l.db.is_in_transaction() {
+                let _rb = try l.db.exec("ROLLBACK")
+            }
+            l.stats.rollbacks += 1u64
+            fail e
+        }
+    }
+}

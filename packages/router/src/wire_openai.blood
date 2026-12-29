@@ -1,0 +1,620 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Shared Provider Wire Helpers + OpenAI-Compatible Adapter + Unified Dispatch
+// Supports: OpenAI, OpenRouter, DeepSeek, LlamaCpp
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct ProviderHttpPlan {
+    pub url: str
+    pub headers: Vec<bloodkit.http.HttpHeader>
+    pub body_json: str
+    pub is_local: bool
+}
+
+priv const DEFAULT_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{}}"
+priv const MAX_ERR_BODY_BYTES: u64 = 16_384u64
+priv const ERR_TRUNC_SUFFIX: str = " ...[truncated]"
+
+@inline
+priv fn wire_safe_f64(v: f64) -> f64 {
+    if std.f64.is_finite(v) { v } else { 0.0 }
+}
+
+priv fn wire_has_header_ctl(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Strips ASCII control bytes (`< 32` and `127`) from `s`, preserving printable text.
+pub fn strip_control_bytes(s: str) -> str {
+    if !wire_has_header_ctl(s) { return s.clone() }
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn wire_strip_header_ctl(s: str) -> str {
+    strip_control_bytes(s)
+}
+
+priv fn wire_header(name: str, value: str) -> bloodkit.http.HttpHeader {
+    bloodkit.http.HttpHeader {
+        name: wire_strip_header_ctl(name),
+        value: wire_strip_header_ctl(value),
+    }
+}
+
+priv fn wire_validate_base_url(target: openvein.core.RouteTarget) -> Result<str, openvein.core.RouterError> {
+    let base = resolve_base_url(target)
+    if base.contains("?") || base.contains("#") {
+        return .Err(openvein.core.make_router_err(
+            "invalid_base_url",
+            "provider base_url must not contain query or fragment components",
+            target.provider,
+            0u16,
+            false,
+        ))
+    }
+    let allow_local = openvein.core.is_local_provider(target.provider)
+    match validate_provider_url(base, allow_local) {
+        .Ok(safe) => .Ok(safe)
+        .Err(reason) => .Err(openvein.core.make_router_err(
+            "invalid_base_url",
+            redact_text(reason),
+            target.provider,
+            0u16,
+            false,
+        ))
+    }
+}
+
+priv fn wire_validate_headers_input(target: openvein.core.RouteTarget, api_key: str) -> Result<bool, openvein.core.RouterError> {
+    if wire_has_header_ctl(api_key.trim()) {
+        return .Err(openvein.core.make_router_err(
+            "invalid_header",
+            "API key contains forbidden control characters",
+            target.provider,
+            0u16,
+            false,
+        ))
+    }
+    if target.provider == .OpenRouter {
+        if wire_has_header_ctl(target.extra_referer.trim()) || wire_has_header_ctl(target.extra_title.trim()) {
+            return .Err(openvein.core.make_router_err(
+                "invalid_header",
+                "provider metadata header contains forbidden control characters",
+                target.provider,
+                0u16,
+                false,
+            ))
+        }
+    }
+    .Ok(true)
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let trimmed = s.trim()
+    let bs: [u8] = trimmed
+    let end = bs.len
+    while end > 0u64 && bs[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    trimmed[0u64..end].clone()
+}
+
+priv fn resolve_base_url(target: openvein.core.RouteTarget) -> str {
+    if target.base_url.trim().is_empty() {
+        return trim_trailing_slash(openvein.core.default_base_url(target.provider))
+    }
+    trim_trailing_slash(target.base_url)
+}
+
+priv fn resolve_model(target: openvein.core.RouteTarget, req: openvein.core.CompletionRequest) -> str {
+    let t = target.model.trim()
+    if !t.is_empty() { return t.clone() }
+    req.model.trim().clone()
+}
+
+priv fn write_raw_schema_field(mut w: std.json.Writer, key: str, raw_json: str) {
+    let candidate = if raw_json.trim().is_empty() { DEFAULT_SCHEMA_JSON } else { raw_json.trim() }
+    try {
+        w.field_raw(key, candidate)?
+    } catch {
+        std.json.Bad { .. } => {
+            w.key(key)
+            w.begin_object()
+            w.field_str("type", "object")
+            w.key("properties")
+            w.begin_object()
+            w.end_object()
+            w.end_object()
+        }
+    }
+}
+
+priv fn write_raw_object_field(mut w: std.json.Writer, key: str, raw_json: str) {
+    let candidate = raw_json.trim()
+    if candidate.is_empty() {
+        w.key(key)
+        w.begin_object()
+        w.end_object()
+        return
+    }
+    try {
+        w.field_raw(key, candidate)?
+    } catch {
+        std.json.Bad { .. } => {
+            w.key(key)
+            w.begin_object()
+            w.end_object()
+        }
+    }
+}
+
+priv fn cursor_str_or(c: std.json.Cursor, key: str, def: str) -> str {
+    try { c.str_or(key, def)? } catch { std.json.Bad { .. } => def.clone() }
+}
+
+priv fn cursor_u64_or(c: std.json.Cursor, key: str, def: u64) -> u64 {
+    let v = try { c.i64_or(key, def.to_i64())? } catch { std.json.Bad { .. } => def.to_i64() }
+    if v < 0i64 { 0u64 } else { v.to_u64() }
+}
+
+priv fn cursor_bool_or(c: std.json.Cursor, key: str, def: bool) -> bool {
+    let opt = try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+    let .Some(fc) = opt else { return def }
+    try { fc.as_bool()? } catch { std.json.Bad { .. } => def }
+}
+
+priv fn cursor_field_opt(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cursor_raw_or(c: std.json.Cursor, fallback: str) -> str {
+    try { std.text.from_utf8_lossy(c.raw()?) } catch { std.json.Bad { .. } => fallback.clone() }
+}
+
+priv fn cursor_args_json(c: std.json.Cursor) -> str {
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return "{}" }
+    if kind is .Str {
+        return try { c.as_str()? } catch { std.json.Bad { .. } => "{}" }
+    }
+    cursor_raw_or(c, "{}")
+}
+
+priv fn join_system_messages(msgs: [openvein.core.Message]) -> str {
+    let buf = std.bytes.Bytes.new()
+    let count: u64 = 0u64
+    for m in msgs {
+        if m.role == .System && !m.content.is_empty() {
+            if count > 0u64 { buf.push_str("\n\n") }
+            buf.push_str(m.content)
+            count += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+priv fn truncate_utf8_prefix(s: str, max_bytes: u64) -> str {
+    let bs: [u8] = s
+    if bs.len <= max_bytes { return s.clone() }
+    let end = max_bytes
+    while end > 0u64 && (bs[end] & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    "${s[0u64..end]}${ERR_TRUNC_SUFFIX}"
+}
+
+priv fn extract_error_from_field(ec: std.json.Cursor) -> str {
+    let k = try { ec.kind()? } catch { std.json.Bad { .. } => return "" }
+    if k is .Str {
+        return try { ec.as_str()? } catch { std.json.Bad { .. } => "" }
+    }
+    if k is .Object {
+        let msg = cursor_str_or(ec, "message", "")
+        if !msg.is_empty() { return msg }
+        return cursor_raw_or(ec, "")
+    }
+    ""
+}
+
+priv fn extract_error_from_obj(obj: std.json.Cursor) -> str {
+    if cursor_field_opt(obj, "error") is .Some(ec) {
+        let em = extract_error_from_field(ec)
+        if !em.is_empty() { return em }
+    }
+    cursor_str_or(obj, "message", "")
+}
+
+priv fn extract_error_message(body: str) -> str {
+    let trimmed = body.trim()
+    if trimmed.is_empty() { return "" }
+    let root = std.json.Cursor.new(trimmed)
+    let rk = try { root.kind()? } catch { std.json.Bad { .. } => return truncate_utf8_prefix(trimmed, MAX_ERR_BODY_BYTES) }
+    if rk is .Object {
+        let em = extract_error_from_obj(root)
+        if !em.is_empty() { return truncate_utf8_prefix(em, MAX_ERR_BODY_BYTES) }
+    } else if rk is .Array {
+        let arr = root
+        let first = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+        if first is .Some(elem) {
+            let ek = try { elem.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+            if ek is .Object {
+                let em = extract_error_from_obj(elem)
+                if !em.is_empty() { return truncate_utf8_prefix(em, MAX_ERR_BODY_BYTES) }
+            }
+        }
+    }
+    truncate_utf8_prefix(trimmed, MAX_ERR_BODY_BYTES)
+}
+
+priv fn http_status_code_label(status: u16) -> str {
+    match status {
+        400u16 => "bad_request"
+        401u16 => "auth_error"
+        403u16 => "forbidden"
+        404u16 => "not_found"
+        408u16 => "timeout"
+        409u16 => "conflict"
+        422u16 => "unprocessable"
+        429u16 => "rate_limited"
+        _ => if status >= 500u16 && status <= 599u16 { "provider_unavailable" } else { "http_error" }
+    }
+}
+
+priv fn wire_http_error(provider: openvein.core.ProviderKind, status: u16, body: str) -> openvein.core.RouterError {
+    let raw_msg = extract_error_message(body)
+    let scrubbed = redact_text(raw_msg)
+    let msg = if scrubbed.is_empty() {
+        "HTTP ${status} from ${openvein.core.provider_name(provider)}"
+    } else {
+        scrubbed
+    }
+    openvein.core.make_router_err(
+        http_status_code_label(status),
+        msg,
+        provider,
+        status,
+        openvein.core.is_retryable_status(status),
+    )
+}
+
+priv fn wire_parse_error(provider: openvein.core.ProviderKind, status: u16, detail: str) -> openvein.core.RouterError {
+    let scrubbed = redact_text(detail)
+    openvein.core.make_router_err("invalid_response", scrubbed, provider, status, false)
+}
+
+priv fn parse_json_object_root(provider: openvein.core.ProviderKind, status: u16, body: str) -> Result<std.json.Cursor, openvein.core.RouterError> {
+    if body.trim().is_empty() {
+        return .Err(wire_parse_error(provider, status, "empty JSON response body"))
+    }
+    let root = std.json.Cursor.new(body)
+    let k = try { root.kind()? } catch {
+        std.json.Bad { .. } => return .Err(wire_parse_error(provider, status, "malformed JSON response body"))
+    }
+    if !(k is .Object) {
+        return .Err(wire_parse_error(provider, status, "expected JSON object response"))
+    }
+    .Ok(root)
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI-Compatible Request Encoding
+// ---------------------------------------------------------------------------
+
+priv fn write_openai_tool_calls(mut w: std.json.Writer, calls: [openvein.core.ToolCall]) {
+    w.key("tool_calls")
+    w.begin_array()
+    for tc in calls {
+        w.begin_object()
+        w.field_str("id", tc.id)
+        w.field_str("type", "function")
+        w.key("function")
+        w.begin_object()
+        w.field_str("name", tc.name)
+        w.field_str("arguments", if tc.arguments_json.is_empty() { "{}" } else { tc.arguments_json })
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_openai_message(mut w: std.json.Writer, m: openvein.core.Message) {
+    w.begin_object()
+    w.field_str("role", openvein.core.role_name(m.role))
+    write_openai_content(mut w, m)
+    if m.role == .Assistant && !m.tool_calls.is_empty() {
+        write_openai_tool_calls(mut w, m.tool_calls.view_of())
+    }
+    if m.role == .Tool {
+        if !m.tool_call_id.is_empty() { w.field_str("tool_call_id", m.tool_call_id) }
+        if !m.name.is_empty() { w.field_str("name", m.name) }
+    } else if !m.name.is_empty() {
+        w.field_str("name", m.name)
+    }
+    w.end_object()
+}
+
+priv fn write_openai_tools(mut w: std.json.Writer, tools: [openvein.core.ToolDef]) {
+    w.key("tools")
+    w.begin_array()
+    for t in tools {
+        w.begin_object()
+        w.field_str("type", "function")
+        w.key("function")
+        w.begin_object()
+        w.field_str("name", t.name)
+        w.field_str("description", t.description)
+        write_raw_schema_field(mut w, "parameters", t.parameters_schema_json)
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_openai_response_format(mut w: std.json.Writer, fmt: openvein.core.ResponseFormat) {
+    match fmt {
+        .Text => ()
+        .JsonObject => {
+            w.key("response_format")
+            w.begin_object()
+            w.field_str("type", "json_object")
+            w.end_object()
+        }
+        .JsonSchema { name, schema_json, strict } => {
+            w.key("response_format")
+            w.begin_object()
+            w.field_str("type", "json_schema")
+            w.key("json_schema")
+            w.begin_object()
+            w.field_str("name", if name.trim().is_empty() { "response" } else { name })
+            w.field_bool("strict", strict)
+            write_raw_schema_field(mut w, "schema", schema_json)
+            w.end_object()
+            w.end_object()
+        }
+    }
+}
+
+priv fn build_openai_headers(target: openvein.core.RouteTarget, api_key: str) -> Vec<bloodkit.http.HttpHeader> {
+    let headers: Vec<bloodkit.http.HttpHeader> = [wire_header("Content-Type", "application/json")]
+    let clean_key = wire_strip_header_ctl(api_key.trim())
+    if !clean_key.is_empty() {
+        headers.push(wire_header("Authorization", "Bearer ${clean_key}"))
+    }
+    if target.provider == .OpenRouter {
+        let ref_val = wire_strip_header_ctl(target.extra_referer.trim())
+        if !ref_val.is_empty() {
+            headers.push(wire_header("HTTP-Referer", ref_val))
+        }
+        let title_val = wire_strip_header_ctl(target.extra_title.trim())
+        if !title_val.is_empty() {
+            headers.push(wire_header("X-Title", title_val))
+        }
+    }
+    headers
+}
+
+pub fn build_openai_plan(
+    target: openvein.core.RouteTarget,
+    req: openvein.core.CompletionRequest,
+    api_key: str,
+) -> ProviderHttpPlan {
+    let base = resolve_base_url(target)
+    let url = "${base}/chat/completions"
+    let headers = build_openai_headers(target, api_key)
+    let model = resolve_model(target, req)
+
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_str("model", model)
+    w.key("messages")
+    w.begin_array()
+    for m in req.messages {
+        write_openai_message(mut w, m)
+    }
+    w.end_array()
+    w.field_f64("temperature", wire_safe_f64(req.temperature))
+    w.field_i64("max_tokens", req.max_tokens.to_i64())
+    w.field_bool("stream", req.stream)
+    if req.stream {
+        w.key("stream_options")
+        w.begin_object()
+        w.field_bool("include_usage", true)
+        w.end_object()
+    }
+    if !req.tools.is_empty() {
+        write_openai_tools(mut w, req.tools.view_of())
+    }
+    write_openai_response_format(mut w, req.response_format)
+    write_openai_extras(mut w, target.provider, req)
+    w.end_object()
+
+    ProviderHttpPlan {
+        url: url,
+        headers: headers,
+        body_json: w.finish(),
+        is_local: openvein.core.is_local_provider(target.provider),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI-Compatible Response Decoding
+// ---------------------------------------------------------------------------
+
+priv fn map_openai_finish_reason(raw: str, has_tools: bool) -> openvein.core.FinishReason {
+    match raw {
+        "stop" => .Stop
+        "length" => .Length
+        "tool_calls" | "function_call" => .ToolCalls
+        "content_filter" => .ContentFilter
+        _ => if has_tools { .ToolCalls } else { .Stop }
+    }
+}
+
+priv fn parse_openai_tool_calls(msg_cur: std.json.Cursor) -> Vec<openvein.core.ToolCall> {
+    let out: Vec<openvein.core.ToolCall> = []
+    let .Some(arr_cur) = cursor_field_opt(msg_cur, "tool_calls") else { return out }
+    let arr = arr_cur
+    loop {
+        let next = try { arr.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(item) = next else { break }
+        let id_raw = cursor_str_or(item, "id", "")
+        let id = if id_raw.is_empty() { "call_${out.len()}" } else { id_raw }
+        if cursor_field_opt(item, "function") is .Some(fn_cur) {
+            let name = cursor_str_or(fn_cur, "name", "")
+            let args = match cursor_field_opt(fn_cur, "arguments") {
+                .Some(ac) => cursor_args_json(ac)
+                .None => "{}"
+            }
+            if !name.is_empty() {
+                out.push(openvein.core.ToolCall { id: id, name: name, arguments_json: args })
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_openai_usage(root: std.json.Cursor) -> openvein.core.Usage {
+    let .Some(u) = cursor_field_opt(root, "usage") else { return openvein.core.Usage {} }
+    let input_tokens = cursor_u64_or(u, "prompt_tokens", 0u64)
+    let output_tokens = cursor_u64_or(u, "completion_tokens", 0u64)
+    let cached = match cursor_field_opt(u, "prompt_tokens_details") {
+        .Some(det) => cursor_u64_or(det, "cached_tokens", 0u64)
+        .None => cursor_u64_or(u, "prompt_cache_hit_tokens", 0u64)
+    }
+    openvein.core.Usage {
+        input_tokens: input_tokens,
+        output_tokens: output_tokens,
+        cached_tokens: cached,
+    }
+}
+
+pub fn parse_openai_response(
+    provider: openvein.core.ProviderKind,
+    model: str,
+    status: u16,
+    body: str,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    if status < 200u16 || status >= 300u16 {
+        return .Err(wire_http_error(provider, status, body))
+    }
+    let root = parse_json_object_root(provider, status, body)?
+    let resp_model = cursor_str_or(root, "model", model)
+    let final_model = if resp_model.is_empty() { model.clone() } else { resp_model }
+
+    let .Some(choices_cur) = cursor_field_opt(root, "choices") else {
+        return .Err(wire_parse_error(provider, status, "OpenAI response missing choices[0]"))
+    }
+    let choices_arr = choices_cur
+    let choice0_opt = try { choices_arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+    let .Some(choice0) = choice0_opt else {
+        return .Err(wire_parse_error(provider, status, "OpenAI response missing choices[0]"))
+    }
+    let .Some(msg) = cursor_field_opt(choice0, "message") else {
+        return .Err(wire_parse_error(provider, status, "OpenAI response missing choices[0].message"))
+    }
+    let content = cursor_str_or(msg, "content", "")
+    let reasoning_primary = cursor_str_or(msg, "reasoning_content", "")
+    let reasoning = if reasoning_primary.is_empty() { cursor_str_or(msg, "reasoning", "") } else { reasoning_primary }
+    let tool_calls = parse_openai_tool_calls(msg)
+    let finish_raw = cursor_str_or(choice0, "finish_reason", "stop")
+    let finish_reason = map_openai_finish_reason(finish_raw, !tool_calls.is_empty())
+    let usage = parse_openai_usage(root)
+
+    .Ok(openvein.core.CompletionResponse {
+        provider: provider,
+        model: final_model,
+        content: content,
+        reasoning: reasoning,
+        tool_calls: tool_calls,
+        finish_reason: finish_reason,
+        usage: usage,
+        raw_status: status,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Unified Provider Dispatchers
+// ---------------------------------------------------------------------------
+
+pub fn build_provider_plan(
+    target: openvein.core.RouteTarget,
+    req: openvein.core.CompletionRequest,
+    api_key: str,
+) -> Result<ProviderHttpPlan, openvein.core.RouterError> {
+    if target.provider == .Mock {
+        return .Err(openvein.core.make_router_err(
+            "unsupported_provider",
+            "mock provider does not use HTTP wire plans",
+            .Mock,
+            0u16,
+            false,
+        ))
+    }
+    let _ = wire_validate_base_url(target)?
+    let _ = wire_validate_headers_input(target, api_key)?
+    let _ = wire_check_provider_limits(target.provider, req)?
+    match target.provider {
+        .OpenAI | .OpenRouter | .DeepSeek | .LlamaCpp => .Ok(build_openai_plan(target, req, api_key))
+        .Anthropic => .Ok(build_anthropic_plan(target, req, api_key))
+        .Gemini => {
+            let raw_model = resolve_model(target, req)
+            match validate_gemini_model_id(raw_model) {
+                .Ok(_) => .Ok(build_gemini_plan(target, req, api_key))
+                .Err(reason) => .Err(openvein.core.make_router_err(
+                    "invalid_model",
+                    reason,
+                    .Gemini,
+                    0u16,
+                    false,
+                ))
+            }
+        }
+        .Ollama => .Ok(build_ollama_plan(target, req))
+        .Mock => .Err(openvein.core.make_router_err(
+            "unsupported_provider",
+            "mock provider does not use HTTP wire plans",
+            .Mock,
+            0u16,
+            false,
+        ))
+    }
+}
+
+pub fn parse_provider_response(
+    provider: openvein.core.ProviderKind,
+    model: str,
+    status: u16,
+    body: str,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    match provider {
+        .OpenAI | .OpenRouter | .DeepSeek | .LlamaCpp => parse_openai_response(provider, model, status, body)
+        .Anthropic => parse_anthropic_response(model, status, body)
+        .Gemini => parse_gemini_response(model, status, body)
+        .Ollama => parse_ollama_response(model, status, body)
+        .Mock => .Err(openvein.core.make_router_err(
+            "unsupported_provider",
+            "mock provider does not parse HTTP wire responses",
+            .Mock,
+            status,
+            false,
+        ))
+    }
+}

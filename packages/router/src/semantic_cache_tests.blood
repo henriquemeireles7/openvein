@@ -1,0 +1,432 @@
+namespace openvein.router
+
+priv fn sc_rng_next(mut s: u64) -> u64 {
+    s ^= s << 13u64
+    s ^= s >> 7u64
+    s ^= s << 17u64
+    s
+}
+
+priv fn sc_rand_vec(mut s: u64, dim: u64) -> Vec<f32> {
+    let v = Vec.with_capacity(dim)
+    let i: u64 = 0u64
+    while i < dim {
+        let r = sc_rng_next(mut s)
+        let f = ((r >> 40u64) & 0xFFFFu64).to_f64() / 32768.0 - 1.0
+        v.push(f.to_f32())
+        i += 1u64
+    }
+    v
+}
+
+priv fn sc_brute_cosine(a: [f32], b: [f32]) -> f64 {
+    if a.len != b.len || a.is_empty() { return -1.0 }
+    let dot = 0.0
+    let na = 0.0
+    let nb = 0.0
+    let i: u64 = 0u64
+    while i < a.len {
+        let x = a[i].to_f64()
+        let y = b[i].to_f64()
+        dot += x * y
+        na += x * x
+        nb += y * y
+        i += 1u64
+    }
+    if na <= 0.0 || nb <= 0.0 { return -1.0 }
+    dot / std.f64.sqrt(na * nb)
+}
+
+priv fn sc_brute_best(vecs: [Vec<f32>], labels: [str], q: [f32], threshold: f64) -> Option<(str, f64)> {
+    // Match SemanticCache ORDER BY id DESC tie-breaking by scanning newest -> oldest
+    let best = -1.0
+    let best_label = ""
+    let i = vecs.len
+    while i > 0u64 {
+        i -= 1u64
+        let sim = sc_brute_cosine(vecs[i].view_of(), q)
+        if sim > best {
+            best = sim
+            best_label = labels[i].clone()
+        }
+    }
+    if best >= threshold && !best_label.is_empty() { .Some((best_label, best)) } else { .None }
+}
+
+priv fn assert_sc_parity_for_dim(dim: u64, mut seed: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { bsqlite.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("ov-sc-par-")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let c = SemanticCache.open(std.path.join(dir.path(), "sc.db"))?
+    defer SemanticCache.close(move c)
+
+    let vecs: Vec<Vec<f32>> = []
+    let labels: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 24u64 {
+        let v = sc_rand_vec(mut seed, dim)
+        let lbl = "row-${std.text.show(i)}"
+        assert SemanticCache.store(mut c, "sp", "md", v.view_of(), lbl, 60_000i64)?
+        vecs.push(move v)
+        labels.push(lbl)
+        i += 1u64
+    }
+
+    // Exact tie-breaking: re-insert copy of row-3 under a newer label -> newer id must win
+    let dup = vecs[3u64].clone()
+    assert SemanticCache.store(mut c, "sp", "md", dup.view_of(), "row-3-newer", 60_000i64)?
+    vecs.push(move dup)
+    labels.push("row-3-newer")
+
+    // Adversarial tail-only vector when dim > 256 (zeros in prefix, signal only in tail!)
+    if dim > 256u64 {
+        let tail_only = Vec.with_capacity(dim)
+        let j: u64 = 0u64
+        while j < dim {
+            tail_only.push(if j < 256u64 { 0.0f32 } else if j == dim - 1u64 { 1.0f32 } else { 0.0f32 })
+            j += 1u64
+        }
+        assert SemanticCache.store(mut c, "sp", "md", tail_only.view_of(), "tail-only", 60_000i64)?
+        vecs.push(move tail_only)
+        labels.push("tail-only")
+
+        // Prefix distractor: identical prefix to row-0, negated tail
+        let distractor = vecs[0u64].clone()
+        let k: u64 = 256u64
+        while k < dim {
+            distractor[k] = -distractor[k]
+            k += 1u64
+        }
+        assert SemanticCache.store(mut c, "sp", "md", distractor.view_of(), "prefix-distractor", 60_000i64)?
+        vecs.push(move distractor)
+        labels.push("prefix-distractor")
+    }
+
+    // Build test queries: exact hits, slightly perturbed hits, misses, tie query, tail-only query, scaled extremes
+    let queries: Vec<Vec<f32>> = []
+    queries.push(vecs[0u64].clone())
+    queries.push(vecs[3u64].clone())
+    let near = vecs[10u64].clone()
+    near[0u64] = near[0u64] + 0.01f32
+    queries.push(move near)
+    queries.push(sc_rand_vec(mut seed, dim))
+    let scaled_hi = vecs[5u64].clone()
+    let m: u64 = 0u64
+    while m < dim {
+        scaled_hi[m] = scaled_hi[m] * 1.0e18f32
+        m += 1u64
+    }
+    queries.push(move scaled_hi)
+    if dim > 256u64 {
+        queries.push(vecs[25u64].clone()) // tail-only exact query!
+    }
+
+    for q in queries {
+        let got = SemanticCache.lookup(mut c, "sp", "md", q.view_of(), SEMANTIC_THRESHOLD)?
+        let expected = sc_brute_best(vecs.view_of(), labels.view_of(), q.view_of(), SEMANTIC_THRESHOLD)
+        match (got, expected) {
+            (.Some(g), .Some((elbl, esim))) => {
+                assert g.status == SEMANTIC_HIT
+                assert g.content == elbl
+                let diff = if g.similarity >= esim { g.similarity - esim } else { esim - g.similarity }
+                assert diff < 1.0e-5
+            }
+            (.None, .None) => ()
+            _ => { assert false }
+        }
+    }
+}
+
+test "semantic cache differential parity across dims 1, 2, 7, 255, 256, 257, 1536 and adversarial vectors" {
+    provide { std.sys.Host } {
+        let seed: u64 = 0x123456789ABCDEF0u64
+        let dims: [u64; 7] = [1u64, 2u64, 7u64, 255u64, 256u64, 257u64, 1536u64]
+        for d in dims {
+            assert_sc_parity_for_dim(d, mut seed)?
+        }
+    }
+}
+
+test "semantic cache respects in-memory expiry without db writes and future created timestamps" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-sc-exp-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "sc.db")
+        let c = SemanticCache.open(path.clone())?
+        defer SemanticCache.close(move c)
+        let v: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+        assert SemanticCache.store(mut c, "sp", "md", v.view_of(), "short-lived", 70i64)?
+        let first = SemanticCache.lookup(mut c, "sp", "md", v.view_of(), SEMANTIC_THRESHOLD)?
+        assert first is .Some(_)
+        std.time.sleep(std.time.millis(100i64))
+        // No writes occurred; cached slot must still filter out expired entry by expires <= now
+        assert SemanticCache.lookup(mut c, "sp", "md", v.view_of(), SEMANTIC_THRESHOLD)? is .None
+
+        // Future-created row becomes visible only once now >= created
+        let future_v: Vec<f32> = [0.0f32, 1.0f32, 0.0f32, 0.0f32]
+        let now = router_wall_ms()
+        let raw_db = bloodkit.sqlite.open_wal_db(path.clone())?
+        defer bsqlite.Database.close(move raw_db)
+        let params = semantic_store_params("sp", "md", future_v.view_of(), "from-future", now + 80i64, 60_000i64)
+        let _ = raw_db.exec_params("INSERT INTO semantic_cache(scope, model, embedding, content, created, expires) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params.view_of())?
+        assert SemanticCache.lookup(mut c, "sp", "md", future_v.view_of(), SEMANTIC_THRESHOLD)? is .None
+        std.time.sleep(std.time.millis(110i64))
+        let later = SemanticCache.lookup(mut c, "sp", "md", future_v.view_of(), SEMANTIC_THRESHOLD)?
+        let .Some(m) = later else { assert false; return }
+        assert m.content == "from-future"
+    }
+}
+
+test "semantic cache reloads cleanly on external WAL writes, deletes, updates, and multi-scope slot eviction" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-sc-wal-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "sc.db")
+        let c1 = SemanticCache.open(path.clone())?
+        defer SemanticCache.close(move c1)
+        let c2 = SemanticCache.open(path.clone())?
+        defer SemanticCache.close(move c2)
+
+        let v1: Vec<f32> = [1.0f32, 0.1f32, 0.0f32]
+        let v2: Vec<f32> = [1.0f32, 0.0f32, 0.0f32]
+        assert SemanticCache.store(mut c1, "t1", "m1", v1.view_of(), "from-c1", 60_000i64)?
+        let h1 = SemanticCache.lookup(mut c1, "t1", "m1", v2.view_of(), SEMANTIC_THRESHOLD)?
+        let .Some(m1) = h1 else { assert false; return }
+        assert m1.content == "from-c1"
+
+        // External connection inserts exact match v2 -> c1 must invalidate & reload
+        assert SemanticCache.store(mut c2, "t1", "m1", v2.view_of(), "from-c2", 60_000i64)?
+        let h2 = SemanticCache.lookup(mut c1, "t1", "m1", v2.view_of(), SEMANTIC_THRESHOLD)?
+        let .Some(m2) = h2 else { assert false; return }
+        assert m2.content == "from-c2"
+
+        // External raw SQL DELETE removes v2 -> c1 must reload and fall back to v1
+        let raw_db = bloodkit.sqlite.open_wal_db(path.clone())?
+        defer bsqlite.Database.close(move raw_db)
+        let _ = raw_db.exec("DELETE FROM semantic_cache WHERE content = 'from-c2'")?
+        let h3 = SemanticCache.lookup(mut c1, "t1", "m1", v2.view_of(), SEMANTIC_THRESHOLD)?
+        let .Some(m3) = h3 else { assert false; return }
+        assert m3.content == "from-c1"
+
+        // External raw SQL UPDATE changes content -> c1 sees updated content
+        let _ = raw_db.exec("UPDATE semantic_cache SET content = 'updated-raw' WHERE content = 'from-c1'")?
+        let h4 = SemanticCache.lookup(mut c1, "t1", "m1", v2.view_of(), SEMANTIC_THRESHOLD)?
+        let .Some(m4) = h4 else { assert false; return }
+        assert m4.content == "updated-raw"
+
+        // Exceed SEMANTIC_CACHE_MAX_SLOTS (4) across 6 distinct scopes
+        let s: u64 = 0u64
+        while s < 6u64 {
+            let sc = "scope-${std.text.show(s)}"
+            let ans = "ans-${std.text.show(s)}"
+            assert SemanticCache.store(mut c1, sc, "m1", v2.view_of(), ans, 60_000i64)?
+            s += 1u64
+        }
+        s = 0u64
+        while s < 6u64 {
+            let sc = "scope-${std.text.show(s)}"
+            let ans = "ans-${std.text.show(s)}"
+            let r = SemanticCache.lookup(mut c1, sc, "m1", v2.view_of(), SEMANTIC_THRESHOLD)?
+            let .Some(m) = r else { assert false; return }
+            assert m.content == ans
+            s += 1u64
+        }
+    }
+}
+
+test "semantic cache incremental store preserves slots, tie-breaks newest id, evicts at cap, and catches cross-handle writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-sc-inc-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "sc.db")
+        let c1 = SemanticCache.open(path.clone())?
+        defer SemanticCache.close(move c1)
+        let c2 = SemanticCache.open(path.clone())?
+        defer SemanticCache.close(move c2)
+
+        let v_a: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let v_b: Vec<f32> = [0.0f32, 1.0f32, 0.0f32, 0.0f32]
+        let v_c: Vec<f32> = [0.0f32, 0.0f32, 1.0f32, 0.0f32]
+        let v_d: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        assert SemanticCache.store(mut c1, "s1", "m1", v_a.view_of(), "a-old", 60_000i64)?
+        assert SemanticCache.store(mut c1, "s2", "m1", v_b.view_of(), "s2-keep", 60_000i64)?
+
+        // Warm both slots so c1.slots has 2 loaded slots
+        assert SemanticCache.lookup(mut c1, "s1", "m1", v_a.view_of(), SEMANTIC_THRESHOLD)? is .Some(_)
+        assert SemanticCache.lookup(mut c1, "s2", "m1", v_b.view_of(), SEMANTIC_THRESHOLD)? is .Some(_)
+        assert c1.slots.len() == 2u64
+        let gen_before = c1.local_gen
+
+        // Same-connection stores must update incrementally without bumping local_gen or wiping s2
+        assert SemanticCache.store(mut c1, "s1", "m1", v_a.view_of(), "a-newer", 60_000i64)?
+        assert SemanticCache.store(mut c1, "s1", "m1", v_c.view_of(), "c-val", 60_000i64)?
+        assert c1.local_gen == gen_before
+        assert c1.slots.len() == 2u64
+
+        // Exact tie-breaking must pick newer id even though it was appended incrementally
+        let .Some(m_tie) = SemanticCache.lookup(mut c1, "s1", "m1", v_a.view_of(), SEMANTIC_THRESHOLD)? else { assert false; return }
+        assert m_tie.content == "a-newer"
+        let .Some(m_c) = SemanticCache.lookup(mut c1, "s1", "m1", v_c.view_of(), SEMANTIC_THRESHOLD)? else { assert false; return }
+        assert m_c.content == "c-val"
+        let .Some(m_s2) = SemanticCache.lookup(mut c1, "s2", "m1", v_b.view_of(), SEMANTIC_THRESHOLD)? else { assert false; return }
+        assert m_s2.content == "s2-keep"
+
+        // Cross-handle write BEFORE c1.store() must NOT be masked by incremental update
+        assert SemanticCache.store(mut c2, "s1", "m1", v_d.view_of(), "from-c2-before-c1-store", 60_000i64)?
+        assert SemanticCache.store(mut c1, "s1", "m1", v_b.view_of(), "from-c1-after-c2", 60_000i64)?
+        assert c1.local_gen > gen_before
+        let .Some(m_c2) = SemanticCache.lookup(mut c1, "s1", "m1", v_d.view_of(), SEMANTIC_THRESHOLD)? else { assert false; return }
+        assert m_c2.content == "from-c2-before-c1-store"
+        let .Some(m_c1b) = SemanticCache.lookup(mut c1, "s1", "m1", v_b.view_of(), SEMANTIC_THRESHOLD)? else { assert false; return }
+        assert m_c1b.content == "from-c1-after-c2"
+
+        // Cap eviction test: seed 2000 rows in s3, warm slot, then store 3 new rows -> oldest 3 evicted in-memory too
+        let seed: u64 = 0x55AA112233445566u64
+        let first_vec = sc_rand_vec(mut seed, 16u64)
+        let now = router_wall_ms()
+        let batch = Vec.with_capacity<Vec<bsqlite.OwnedVal>>(2000u64)
+        batch.push(semantic_store_params("s3", "m1", first_vec.view_of(), "oldest-0", now, 60_000i64))
+        for k in 1u64..2000u64 {
+            let rv = sc_rand_vec(mut seed, 16u64)
+            batch.push(semantic_store_params("s3", "m1", rv.view_of(), "fill-${k}", now, 60_000i64))
+        }
+        let _ = bloodkit.sqlite.batch_insert_in_tx(
+            mut c1.db,
+            "INSERT INTO semantic_cache(scope, model, embedding, content, created, expires) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            batch.view_of(),
+            mut c1.busy,
+        )?
+        // Trigger reload for s3 after raw batch insert, then verify incremental eviction
+        c1.local_gen += 1u64
+        let .Some(m_old0) = SemanticCache.lookup(mut c1, "s3", "m1", first_vec.view_of(), SEMANTIC_THRESHOLD)? else { assert false; return }
+        assert m_old0.content == "oldest-0"
+        let gen_s3 = c1.local_gen
+        let newest_v = sc_rand_vec(mut seed, 16u64)
+        assert SemanticCache.store(mut c1, "s3", "m1", newest_v.view_of(), "newest-2000", 60_000i64)?
+        assert c1.local_gen == gen_s3
+        // oldest-0 was evicted from both DB and in-memory slot; newest-2000 hits immediately
+        assert SemanticCache.lookup(mut c1, "s3", "m1", first_vec.view_of(), SEMANTIC_THRESHOLD)? is .None
+        let .Some(m_new) = SemanticCache.lookup(mut c1, "s3", "m1", newest_v.view_of(), SEMANTIC_THRESHOLD)? else { assert false; return }
+        assert m_new.content == "newest-2000"
+    }
+}
+
+priv fn sc_schema_signature(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT type, name, tbl_name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")?
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    for row in rs.rows {
+        out.push_str(bloodkit.sqlite.row_str(row, 0u64))
+        out.push_byte(':')
+        out.push_str(bloodkit.sqlite.row_str(row, 1u64))
+        out.push_byte(':')
+        out.push_str(bloodkit.sqlite.row_str(row, 2u64))
+        out.push_byte(';')
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "semantic cache stamps user_version=1 on fresh DB and upgrades legacy v0 DBs with exact schema parity" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-sc-v1-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let v_a: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let v_b: Vec<f32> = [0.0f32, 1.0f32, 0.0f32, 0.0f32]
+
+        // 1. Fresh DB stamps user_version=1 and initializes semantic_cache_meta
+        let fresh_path = std.path.join(dir.path(), "fresh.db")
+        let fresh_sig = ""
+        {
+            let cf = SemanticCache.open(fresh_path.clone())?
+            defer SemanticCache.close(move cf)
+            assert bloodkit.sqlite.current_user_version(mut cf.db)? == 1i64
+            let meta = cf.db.query("SELECT gen FROM semantic_cache_meta WHERE id = 1")?
+            assert !meta.rows.is_empty() && bloodkit.sqlite.row_i64(meta.rows[0u64], 0u64) == 1i64
+            fresh_sig = sc_schema_signature(mut cf.db)?
+            assert SemanticCache.store(mut cf, "sp", "md", v_a.view_of(), "fresh-hit", 60_000i64)?
+            let .Some(hit) = SemanticCache.lookup(mut cf, "sp", "md", v_a.view_of(), SEMANTIC_THRESHOLD)? else { assert false; return }
+            assert hit.content == "fresh-hit"
+        }
+
+        // 2. Legacy v0 DB (pre-existing table + rows + pre-existing meta gen=42, user_version=0)
+        let leg_path = std.path.join(dir.path(), "legacy_v0.db")
+        {
+            let raw = bloodkit.sqlite.open_wal_db(leg_path.clone())?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("CREATE TABLE semantic_cache(id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, model TEXT NOT NULL, embedding BLOB NOT NULL, content TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL)")?
+            let _ = raw.exec("CREATE TABLE semantic_cache_meta (id INTEGER PRIMARY KEY CHECK(id=1), gen INTEGER NOT NULL)")?
+            let _ = raw.exec("INSERT INTO semantic_cache_meta (id, gen) VALUES (1, 42)")?
+            let params = semantic_store_params("sp", "md", v_a.view_of(), "legacy-row", router_wall_ms(), 60_000i64)
+            let _ = raw.exec_params("INSERT INTO semantic_cache(scope, model, embedding, content, created, expires) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params.view_of())?
+            let _ = raw.exec("PRAGMA user_version = 0")?
+        }
+        {
+            let cl = SemanticCache.open(leg_path.clone())?
+            defer SemanticCache.close(move cl)
+            assert bloodkit.sqlite.current_user_version(mut cl.db)? == 1i64
+            assert sc_schema_signature(mut cl.db)? == fresh_sig
+            // Pre-existing meta gen=42 preserved, counts backfilled to 1
+            let meta = cl.db.query("SELECT gen FROM semantic_cache_meta WHERE id = 1")?
+            assert bloodkit.sqlite.row_i64(meta.rows[0u64], 0u64) == 42i64
+            let cnt = cl.db.query("SELECT n FROM semantic_cache_counts WHERE scope='sp' AND model='md'")?
+            assert bloodkit.sqlite.row_i64(cnt.rows[0u64], 0u64) == 1i64
+            let .Some(old_hit) = SemanticCache.lookup(mut cl, "sp", "md", v_a.view_of(), SEMANTIC_THRESHOLD)? else { assert false; return }
+            assert old_hit.content == "legacy-row"
+            assert SemanticCache.store(mut cl, "sp", "md", v_b.view_of(), "post-upgrade", 60_000i64)?
+            let .Some(new_hit) = SemanticCache.lookup(mut cl, "sp", "md", v_b.view_of(), SEMANTIC_THRESHOLD)? else { assert false; return }
+            assert new_hit.content == "post-upgrade"
+            let cnt2 = cl.db.query("SELECT n FROM semantic_cache_counts WHERE scope='sp' AND model='md'")?
+            assert bloodkit.sqlite.row_i64(cnt2.rows[0u64], 0u64) == 2i64
+        }
+    }
+}
+
+test "semantic cache warm open skips DDL and completes read-only under an active WAL writer lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ov-sc-lock-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "sc.db")
+        let v: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+        {
+            let seed = SemanticCache.open(path.clone())?
+            defer SemanticCache.close(move seed)
+            assert SemanticCache.store(mut seed, "sp", "md", v.view_of(), "warm-val", 60_000i64)?
+        }
+        let ready = std.path.join(dir.path(), "lock.ready")
+        let ready_c = ready.clone()
+        let lock_path = path.clone()
+        let open_ok = false
+        let lookup_ok = false
+        let elapsed_ms: u64 = 9999u64
+        scope {
+            let holder = fork {
+                let ldb = bloodkit.sqlite.open_wal_db(lock_path)?
+                defer bsqlite.Database.close(move ldb)
+                let _ = ldb.exec("BEGIN IMMEDIATE")?
+                let _ = try std.sys.Fs.write(ready_c, [49u8])
+                std.time.sleep(std.time.millis(180i64))
+                let _ = ldb.exec("COMMIT")?
+            }
+            let wait: u64 = 0u64
+            while wait < 2_000u64 && !(std.sys.Fs.exists(ready) ?? false) {
+                std.time.sleep(std.time.millis(1i64))
+                wait += 1u64
+            }
+            let t0 = std.sys.Clock.now()
+            let opened = try SemanticCache.open(path.clone())
+            elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+            match move opened {
+                .Ok(warm) => {
+                    open_ok = true
+                    if (try SemanticCache.lookup(mut warm, "sp", "md", v.view_of(), SEMANTIC_THRESHOLD)) is .Ok(.Some(m)) {
+                        lookup_ok = m.content == "warm-val"
+                    }
+                    SemanticCache.close(move warm)
+                }
+                .Err(_) => ()
+            }
+            let _ = std.tasks.Task.join(move holder)
+        }
+        assert open_ok && lookup_ok
+        // Must NOT stall on the 180 ms writer lock
+        assert elapsed_ms < 120u64
+    }
+}

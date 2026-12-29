@@ -1,0 +1,196 @@
+namespace openvein.router
+
+// Wire JSON tests: multimodal parts, cache_control, tool_choice, stop/top_p/seed
+// and reasoning across the OpenAI, Anthropic, Gemini and Ollama adapters.
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if nb.len == 0u64 || nb.len > hb.len { return 0u64 }
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i + nb.len <= hb.len {
+        if std.bytes.eq(hb[i..(i + nb.len)], nb) { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+priv fn mm_parts() -> Vec<openvein.core.ContentPart> {
+    [
+        .ImageBase64 { media_type: "image/png", data: "aGVsbG8=" },
+        .ImageUrl { url: "https://img.example.test/cat.png", detail: "low" },
+        .DocumentBase64 { media_type: "application/pdf", data: "JVBERi0x", title: "spec" },
+    ]
+}
+
+priv fn mm_req(model: str, choice: openvein.core.ToolChoice) -> openvein.core.CompletionRequest {
+    openvein.core.CompletionRequest {
+        model: model.clone(),
+        messages: [
+            openvein.core.msg_system("Be brief."),
+            openvein.core.msg_user_parts("Describe these", mm_parts()),
+        ],
+        tools: [sample_weather_tool()],
+        tool_choice: choice.clone(),
+        stop: ["END"],
+        top_p: .Some(0.5),
+        seed: .Some(7i64),
+    }
+}
+
+priv fn local_image_req(choice: openvein.core.ToolChoice) -> openvein.core.CompletionRequest {
+    openvein.core.CompletionRequest {
+        model: "llava",
+        messages: [openvein.core.msg_user_parts("What is this?", [
+            .ImageBase64 { media_type: "image/png", data: "aGVsbG8=" },
+            .ImageUrl { url: "data:image/jpeg;base64,AAAA", detail: "" },
+        ])],
+        tools: [sample_weather_tool(), openvein.core.ToolDef { name: "noop", description: "n", parameters_schema_json: "{}" }],
+        tool_choice: choice.clone(),
+        stop: ["END"],
+        top_p: .Some(0.5),
+        seed: .Some(7i64),
+        reasoning_effort: .Low,
+    }
+}
+
+test "openai encodes multimodal parts, stop/top_p/seed, tool_choice and reasoning_effort" {
+    let target = openvein.core.RouteTarget { provider: .OpenAI, model: "gpt-4o" }
+    let req = mm_req("gpt-4o", .Named { name: "get_weather" })
+    req.reasoning_effort = .Medium
+    let body = build_openai_plan(target, req, "dummy-openai-token").body_json
+    assert str_contains(body, "\"content\":[{\"type\":\"text\",\"text\":\"Describe these\"}")
+    assert str_contains(body, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,aGVsbG8=\"}}")
+    assert str_contains(body, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://img.example.test/cat.png\",\"detail\":\"low\"}}")
+    assert str_contains(body, "{\"type\":\"file\",\"file\":{\"filename\":\"spec\",\"file_data\":\"data:application/pdf;base64,JVBERi0x\"}}")
+    assert str_contains(body, "\"content\":\"Be brief.\"")
+    assert str_contains(body, "\"stop\":[\"END\"]")
+    assert str_contains(body, "\"top_p\":0.5")
+    assert str_contains(body, "\"seed\":7")
+    assert str_contains(body, "\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}")
+    assert str_contains(body, "\"reasoning_effort\":\"medium\"")
+
+    let none_body = build_openai_plan(target, mm_req("gpt-4o", .None), "dummy-openai-token").body_json
+    assert str_contains(none_body, "\"tool_choice\":\"none\"")
+    let req_body = build_openai_plan(target, mm_req("gpt-4o", .Required), "dummy-openai-token").body_json
+    assert str_contains(req_body, "\"tool_choice\":\"required\"")
+
+    let plain = openvein.core.CompletionRequest { model: "gpt-4o", messages: [openvein.core.msg_user("hi")] }
+    let plain_body = build_openai_plan(target, plain, "dummy-openai-token").body_json
+    assert str_contains(plain_body, "\"content\":\"hi\"")
+    assert !str_contains(plain_body, "tool_choice")
+    assert !str_contains(plain_body, "\"stop\"")
+    assert !str_contains(plain_body, "reasoning")
+
+    let or_target = openvein.core.RouteTarget { provider: .OpenRouter, model: "x/y" }
+    let or_req = mm_req("x/y", .Auto)
+    or_req.reasoning_effort = .High
+    let or_body = build_openai_plan(or_target, or_req, "dummy-openrouter-token").body_json
+    assert str_contains(or_body, "\"reasoning\":{\"effort\":\"high\"}")
+    assert !str_contains(or_body, "tool_choice")
+}
+
+test "anthropic encodes image/document blocks, cache_control breakpoints, tool_choice and thinking" {
+    let target = openvein.core.RouteTarget { provider: .Anthropic, model: "claude-sonnet-4" }
+    let req = mm_req("claude-sonnet-4", .Required)
+    req.cache_control = .Ephemeral
+    req.metadata = [openvein.core.MetaEntry { key: "user_id", value: "u-42" }]
+    let body = build_anthropic_plan(target, req, "dummy-anthropic-token").body_json
+    assert str_contains(body, "\"system\":[{\"type\":\"text\",\"text\":\"Be brief.\",\"cache_control\":{\"type\":\"ephemeral\"}}]")
+    assert str_contains(body, "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"aGVsbG8=\"}}")
+    assert str_contains(body, "{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"https://img.example.test/cat.png\"}}")
+    assert str_contains(body, "{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"application/pdf\",\"data\":\"JVBERi0x\"},\"title\":\"spec\",\"cache_control\":{\"type\":\"ephemeral\"}}")
+    assert count_occurrences(body, "\"cache_control\"") == 3u64
+    assert str_contains(body, "\"stop_sequences\":[\"END\"]")
+    assert str_contains(body, "\"top_p\":0.5")
+    assert str_contains(body, "\"tool_choice\":{\"type\":\"any\"}")
+    assert str_contains(body, "\"metadata\":{\"user_id\":\"u-42\"}")
+    assert !str_contains(body, "\"thinking\"")
+
+    let named = build_anthropic_plan(target, mm_req("claude-sonnet-4", .Named { name: "get_weather" }), "dummy-anthropic-token").body_json
+    assert str_contains(named, "\"tool_choice\":{\"type\":\"tool\",\"name\":\"get_weather\"}")
+    assert !str_contains(named, "cache_control")
+
+    let think_req = openvein.core.CompletionRequest {
+        model: "claude-sonnet-4",
+        messages: [openvein.core.msg_user("plan it")],
+        max_tokens: 1000u32,
+        top_p: .Some(0.5),
+        reasoning_effort: .Low,
+    }
+    let think = build_anthropic_plan(target, think_req, "dummy-anthropic-token").body_json
+    assert str_contains(think, "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":1024}")
+    assert str_contains(think, "\"max_tokens\":2024")
+    assert !str_contains(think, "\"temperature\"")
+    assert !str_contains(think, "\"top_p\"")
+    assert str_contains(think, "\"content\":\"plan it\"")
+}
+
+test "anthropic text/plain documents decode to text sources" {
+    let target = openvein.core.RouteTarget { provider: .Anthropic, model: "claude-sonnet-4" }
+    let req = openvein.core.CompletionRequest {
+        model: "claude-sonnet-4",
+        messages: [openvein.core.msg_user_parts("", [.DocumentBase64 { media_type: "text/plain", data: "aGVsbG8gd29ybGQ=", title: "" }])],
+    }
+    let body = build_anthropic_plan(target, req, "dummy-anthropic-token").body_json
+    assert str_contains(body, "{\"type\":\"document\",\"source\":{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":\"hello world\"}}")
+    assert !str_contains(body, "{\"type\":\"text\",\"text\":\"\"}")
+}
+
+test "gemini encodes inlineData/fileData parts, generationConfig extras, thinkingConfig and toolConfig" {
+    let target = openvein.core.RouteTarget { provider: .Gemini, model: "gemini-2.5-flash" }
+    let req = mm_req("gemini-2.5-flash", .Named { name: "get_weather" })
+    req.reasoning_effort = .Medium
+    let body = build_gemini_plan(target, req, "dummy-gemini-token").body_json
+    assert str_contains(body, "\"parts\":[{\"text\":\"Describe these\"},{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"aGVsbG8=\"}}")
+    assert str_contains(body, "{\"fileData\":{\"mimeType\":\"image/png\",\"fileUri\":\"https://img.example.test/cat.png\"}}")
+    assert str_contains(body, "{\"inlineData\":{\"mimeType\":\"application/pdf\",\"data\":\"JVBERi0x\"}}")
+    assert str_contains(body, "\"stopSequences\":[\"END\"]")
+    assert str_contains(body, "\"topP\":0.5")
+    assert str_contains(body, "\"seed\":7")
+    assert str_contains(body, "\"thinkingConfig\":{\"thinkingBudget\":4096,\"includeThoughts\":true}")
+    assert str_contains(body, "\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\",\"allowedFunctionNames\":[\"get_weather\"]}}")
+    let none_body = build_gemini_plan(target, mm_req("gemini-2.5-flash", .None), "dummy-gemini-token").body_json
+    assert str_contains(none_body, "\"functionCallingConfig\":{\"mode\":\"NONE\"}")
+    let auto_body = build_gemini_plan(target, mm_req("gemini-2.5-flash", .Auto), "dummy-gemini-token").body_json
+    assert !str_contains(auto_body, "toolConfig")
+    assert !str_contains(auto_body, "thinkingConfig")
+}
+
+test "ollama encodes images, think, options extras and filters tools by tool_choice" {
+    let target = openvein.core.RouteTarget { provider: .Ollama, model: "llava" }
+    let body = build_ollama_plan(target, local_image_req(.Named { name: "noop" })).body_json
+    assert str_contains(body, "\"content\":\"What is this?\",\"images\":[\"aGVsbG8=\",\"AAAA\"]")
+    assert str_contains(body, "\"think\":true")
+    assert str_contains(body, "\"stop\":[\"END\"]")
+    assert str_contains(body, "\"top_p\":0.5")
+    assert str_contains(body, "\"seed\":7")
+    assert str_contains(body, "\"name\":\"noop\"")
+    assert !str_contains(body, "get_weather")
+    let none_body = build_ollama_plan(target, local_image_req(.None)).body_json
+    assert !str_contains(none_body, "\"tools\"")
+    let auto_body = build_ollama_plan(target, local_image_req(.Auto)).body_json
+    assert str_contains(auto_body, "get_weather") && str_contains(auto_body, "\"name\":\"noop\"")
+}
+
+test "provider limits reject unsupported parts and too many stop sequences before dispatch" {
+    let ollama = openvein.core.RouteTarget { provider: .Ollama, model: "llava" }
+    let remote = openvein.core.CompletionRequest {
+        model: "llava",
+        messages: [openvein.core.msg_user_parts("x", [.ImageUrl { url: "https://img.example.test/a.png", detail: "" }])],
+    }
+    let .Err(e1) = build_provider_plan(ollama, remote, "") else { assert false; return }
+    assert e1.code == "unsupported_content_part"
+    let oa = openvein.core.RouteTarget { provider: .OpenAI, model: "gpt-4o" }
+    let five = openvein.core.CompletionRequest {
+        model: "gpt-4o",
+        messages: [openvein.core.msg_user("x")],
+        stop: ["a", "b", "c", "d", "e"],
+    }
+    let .Err(e2) = build_provider_plan(oa, five, "dummy-openai-token") else { assert false; return }
+    assert e2.code == "invalid_request"
+    let anth = openvein.core.RouteTarget { provider: .Anthropic, model: "claude-sonnet-4" }
+    assert build_provider_plan(anth, five, "dummy-anthropic-token").is_ok()
+    assert message_text(openvein.core.msg_user_parts("a", [.Text { text: "b" }])) == "a\nb"
+}

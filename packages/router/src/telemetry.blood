@@ -1,0 +1,170 @@
+namespace openvein.router
+
+const DEFAULT_TELEMETRY_MAX_BYTES: u64 = 10_485_760u64
+const DEFAULT_TELEMETRY_MAX_FILES: u64 = 5u64
+const ROUTER_SERVICE_NAME: str = "openvein.router"
+
+pub struct RouterTelemetry {
+    priv sink: bloodkit.otel_sink.RotatingSink
+    pub project_id: str
+    pub service: str
+}
+
+priv fn write_provider_model(mut w: std.json.Writer, prov: str, clean_model: str) {
+    w.begin_object()
+    w.field_str("provider", prov)
+    w.field_str("model", clean_model)
+}
+
+priv fn encode_completion_attrs(
+    prov: str,
+    clean_model: str,
+    session_id: str,
+    request_model: str,
+    res: openvein.core.CompletionResponse,
+) -> str {
+    let w = std.json.Writer.with_capacity(256u64)
+    write_provider_model(mut w, prov, clean_model)
+    w.field_str("session_id", redact_text(session_id))
+    w.field_str("gen_ai.system", prov)
+    w.field_str("gen_ai.operation.name", "chat")
+    w.field_str("gen_ai.request.model", redact_text(request_model))
+    w.field_str("gen_ai.response.model", clean_model)
+    w.field_u64("gen_ai.usage.input_tokens", res.usage.input_tokens)
+    w.field_u64("gen_ai.usage.output_tokens", res.usage.output_tokens)
+    w.key("gen_ai.response.finish_reasons")
+    w.begin_array()
+    w.str(openvein.core.finish_reason_name(res.finish_reason))
+    w.end_array()
+    w.field_str("finish_reason", openvein.core.finish_reason_name(res.finish_reason))
+    w.field_u64("input_tokens", res.usage.input_tokens)
+    w.field_u64("output_tokens", res.usage.output_tokens)
+    w.field_u64("cached_tokens", res.usage.cached_tokens)
+    w.field_u64("cost_usd_micros", res.usage.cost_usd_micros)
+    w.field_u64("ttft_ms", res.ttft_ms)
+    w.field_bool("fallback_used", res.fallback_used)
+    w.field_u64("attempts", res.attempts.to_u64())
+    w.field_u64("raw_status", res.raw_status.to_u64())
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_metric_labels(prov: str, clean_model: str) -> str {
+    let w = std.json.Writer.with_capacity(96u64)
+    write_provider_model(mut w, prov, clean_model)
+    w.end_object()
+    w.finish()
+}
+
+priv fn format_router_metric(
+    t: RouterTelemetry,
+    id: str,
+    name: str,
+    value: f64,
+    unit: str,
+    labels_json: str,
+    ts_ms: i64,
+) -> str {
+    bloodkit.otel_sink.format_metric_jsonl(bloodkit.otel_sink.OtelMetric {
+        id: id.clone(),
+        project_id: t.project_id.clone(),
+        service: t.service.clone(),
+        name: name.clone(),
+        value: value,
+        unit: unit.clone(),
+        labels_json: labels_json.clone(),
+        ts_ms: ts_ms,
+    })
+}
+
+pub fn RouterTelemetry.open(
+    path: str,
+    project_id: str,
+) -> RouterTelemetry needs { std.sys.Fs } fails { bloodkit.otel_sink.OtelSinkError } {
+    let sink = bloodkit.otel_sink.open_sink(path, DEFAULT_TELEMETRY_MAX_BYTES, DEFAULT_TELEMETRY_MAX_FILES)?
+    let proj = project_id.trim()
+    RouterTelemetry {
+        sink: sink,
+        project_id: if proj.is_empty() { "openvein" } else { proj.clone() },
+        service: ROUTER_SERVICE_NAME,
+    }
+}
+
+/// Closes the sink's append file descriptor. Every opened `RouterTelemetry` must end here.
+pub fn RouterTelemetry.close(move t: RouterTelemetry) needs { std.sys.Fs } {
+    let RouterTelemetry { sink, .. } = move t
+    bloodkit.otel_sink.close_sink(move sink)
+}
+
+pub fn RouterTelemetry.emit_completion(
+    mut t: RouterTelemetry,
+    trace_id: str,
+    session_id: str,
+    res: openvein.core.CompletionResponse,
+    ts_ms: i64,
+) needs { std.sys.Fs } fails { bloodkit.otel_sink.OtelSinkError } {
+    emit_completion_models(mut t, trace_id, session_id, res.model, res, ts_ms)?
+}
+
+/// RouterHost middleware emits metadata without recording messages, tool
+/// arguments or responses. A routed request can have a different model alias.
+pub struct TelemetryMiddleware {}
+
+pub fn TelemetryMiddleware.after_response(
+    mut t: RouterTelemetry,
+    req: openvein.core.CompletionRequest,
+    res: openvein.core.CompletionResponse,
+    ts_ms: i64,
+) needs { std.sys.Fs } fails { bloodkit.otel_sink.OtelSinkError } {
+    emit_completion_models(mut t, host_trace_id(req), req.session_id, req.model, res, ts_ms)?
+}
+
+priv fn emit_completion_models(
+    mut t: RouterTelemetry,
+    trace_id: str,
+    session_id: str,
+    request_model: str,
+    res: openvein.core.CompletionResponse,
+    ts_ms: i64,
+) needs { std.sys.Fs } fails { bloodkit.otel_sink.OtelSinkError } {
+    let clean_trace = redact_text(trace_id)
+    let prov = openvein.core.provider_name(res.provider)
+    let clean_model = redact_text(res.model)
+    let attrs = encode_completion_attrs(prov, clean_model, session_id, request_model, res)
+    let labels = encode_metric_labels(prov, clean_model)
+    let span = bloodkit.otel_sink.OtelSpan {
+        id: "spn_${clean_trace}_${ts_ms}",
+        project_id: t.project_id.clone(),
+        trace_id: clean_trace.clone(),
+        service: t.service.clone(),
+        name: "llm.completion",
+        status: if res.finish_reason is .Error { "error" } else { "ok" },
+        duration_ms: res.latency_ms.to_f64(),
+        attrs_json: attrs,
+        ts_ms: ts_ms,
+    }
+    let total_tokens = res.usage.input_tokens.to_f64() + res.usage.output_tokens.to_f64()
+    let batch: Vec<str> = [
+        bloodkit.otel_sink.format_span_jsonl(span),
+        format_router_metric(t, "met_lat_${clean_trace}_${ts_ms}", "llm_latency_ms", res.latency_ms.to_f64(), "ms", labels, ts_ms),
+        format_router_metric(t, "met_tok_${clean_trace}_${ts_ms}", "llm_tokens_total", total_tokens, "tokens", labels, ts_ms),
+        format_router_metric(t, "met_cost_${clean_trace}_${ts_ms}", "llm_cost_usd_micros", res.usage.cost_usd_micros.to_f64(), "usd_micros", labels, ts_ms),
+    ]
+    let _ = bloodkit.otel_sink.emit_batch_jsonl(mut t.sink, batch)?
+}
+
+pub fn RouterTelemetry.emit_error(
+    mut t: RouterTelemetry,
+    err: openvein.core.RouterError,
+    ts_ms: i64,
+) needs { std.sys.Fs } fails { bloodkit.otel_sink.OtelSinkError } {
+    let otel_err = bloodkit.otel_sink.OtelError {
+        project_id: t.project_id.clone(),
+        service: t.service.clone(),
+        error_type: "${openvein.core.provider_name(err.provider)}:${err.code}",
+        message: redact_text(err.message),
+        ts_ms: ts_ms,
+    }
+    let line = bloodkit.otel_sink.format_error_jsonl(otel_err)
+    bloodkit.otel_sink.emit_jsonl(mut t.sink, line)?
+}

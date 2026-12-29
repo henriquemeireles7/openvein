@@ -1,0 +1,219 @@
+namespace openvein.pi
+
+// ---------------------------------------------------------------------------
+// glob / grep Built-ins: Jail, Symlink Loops, Binary, Huge Lines, Redaction
+// ---------------------------------------------------------------------------
+
+priv fn st_cfg(root: str, mode: ToolAccessMode) -> PiAgentConfig {
+    PiAgentConfig { workspace_root: root.clone(), tool_access: mode }
+}
+
+priv fn st_write(root: str, rel: str, body: str) needs { std.sys.Fs } {
+    let path = std.path.join(root, rel)
+    let parent = std.path.parent(path) catch { NotFound { .. } => root.clone() }
+    std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => {} }
+    std.sys.Fs.write(path, std.bytes.of_str(body)) catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn st_glob_args(pattern: str, path: str) -> str {
+    let w = std.json.Writer.with_capacity(64u64)
+    w.begin_object()
+    w.field_str("pattern", pattern)
+    if !path.is_empty() { w.field_str("path", path) }
+    w.end_object()
+    w.finish()
+}
+
+priv fn st_grep_args(pattern: str, extra: str) -> str {
+    let w = std.json.Writer.with_capacity(64u64)
+    w.begin_object()
+    w.field_str("pattern", pattern)
+    w.end_object()
+    let base = w.finish()
+    if extra.is_empty() { return base }
+    "${base[0u64..base.len() - 1u64]},${extra}}"
+}
+
+test "search: glob matches *, ?, ** and basename-anywhere, sorted, jailed" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-glob-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let ws = td.path().clone()
+        st_write(ws, "src/main.blood", "fn main")
+        st_write(ws, "src/lib/util.blood", "fn util")
+        st_write(ws, "src/lib/a1.txt", "a")
+        st_write(ws, "docs/readme.md", "# docs")
+        st_write(ws, ".git/config.blood", "ignored")
+        st_write(ws, "node_modules/x/index.blood", "ignored")
+        let cfg = st_cfg(ws, .ReadOnly)
+
+        assert exec_builtin_glob(cfg, st_glob_args("*.blood", "")) == .Ok("src/lib/util.blood\nsrc/main.blood")
+        assert exec_builtin_glob(cfg, st_glob_args("src/*.blood", "")) == .Ok("src/main.blood")
+        assert exec_builtin_glob(cfg, st_glob_args("src/**/*.blood", "")) == .Ok("src/lib/util.blood\nsrc/main.blood")
+        assert exec_builtin_glob(cfg, st_glob_args("**/a?.txt", "")) == .Ok("src/lib/a1.txt")
+        assert exec_builtin_glob(cfg, st_glob_args("*.blood", "src/lib")) == .Ok("src/lib/util.blood")
+        assert exec_builtin_glob(cfg, st_glob_args("*.rs", "")) == .Ok("no files matched")
+        // Regression: control bytes in names cannot forge extra result lines
+        st_write(ws, "docs/evil\nsrc/forged.blood", "fn forged")
+        assert exec_builtin_glob(cfg, st_glob_args("**/*.blood", "docs")) == .Ok("no files matched")
+        assert exec_builtin_grep(cfg, st_grep_args("forged", "")) == .Ok("no matches")
+
+        assert exec_builtin_glob(cfg, st_glob_args("*", ".git")) is .Err(_)
+        assert exec_builtin_grep(cfg, st_glob_args("ignored", ".git/config.blood")) is .Err(_)
+        let tiny = cfg.clone()
+        tiny.max_tool_output_bytes = 4u64
+        assert exec_builtin_glob(tiny, st_glob_args("**", "")) is .Ok(text) && text.len() <= 4u64
+        assert exec_builtin_grep(tiny, st_glob_args("fn", "")) is .Ok(text) && text.len() <= 4u64
+
+        // Traversal, absolute patterns, escaping base paths and bad modes fail closed
+        assert exec_builtin_glob(cfg, st_glob_args("../*", "")) is .Err(_)
+        assert exec_builtin_glob(cfg, st_glob_args("src/../../*", "")) is .Err(_)
+        assert exec_builtin_glob(cfg, st_glob_args("/etc/*", "")) is .Err(_)
+        assert exec_builtin_glob(cfg, st_glob_args("*", "../")) is .Err(_)
+        assert exec_builtin_glob(cfg, st_glob_args("*", "/etc")) is .Err(_)
+        assert exec_builtin_glob(cfg, st_glob_args("", "")) is .Err(_)
+        assert exec_builtin_glob(st_cfg(ws, .Disabled), st_glob_args("*", "")) is .Err(_)
+    }
+}
+
+test "search: symlinks are never followed (escape + loop) and caps truncate" {
+    provide { std.sys.Host } {
+        let base = std.r#test.TempDir.with_prefix("ov-pi-glob-sym-")?
+        defer std.test.TempDir.close_quiet(move base)
+        let ws = std.path.join(base.path(), "ws")
+        let outside = std.path.join(base.path(), "outside")
+        st_write(outside, "secret.blood", "needle outside")
+        st_write(ws, "inside.blood", "needle inside")
+        std.sys.Fs.symlink(outside, std.path.join(ws, "escape_dir"))?
+        std.sys.Fs.symlink(std.path.join(outside, "secret.blood"), std.path.join(ws, "escape.blood"))?
+        std.sys.Fs.symlink(ws, std.path.join(ws, "loop"))?
+        let cfg = st_cfg(ws, .ReadOnly)
+
+        assert exec_builtin_glob(cfg, st_glob_args("**/*.blood", "")) == .Ok("inside.blood")
+        let g = exec_builtin_grep(cfg, st_grep_args("needle", ""))
+        assert g == .Ok("inside.blood:1:needle inside")
+        assert exec_builtin_grep(cfg, st_grep_args("needle", "\"path\":\"escape_dir\"")) is .Err(_)
+        assert exec_builtin_grep(cfg, st_grep_args("needle", "\"path\":\"escape.blood\"")) is .Err(_)
+
+        // max_results caps output and reports truncation
+        let i: u64 = 0u64
+        while i < 12u64 {
+            st_write(ws, "many/f${i}.txt", "x")
+            i += 1u64
+        }
+        let capped = exec_builtin_glob(cfg, "{\"pattern\":\"many/*.txt\",\"max_results\":5}")
+        assert capped is .Ok(out) && out.contains("[truncated: showing first 5 matches]")
+        assert capped is .Ok(out) && out.lines().len() == 6u64
+    }
+}
+
+test "search: grep literal, ignore_case, glob filter, files_only, binary and huge lines" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-grep-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let ws = td.path().clone()
+        st_write(ws, "a.blood", "alpha\nfn Router.complete()\nomega")
+        st_write(ws, "b.txt", "router here\nnothing")
+        st_write(ws, "bin.dat", std.text.from_utf8_lossy([114u8, 111u8, 117u8, 116u8, 101u8, 114u8, 0u8, 1u8]))
+        let long = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < 5000u64 {
+            long.push_byte('z')
+            i += 1u64
+        }
+        long.push_str("router")
+        st_write(ws, "huge.txt", std.bytes.Bytes.into_str_lossy(move long))
+        let cfg = st_cfg(ws, .ReadOnly)
+
+        assert exec_builtin_grep(cfg, st_grep_args("Router", "")) == .Ok("a.blood:2:fn Router.complete()")
+        let ci = exec_builtin_grep(cfg, st_grep_args("ROUTER", "\"ignore_case\":true"))
+        assert ci is .Ok(out) && out.contains("a.blood:2:fn Router.complete()") && out.contains("b.txt:1:router here")
+        assert ci is .Ok(out) && out.contains("[skipped 1 binary file(s)]") && !out.contains("bin.dat:")
+        // Huge line is clipped to SEARCH_MAX_LINE_BYTES with an ellipsis
+        assert ci is .Ok(out) && out.contains("huge.txt:1:...zzzz") && out.contains("zzrouter")
+        assert ci is .Ok(out) && out.len() < 1024u64
+        let filtered = exec_builtin_grep(cfg, st_grep_args("router", "\"glob\":\"*.txt\",\"ignore_case\":true,\"files_only\":true"))
+        assert filtered == .Ok("b.txt\nhuge.txt")
+        assert exec_builtin_grep(cfg, st_grep_args("zzz-missing", "")) == .Ok("no matches")
+        assert exec_builtin_grep(cfg, st_grep_args("omega", "\"path\":\"a.blood\"")) == .Ok("a.blood:3:omega")
+        assert exec_builtin_grep(cfg, st_grep_args("", "")) is .Err(_)
+        assert exec_builtin_grep(cfg, st_grep_args("x", "\"glob\":\"../*\"")) is .Err(_)
+    }
+}
+
+test "search: grep redacts secrets and cannot be used as a secret oracle" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-grep-sec-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let ws = td.path().clone()
+        let p_a = "Bea"
+        let p_b = "rer "
+        let tok = "demo_secret_token_778899"
+        st_write(ws, "cfg.txt", "Authorization: ${p_a}${p_b}${tok}\nplain line")
+        let cfg = st_cfg(ws, .ReadOnly)
+
+        let hit = exec_builtin_grep(cfg, st_grep_args("Authorization", ""))
+        assert hit is .Ok(out) && out.contains("cfg.txt:1:") && out.contains("[REDACTED]") && !out.contains(tok)
+        // Probing for secret bytes must not reveal whether they matched
+        let probe = exec_builtin_grep(cfg, st_grep_args("demo_secret_tok", ""))
+        assert probe is .Ok(out) && !out.contains(tok) && !out.contains("cfg.txt:1")
+        assert probe == exec_builtin_grep(cfg, st_grep_args("not_present", ""))
+
+        // Regression: on a huge line the clip window must not cut a secret's prefix off
+        // (the bare token tail would then evade redaction).
+        let line = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < 400u64 {
+            line.push_byte('a')
+            i += 1u64
+        }
+        line.push_str(" Authorization: ${p_a}${p_b}demo")
+        i = 0u64
+        while i < 5000u64 {
+            line.push_byte('q')
+            i += 1u64
+        }
+        line.push_str("tail77 NEEDLE_MARK end")
+        st_write(ws, "long.txt", std.bytes.Bytes.into_str_lossy(move line))
+        let clipped = exec_builtin_grep(cfg, st_grep_args("NEEDLE_MARK", ""))
+        assert clipped is .Ok(out) && out.contains("long.txt:1:...") && out.contains("NEEDLE_MARK end")
+        assert clipped is .Ok(out) && !out.contains("tail77") && !out.contains("qqqq")
+    }
+}
+
+test "search: ReadOnly agent uses glob -> grep -> read via MockProvider script" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-search-agent-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let ws = td.path().clone()
+        st_write(ws, "pkg/router.blood", "fn route()\nfn pick_target()")
+        st_write(ws, "pkg/notes.md", "nothing here")
+        let router = openvein.router.Router.new(openvein.router.RouterConfig {
+            targets: [openvein.core.RouteTarget { provider: .Mock, model: "mock-ro", max_retries: 0u32 }],
+            retry_sleep_enabled: false,
+        })
+        let cfg = PiAgentConfig { workspace_root: ws.clone(), model: "mock-ro", tool_access: .ReadOnly, max_steps: 6u32 }
+        let turn: u32 = 0u32
+        let res = run_agent_with_mock(mut router, cfg, "where is pick_target defined?", default_noop_host_tool, |_t, req| {
+            turn += 1u32
+            let last = req.messages[req.messages.len() - 1u64].content
+            let call = if turn == 1u32 {
+                openvein.core.ToolCall { id: "g1", name: "glob", arguments_json: "{\"pattern\":\"**/*.blood\"}" }
+            } else if turn == 2u32 {
+                assert last.contains("pkg/router.blood")
+                openvein.core.ToolCall { id: "g2", name: "grep", arguments_json: "{\"pattern\":\"pick_target\"}" }
+            } else if turn == 3u32 {
+                assert last.contains("pkg/router.blood:2:fn pick_target()")
+                openvein.core.ToolCall { id: "g3", name: "read", arguments_json: "{\"path\":\"pkg/router.blood\",\"offset_line\":2}" }
+            } else {
+                assert last.contains("fn pick_target()")
+                return .Ok(openvein.core.CompletionResponse { provider: .Mock, model: "mock-ro", content: "pkg/router.blood line 2", finish_reason: .Stop })
+            }
+            .Ok(openvein.core.CompletionResponse { provider: .Mock, model: "mock-ro", finish_reason: .ToolCalls, tool_calls: [call] })
+        })
+        assert res.stop_reason == .Completed
+        assert res.tool_calls_executed == 3u32
+        assert res.tool_calls_rejected == 0u32
+        assert res.final_text == "pkg/router.blood line 2"
+    }
+}

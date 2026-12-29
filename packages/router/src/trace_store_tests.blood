@@ -1,0 +1,58 @@
+namespace openvein.router
+
+test "prompts: load markdown and versioned TOML without allowing traversal" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-prompt-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write_atomic(std.path.join(dir.path(), "ask.md"), "Hello {{name}}")?
+        let .Ok(md) = load_prompt(dir.path(), "ask") else { assert false; return }
+        assert md.label == "prod" && md.body == "Hello {{name}}"
+        std.sys.Fs.write_atomic(std.path.join(dir.path(), "ask.toml"), "label = 'staging'\nbody = 'Updated'\n")?
+        let .Ok(doc) = load_prompt(dir.path(), "ask") else { assert false; return }
+        assert doc.label == "staging" && doc.body == "Updated" && doc.version != md.version
+        assert load_prompt(dir.path(), "../ask") is .Err(_)
+        assert load_prompt(dir.path(), "unknown") is .Err(_)
+    }
+}
+
+test "traces: payload capture off by default and opt-in removes configured secrets" {
+    let cfg = RouterConfig { targets: [openvein.core.RouteTarget { provider: .Mock, model: "fixture", api_key_inline: "sensitive-fixture" }] }
+    assert trace_payload(cfg, "plain") == ""
+    cfg.trace_capture_payload = true
+    assert trace_payload(cfg, "plain") == "plain"
+    assert !trace_payload(cfg, "test sensitive-fixture").contains("sensitive-fixture")
+    assert !trace_payload(cfg, "password=example").contains("example")
+    cfg.targets[0].api_key_pool = [openvein.core.KeyLabel { label: "fixture" }]
+    assert trace_payload(cfg, "plain") == "[redacted]"
+    cfg.targets[0].api_key_pool.clear()
+    cfg.targets[0].vault_key_label = "fixture"
+    assert trace_payload(cfg, "plain") == "[redacted]"
+}
+
+test "traces: nested costs roll up once and a failed batch leaves no partial trace" {
+    provide { std.sys.Host } {
+        let router = Router.new(RouterConfig { targets: [], trace_enabled: true })
+        let root = Router.start_span(mut router, "agent.run")
+        let step = Router.start_span(mut router, "agent.step")
+        let one = Router.start_span(mut router, "llm.completion")
+        Router.end_span(mut router, one, true, 17u64)
+        Router.end_span(mut router, step, true, 0u64)
+        let two = Router.start_span(mut router, "llm.completion")
+        Router.end_span(mut router, two, false, 5u64)
+        Router.end_span(mut router, root, false, 0u64)
+        let ledger = UsageLedger.open_memory()?
+        defer UsageLedger.close(move ledger)
+        let spans = router.trace.spans
+        let dup: Vec<openvein.core.TraceSpan> = [spans[0].clone(), spans[0].clone()]
+        let rejected = try UsageLedger.record_spans(mut ledger, dup.view_of())
+        assert rejected is .Err(_)
+        assert UsageLedger.read_traces(mut ledger, "")?.is_empty()
+        assert UsageLedger.record_spans(mut ledger, spans.view_of())? == 4u64
+        let restored = UsageLedger.read_traces(mut ledger, spans[0].context.trace_id)?
+        assert restored == spans
+        assert restored[0].cost_usd_micros == 22u64 && restored[1].cost_usd_micros == 17u64
+        assert restored[1].context.parent_span_id == restored[0].context.span_id
+        assert restored[2].context.parent_span_id == restored[1].context.span_id
+        assert restored[3].context.parent_span_id == restored[0].context.span_id
+    }
+}

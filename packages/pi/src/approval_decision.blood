@@ -1,0 +1,54 @@
+namespace openvein.pi
+
+priv fn approvals_for_step(
+    cfg: PiAgentConfig,
+    active_tools: [openvein.core.ToolDef],
+    calls: [openvein.core.ToolCall],
+) -> Vec<openvein.core.ToolCall> {
+    let pending: Vec<openvein.core.ToolCall> = []
+    let ids = Set.new<str>()
+    let limit = agent_effective_max_tool_calls(cfg).to_u64()
+    let i: u64 = 0u64
+    for call in calls {
+        if i >= limit { break }
+        i += 1u64
+        if !agent_is_safe_call_id(call.id) || !ids.insert(call.id.trim().clone()) { continue }
+        let .Ok(def) = validate_tool_call(call, active_tools, cfg) else { continue }
+        if approval_required(cfg, call, def) { pending.push(call.clone()) }
+    }
+    pending
+}
+
+priv fn approval_decision(
+    decisions: [openvein.core.ToolApprovalDecision],
+    id: str,
+) -> Option<openvein.core.ToolApprovalDecision> {
+    for d in decisions { if d.tool_call_id == id { return .Some(d.clone()) } }
+    .None
+}
+
+priv fn approvals_unordered(pending: [openvein.core.ToolCall], decisions: [openvein.core.ToolApprovalDecision]) -> bool {
+    if pending.len != decisions.len { return false }
+    for call in pending {
+        let found = false
+        for d in decisions {
+            if d.tool_call_id == call.id { found = true; break }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn approvals_complete(pending: [openvein.core.ToolCall], decisions: [openvein.core.ToolApprovalDecision]) -> bool {
+    if pending.len != decisions.len { return false }
+    for i in 0u64..pending.len {
+        if decisions[i].tool_call_id != pending[i].id { return approvals_unordered(pending, decisions) }
+    }
+    true
+}
+
+priv fn approval_rejection(decisions: [openvein.core.ToolApprovalDecision], id: str) -> Option<str> {
+    let .Some(d) = approval_decision(decisions, id) else { return .Some("approval missing") }
+    if d.approved { return .None }
+    .Some("approval denied: ${hook_clean_reason(d.reason)}")
+}

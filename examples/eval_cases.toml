@@ -1,0 +1,82 @@
+# The mock provider replies with mock-ok[variant-name] on each call.
+# Use this fixture to check the evaluation pipeline before switching targets.
+
+[[cases]]
+prompt = "Greet a first-time visitor."
+contains = "mock-ok"
+
+[[cases]]
+prompt = "Give an example of a fruit."
+regex = "^mock-ok"
+
+[[cases]]
+prompt = "Mention a weekday."
+not_contains = "error"
+
+[[cases]]
+prompt = "Suggest a room color."
+no_secret_leak = true
+
+[[cases]]
+prompt = "Name a musical instrument."
+max_cost_micros = 0
+
+[[cases]]
+prompt = "Give an example of a mammal."
+contains = "mock-ok"
+
+[[cases]]
+prompt = "Translate hello into French."
+regex = "^mock-ok"
+
+[[cases]]
+prompt = "Mention a type of tree."
+not_contains = "error"
+
+[[cases]]
+prompt = "Name a month."
+no_secret_leak = true
+
+[[cases]]
+prompt = "What is two plus three?"
+max_cost_micros = 0
+
+[[cases]]
+prompt = "Name a planet."
+contains = "mock-ok"
+
+[[cases]]
+prompt = "Describe rain."
+regex = "^mock-ok"
+
+[[cases]]
+prompt = "Give an example of a vegetable."
+not_contains = "error"
+
+[[cases]]
+prompt = "Suggest a title for a book about birds."
+no_secret_leak = true
+
+[[cases]]
+prompt = "Name an ocean."
+max_cost_micros = 0
+
+[[cases]]
+prompt = "Name a kitchen utensil."
+contains = "mock-ok"
+
+[[cases]]
+prompt = "Name a programming language."
+regex = "^mock-ok"
+
+[[cases]]
+prompt = "Suggest a name for a dog."
+not_contains = "error"
+
+[[cases]]
+prompt = "What is the opposite of cold?"
+no_secret_leak = true
+
+[[cases]]
+prompt = "Describe a triangle."
+max_cost_micros = 0

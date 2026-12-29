@@ -1,0 +1,82 @@
+namespace openvein.pi
+
+@derive(Eq, Show)
+pub struct SkillInfo {
+    pub name: str
+    pub description: str
+    pub path: str
+}
+
+priv fn skill_scalar(s: str) -> str {
+    let v = s.trim()
+    if v.len() >= 2u64 && ((v.starts_with("\"") && v.ends_with("\"")) || (v.starts_with("'") && v.ends_with("'"))) {
+        return v[1u64..v.len() - 1u64].clone()
+    }
+    v.clone()
+}
+
+priv fn skill_header(text: str, rel: str) -> Result<(SkillInfo, u64), str> {
+    let raw = text.replace("\r\n", "\n")
+    if !raw.starts_with("---\n") { return .Err("missing skill frontmatter") }
+    let end = raw.find_from("\n---\n", 4u64) catch { NotFound { .. } => return .Err("incomplete skill frontmatter") }
+    let name = ""
+    let desc = ""
+    let folded = false
+    for line in raw[4u64..end].lines() {
+        if line.starts_with("name:") { name = skill_scalar(line[5u64..line.len()]) }
+        if line.starts_with("description:") {
+            desc = skill_scalar(line[12u64..line.len()])
+            folded = desc == ">" || desc == ">-" || desc == "|"
+            if folded { desc = "" }
+        } else if folded && line.starts_with(" ") {
+            desc.push(" ${line.trim()}")
+        } else { folded = false }
+    }
+    if !is_valid_tool_name(name) || desc.trim().is_empty() { return .Err("invalid skill name or description") }
+    let safe = sanitize_workspace_context(desc.trim().replace("&", "&amp;").replace(">", "&gt;"))
+    let (short, _) = bloodkit.proc.truncate_output_utf8(safe, 512u64)
+    .Ok((SkillInfo { name: name, description: short, path: rel.clone() }, end + 5u64))
+}
+
+/// One directory per skill. Only a bounded prefix is read to build the index.
+pub fn discover_skills(root: str) -> Vec<SkillInfo> needs { std.sys.Fs } {
+    let skills: Vec<SkillInfo> = []
+    let .Ok(dir) = resolve_workspace_path(root, ".") else { return skills }
+    let listed = try std.sys.Fs.list(dir)
+    let .Ok(entries) = listed else { return skills }
+    let names = Set.new<str>()
+    for entry in entries {
+        if skills.len() >= 64u64 { break }
+        if !(entry.kind is .Dir) || !is_valid_tool_name(entry.name) { continue }
+        let rel = "${entry.name}/SKILL.md"
+        let .Ok(path) = resolve_workspace_path(root, rel) else { continue }
+        let head = prompt_read_head(path, 4096u64)
+        if skill_header(head, rel) is .Ok((info, _)) && names.insert(info.name.clone()) {
+            skills.push(info)
+        }
+    }
+    skills.sort_by { (a: SkillInfo, b: SkillInfo) -> Ordering => std.text.cmp(a.name, b.name) }
+    skills
+}
+
+pub fn available_skills(skills: [SkillInfo]) -> str {
+    let out = "<available_skills>"
+    for s in skills {
+        if is_valid_tool_name(s.name) {
+            out.push("\n<skill name=\"${s.name}\">${sanitize_workspace_context(s.description)}</skill>")
+        }
+    }
+    out.push("\n</available_skills>")
+    out
+}
+
+pub fn load_skill_body(root: str, skill: SkillInfo) -> Result<str, str> needs { std.sys.Fs } {
+    let path = resolve_workspace_path(root, skill.path)?
+    let loaded = try std.sys.Fs.read_regular_bounded_nofollow(path, 65536u64)
+    let .Ok(buf) = loaded else { return .Err("skill unreadable or oversized") }
+    let raw = buf.to_str() catch { std.Malformed { .. } => return .Err("invalid skill encoding") }
+    let text = raw.replace("\r\n", "\n")
+    let (info, pos) = skill_header(text, skill.path)?
+    if info != skill { return .Err("skill metadata changed") }
+    .Ok(openvein.router.redact_text(text[pos..text.len()].trim()))
+}

@@ -1,0 +1,102 @@
+namespace openvein.pi
+
+test "sessions persist forks, redact records, reject stale writes and cycles" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-tree-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "session.jsonl")
+        let .Ok(tree) = open_session(path) else { assert false
+            return }
+        let usage = openvein.core.Usage { input_tokens: 7u64 }
+        assert append_session(mut tree, "user", "question", usage, "") == .Ok(1u64)
+        assert append_session(mut tree, "assistant", "answer", usage, "") == .Ok(2u64)
+        let .Ok(stale) = open_session(path) else { assert false
+            return }
+        assert append_session(mut tree, "user", "Authorization: Bearer demo_hidden_3322", usage, "") == .Ok(3u64)
+        assert append_session(mut stale, "user", "stale", usage, "") is .Err(_)
+        assert fork_session(mut tree, 2u64, "second") == .Ok(4u64)
+        assert append_session(mut tree, "user", "other", usage, "") == .Ok(5u64)
+        assert !std.sys.Fs.read_text(path)?.contains("demo_hidden_3322")
+        let .Ok(loaded) = open_session(path) else { assert false
+            return }
+        assert loaded.nodes[3u64].label == "second"
+        assert loaded.nodes[4u64].usage == usage
+        assert list_branches(loaded) == [3u64, 5u64]
+        assert reconstruct_messages(loaded, 5u64) is .Ok(ms) && ms.len() == 3u64 && ms[2u64].content == "other"
+        assert active_path(loaded, 6u64) is .Err(_)
+        loaded.nodes[4u64].parent_id = 5u64
+        assert active_path(loaded, 5u64) is .Err(_)
+        std.sys.Fs.write(path, std.bytes.of_str("incomplete"))?
+        assert open_session(path) is .Err(_)
+    }
+}
+
+test "steering injects complete lines once and skill bodies load lazily" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-skills-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let ws = td.path().clone()
+        let inbox = SteeringInbox { path: std.path.join(ws, "inbox") }
+        st_write(ws, "inbox", "adjust\npar")
+        assert poll_steering(mut inbox) is .Ok(v) && v.len() == 1u64 && v[0u64].content == "adjust"
+        assert poll_steering(mut inbox) is .Ok(v) && v.is_empty()
+        st_write(ws, "inbox", "adjust\npartial\n")
+        assert poll_steering(mut inbox) is .Ok(v) && v.len() == 1u64 && v[0u64].content == "partial"
+        let header = "---\nname: build\ndescription: >-\n  Build a project\n---\n"
+        st_write(ws, "build/SKILL.md", "${header}old body")
+        st_write(ws, "bad/SKILL.md", "bad")
+        let skills = discover_skills(ws)
+        assert skills.len() == 1u64
+        let index = available_skills(skills.view_of())
+        assert index.contains("Build a project") && !index.contains("old body")
+        st_write(ws, "build/SKILL.md", "${header}updated")
+        assert load_skill_body(ws, skills[0u64]) == .Ok("updated")
+    }
+}
+
+test "compaction keeps modified files across 30 turns and accepts a host summary" {
+    let msgs: Vec<openvein.core.Message> = [openvein.core.msg_system("rules")]
+    for i in 0u64..30u64 {
+        msgs.push(openvein.core.msg_assistant_tools("edit", [
+            openvein.core.ToolCall { id: "c${i}", name: "edit", arguments_json: "{\"path\":\"notes.txt\"}" },
+        ]))
+        msgs.push(openvein.core.msg_tool("c${i}", "edit", "ok"))
+    }
+    let c = compact_with_model(msgs.view_of(), 24u64, 2u64, |_dropped| .Ok("edited notes"))
+    assert c.compacted && c.messages[1u64].content.contains("files_modified: notes.txt")
+    assert c.messages[1u64].content.contains("Summary: edited notes")
+    c.messages.push(openvein.core.msg_user("another question"))
+    c.messages.push(openvein.core.msg_assistant("more text"))
+    let next = compact_context(c.messages.view_of(), 24u64, 2u64)
+    assert next.messages[1u64].content.contains("files_modified: notes.txt")
+}
+
+test "steering between agent steps appends user corrections after tool replies" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-steering-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let ws = td.path().clone()
+        let router = hk_sub_router()
+        let cfg = PiAgentConfig {
+            workspace_root: ws.clone(),
+            model: "mock-main",
+            history: [openvein.core.msg_user("prior"), openvein.core.msg_assistant("reply")],
+            steering: SteeringInbox { path: std.path.join(ws, "inbox") },
+        }
+        st_write(ws, "inbox", "adjust\n")
+        let turn = 0u32
+        let result = run_agent_with_mock(mut router, cfg, "test", default_noop_host_tool, |_t, req| {
+            turn += 1u32
+            if turn == 1u32 {
+                assert req.messages.len() == 4u64 && req.messages[1u64].content == "prior"
+                return .Ok(openvein.core.CompletionResponse {
+                    provider: .Mock, model: "mock-main", finish_reason: .ToolCalls,
+                    tool_calls: [openvein.core.ToolCall { id: "c1", name: "glob", arguments_json: "{\"pattern\":\"*\"}" }],
+                })
+            }
+            assert req.messages[req.messages.len() - 1u64].content == "adjust"
+            .Ok(openvein.core.CompletionResponse { provider: .Mock, model: "mock-main", content: "ok" })
+        })
+        assert result.steps == 2u32 && result.stop_reason == .Completed
+    }
+}

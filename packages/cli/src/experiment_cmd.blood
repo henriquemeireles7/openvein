@@ -1,0 +1,38 @@
+namespace openvein.cli
+
+priv fn read_experiments(path: str) -> Result<openvein.core.OpenVeinConfig,str> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path,262144u64) else { return .Err("cannot read config") }
+    let .Ok(raw) = try std.bytes.Bytes.into_str(move bytes) else { return .Err("invalid config encoding") }
+    openvein.core.parse_openvein_config(raw)
+}
+
+priv fn cmd_config_validate(args: [str]) -> (i32,str) needs { std.sys.Fs } {
+    if args.len == 0u64 || args[0u64] != "validate" || args.len > 2u64 { return cli_err(2i32,"config","expected validate [path]") }
+    let path = if args.len == 2u64 { args[1u64].clone() } else { "openvein.toml" }
+    match read_experiments(path) {
+        .Ok(c) => (0i32,"{\"valid\":true,\"functions\":${c.functions.len()}}")
+        .Err(reason) => cli_err(2i32,"config",reason)
+    }
+}
+
+priv fn cmd_experiments(args: [str]) -> (i32,str) needs { std.sys.Fs,std.sys.Clock,std.sys.Random } {
+    if args.len == 0u64 || args[0u64] != "report" { return cli_err(2i32,"experiments","expected report --function name [--db path] [--json]") }
+    let db = "experiments.db"
+    let name = ""
+    let i = 1u64
+    while i < args.len {
+        if args[i] == "--json" { i += 1u64; continue }
+        if i+1u64 >= args.len { return cli_err(2i32,"report","missing value") }
+        match args[i] {
+            "--function" => name = args[i+1u64].clone()
+            "--db" => db = args[i+1u64].clone()
+            _ => return cli_err(2i32,"report","unknown option")
+        }
+        i += 2u64
+    }
+    if name.is_empty() || db.is_empty() { return cli_err(2i32,"report","expected --function and database path") }
+    let .Ok(l) = try openvein.router.UsageLedger.open(db) else { return cli_err(1i32,"report","cannot open ledger") }
+    defer openvein.router.UsageLedger.close(move l)
+    let .Ok(rows) = try openvein.router.UsageLedger.variant_leaderboard(mut l,name) else { return cli_err(1i32,"report","cannot read ledger") }
+    (0i32,std.json.encode(rows))
+}

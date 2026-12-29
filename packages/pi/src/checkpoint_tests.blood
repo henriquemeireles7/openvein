@@ -1,0 +1,247 @@
+namespace openvein.pi
+
+priv fn cp_fail(_t: openvein.core.RouteTarget, _req: openvein.core.CompletionRequest)
+    -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    .Err(openvein.core.make_router_err("interrupted", "test interruption", .Mock, 0u16, false))
+}
+
+test "durable runs restore approvals and exact totals and never repeat committed calls" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-wal-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "state.db")
+        let cfg = appr_cfg()
+        let router = hk_sub_router()
+        let executed = 0u32
+        let .Ok(first) = CheckpointStore.open(path) else { assert false; return }
+        let paused = run_durable_agent_with_mock(mut router, mut first, cfg, "test", |_call| {
+            executed += 1u32
+            .Ok("sent")
+        }, appr_first)
+        CheckpointStore.close(move first)
+        assert paused is .Ok(p) && p.stop_reason == .NeedsApproval && p.pending_approvals.len() == 1u64
+        assert executed == 0u32
+        let .Ok(second) = CheckpointStore.open(path) else { assert false; return }
+        let approve = openvein.core.ToolApprovalDecision { tool_call_id: "one", approved: true }
+        let resumed = resume_durable_agent_with_mock(mut router, mut second, cfg.session_id, [approve.clone()], |_call| {
+            executed += 1u32
+            .Ok("sent")
+        }, appr_final)
+        let replay = resume_durable_agent_with_mock(mut router, mut second, cfg.session_id, [approve], default_noop_host_tool, appr_final)
+        let exported = export_run_json(mut second, cfg.session_id)
+        CheckpointStore.close(move second)
+        assert executed == 1u32 && replay is .Err(_)
+        assert resumed is .Ok(r) && r.stop_reason == .Completed && r.total_usage.input_tokens == 12u64
+        assert exported is .Ok(raw) && raw.contains("ApprovalRequested") && raw.contains("ApprovalResolved") && raw.contains("RunFinished")
+    }
+}
+
+test "durable recovery after second step tool checkpoint skips both prior effects" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-crash-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "crash.db")
+        let cfg = appr_cfg()
+        cfg.custom_tools[0u64].requires_approval = false
+        let router = hk_sub_router()
+        let executed = 0u32
+        let turns = 0u32
+        let .Ok(first) = CheckpointStore.open(path) else { assert false; return }
+        let interrupted = run_durable_agent_with_mock(mut router, mut first, cfg, "test", |_call| {
+            executed += 1u32
+            .Ok("sent")
+        }, |t, req| {
+            turns += 1u32
+            if turns <= 2u32 { appr_first(t, req) } else { cp_fail(t, req) }
+        })
+        CheckpointStore.close(move first)
+        assert interrupted is .Err(_) && executed == 2u32
+        let .Ok(second) = CheckpointStore.open(path) else { assert false; return }
+        let resumed = resume_durable_agent_with_mock(mut router, mut second, cfg.session_id, [], |_call| {
+            executed += 1u32
+            .Ok("sent")
+        }, appr_final)
+        CheckpointStore.close(move second)
+        assert executed == 2u32
+        assert resumed is .Ok(r) && r.stop_reason == .Completed && r.steps == 3u32 && r.total_usage.input_tokens == 19u64
+    }
+}
+
+test "duplicate runs and tool reservations fail closed" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-reserve-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "reserve.db")
+        let .Ok(db) = CheckpointStore.open(path) else { assert false; return }
+        let first = reserve_effect(mut db, "test", "one")
+        let second = reserve_effect(mut db, "test", "one")
+        let unknown = load_run_state(mut db, "missing")
+        CheckpointStore.close(move db)
+        assert first is .Ok(_) && second is .Err(_) && unknown is .Err(_)
+    }
+}
+
+test "durable runs require stable workspace identity and reject repeated session IDs" {
+    provide { std.sys.Host } {
+        let cfg = appr_cfg()
+        cfg.workspace_root = "."
+        assert durable_start(cfg, "test") is .Err(_)
+        cfg.workspace_root = "/tmp/example"
+        let td = std.r#test.TempDir.with_prefix("ov-pi-unique-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "state.db")
+        let .Ok(db) = CheckpointStore.open(path) else { assert false; return }
+        let router = hk_sub_router()
+        let first = run_durable_agent_with_mock(mut router, mut db, cfg, "test", default_noop_host_tool, appr_final)
+        let again = run_durable_agent_with_mock(mut router, mut db, cfg, "test", default_noop_host_tool, appr_final)
+        let state = load_run_state(mut db, cfg.session_id)
+        CheckpointStore.close(move db)
+        assert first is .Ok(done) && done.stop_reason == .Completed
+        assert again is .Err(_) && state is .Ok(last) && last.seq == 3i64
+    }
+}
+
+test "checkpoint restore preserves saved policy and excludes host-only settings" {
+    let cfg = appr_cfg()
+    cfg.enforce_money_gate = true
+    cfg.tool_access = .ReadOnly
+    cfg.max_tool_args_bytes = 215u64
+    cfg.max_cost_usd_micros = 123u64
+    cfg.history = [openvein.core.msg_user("history")]
+    cfg.system_prompt = "rendered at start"
+    cfg.workspace_context = "local context"
+    cfg.checkpoint_db_path = "private.db"
+    let saved = durable_config(cfg)
+    let restored = durable_restore_config(saved)
+    assert durable_config(restored) == saved
+    assert restored.history.is_empty() && restored.system_prompt.is_empty()
+    assert restored.workspace_context.is_empty() && restored.checkpoint_db_path.is_empty()
+    assert restored.exec_policy == bloodkit.proc.ProcPolicy {}
+}
+
+test "checkpoint guard runs before disclosing completed output or consuming approvals" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-guard-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let .Ok(db) = CheckpointStore.open(std.path.join(td.path(),"runs.db")) else { assert false; return }
+        defer CheckpointStore.close(move db)
+        let cfg = appr_cfg()
+        let router = hk_sub_router()
+        let .Ok(first) = run_durable_agent_with_mock(mut router,mut db,cfg,"test",default_noop_host_tool,appr_first) else { assert false; return }
+        assert first.stop_reason == .NeedsApproval
+        let approve = openvein.core.ToolApprovalDecision {tool_call_id:"one",approved:true}
+        let blocked = resume_durable_agent_checked(mut router,mut db,cfg.session_id,[approve.clone()],
+            |saved| { if saved.model == cfg.model { .Err("blocked") } else { .Ok(()) } },
+            default_noop_host_tool,appr_final)
+        assert blocked is .Err(reason) && reason == "blocked"
+        let .Ok(still) = load_run_state(mut db,cfg.session_id) else { assert false; return }
+        assert still.pending.len() == 1u64 && still.executed == 0u32
+        let resumed = resume_durable_agent_checked(mut router,mut db,cfg.session_id,[approve],
+            |_saved| { .Ok(()) }, |_call| { .Ok("done") },appr_final)
+        assert resumed is .Ok(v) && v.stop_reason == .Completed && v.tool_calls_executed == 1u32
+        let replay = resume_durable_agent_checked(mut router,mut db,cfg.session_id,[],
+            |_saved| { .Err("blocked") }, default_noop_host_tool,appr_final)
+        assert replay is .Err(reason) && reason == "blocked"
+    }
+}
+
+test "stored checkpoints reject an exhausted call cursor and unsupported execution mode" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-corrupt-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let .Ok(db) = CheckpointStore.open(std.path.join(td.path(),"runs.db")) else { assert false; return }
+        defer CheckpointStore.close(move db)
+        let cfg = appr_cfg()
+        let .Ok(state) = durable_start(cfg,"test") else { assert false; return }
+        state.calls = [openvein.core.ToolCall { id:"call", name:"read", arguments_json:"{}" }]
+        state.next_call = 1u64
+        assert checkpoint_event(mut db,mut state,"RunStarted","") is .Ok(_)
+        assert load_run_state(mut db,cfg.session_id) is .Err(_)
+        state.next_call = 0u64
+        state.config.tool_access = .FullWithExec
+        assert checkpoint_event(mut db,mut state,"LlmCompleted","") is .Ok(_)
+        assert load_run_state(mut db,cfg.session_id) is .Err(_)
+    }
+}
+
+priv fn cp_schema_signature(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT type, name, tbl_name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")?
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    for row in rs.rows {
+        out.push_str(bloodkit.sqlite.row_str(row, 0u64))
+        out.push_byte(':')
+        out.push_str(bloodkit.sqlite.row_str(row, 1u64))
+        out.push_byte(':')
+        out.push_str(bloodkit.sqlite.row_str(row, 2u64))
+        out.push_byte(';')
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "checkpoint store stamps user_version=1, upgrades legacy v0 DB, and opens read-only under WAL lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-v1-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let fresh_path = std.path.join(td.path(), "fresh.db")
+        let fresh_sig = ""
+        {
+            let .Ok(cp) = CheckpointStore.open(fresh_path.clone()) else { assert false; return }
+            defer CheckpointStore.close(move cp)
+            assert bloodkit.sqlite.current_user_version(mut cp.db)? == 1i64
+            fresh_sig = cp_schema_signature(mut cp.db)?
+        }
+
+        // Legacy v0 DB (pre-existing agent_runs row, user_version=0)
+        let leg_path = std.path.join(td.path(), "legacy.db")
+        {
+            let raw = bloodkit.sqlite.open_wal_db(leg_path.clone())?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("CREATE TABLE agent_runs (run_id TEXT PRIMARY KEY, snapshot TEXT NOT NULL)")?
+            let _ = raw.exec("INSERT INTO agent_runs VALUES ('legacy-run', '{}')")?
+            let _ = raw.exec("PRAGMA user_version = 0")?
+        }
+        {
+            let .Ok(cp) = CheckpointStore.open(leg_path.clone()) else { assert false; return }
+            defer CheckpointStore.close(move cp)
+            assert bloodkit.sqlite.current_user_version(mut cp.db)? == 1i64
+            assert cp_schema_signature(mut cp.db)? == fresh_sig
+            let rs = cp.db.query("SELECT COUNT(*) FROM agent_runs WHERE run_id = 'legacy-run'")?
+            assert bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64) == 1i64
+        }
+
+        // Warm open under an active 180 ms WAL writer lock must not stall
+        let ready = std.path.join(td.path(), "cp_lock.ready")
+        let ready_c = ready.clone()
+        let lock_path = fresh_path.clone()
+        let open_ok = false
+        let elapsed_ms: u64 = 9999u64
+        scope {
+            let holder = fork {
+                let ldb = bloodkit.sqlite.open_wal_db(lock_path)?
+                defer bsqlite.Database.close(move ldb)
+                let _ = ldb.exec("BEGIN IMMEDIATE")?
+                let _ = try std.sys.Fs.write(ready_c, [49u8])
+                std.time.sleep(std.time.millis(180i64))
+                let _ = ldb.exec("COMMIT")?
+            }
+            let wait: u64 = 0u64
+            while wait < 2_000u64 && !(std.sys.Fs.exists(ready) ?? false) {
+                std.time.sleep(std.time.millis(1i64))
+                wait += 1u64
+            }
+            let t0 = std.sys.Clock.now()
+            let opened = CheckpointStore.open(fresh_path.clone())
+            elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+            match move opened {
+                .Ok(cp) => {
+                    open_ok = true
+                    CheckpointStore.close(move cp)
+                }
+                .Err(_) => ()
+            }
+            let _ = std.tasks.Task.join(move holder)
+        }
+        assert open_ok
+        assert elapsed_ms < 120u64
+    }
+}

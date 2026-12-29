@@ -1,0 +1,62 @@
+namespace openvein.router
+
+priv fn validate_eval_target(t: openvein.core.RouteTarget) -> Result<bool, str> {
+    if t.model.trim().is_empty() || t.model.len() > 256u64 { return .Err("model is required") }
+    if !t.api_key_inline.is_empty() || t.base_url.contains("@") || t.base_url.contains("#") || t.base_url.contains("?") {
+        return .Err("inline credentials and queries are forbidden")
+    }
+    if !openvein.core.is_local_provider(t.provider) {
+        if t.vault_key_label.is_empty() || !t.base_url.is_empty() { return .Err("cloud requires a vault label and default endpoint") }
+        let custom: Vec<openvein.core.ModelPrice> = []
+        if lookup_model_price(t.provider, t.model, custom.view_of()) is .None { return .Err("cloud evaluation requires known pricing") }
+    } else if LocalBatchRouter.new(t, openvein.core.LocalBatchConfig {}) is .Err(_) {
+        return .Err("expected local endpoint")
+    }
+    .Ok(true)
+}
+
+priv fn validate_eval_case(c: openvein.core.EvalCase, has_judge: bool) -> Result<bool, str> {
+    if c.prompt.trim().is_empty() || c.prompt.len() > 16_384u64 { return .Err("missing or oversized case prompt") }
+    if c.assertions.is_empty() || c.assertions.len() > 16u64 { return .Err("expected 1 to 16 assertions per case") }
+    if c.tools.len() > 16u64 { return .Err("too many tools") }
+    let seen = Set.new<str>()
+    for tool in c.tools {
+        if tool.name.len() > 64u64 || !openvein.core.valid_prompt_name(tool.name) || !seen.insert(tool.name.clone()) {
+            return .Err("invalid or duplicate tool name")
+        }
+    }
+    for a in c.assertions {
+        if a.expected.len() > 16_384u64 { return .Err("assertion too long") }
+        match a.kind {
+            .MaxLatencyMs | .MaxCostMicros | .NoSecretLeak | .Equals => continue
+            .JsonSchema => { let _ = openvein.core.check_json_schema(a.expected)? }
+            .Regex => { let _ = openvein.core.policy_regex_search(a.expected, "")? }
+            .Judge => { if !has_judge { return .Err("judge assertion needs a local judge") } }
+            _ => {}
+        }
+        if a.expected.trim().is_empty() { return .Err("empty assertion") }
+    }
+    .Ok(true)
+}
+
+priv fn validate_eval_suite(suite: openvein.core.EvalSuite) -> Result<bool, str> {
+    if suite.cases.is_empty() || suite.cases.len() > 64u64 { return .Err("expected 1 to 64 cases") }
+    if suite.variants.is_empty() || suite.variants.len() > 16u64 { return .Err("expected 1 to 16 variants") }
+    if !(suite.min_pass_rate >= 0.0 && suite.min_pass_rate <= 1.0) { return .Err("pass rate must be between 0 and 1") }
+    if suite.judge is .Some(judge) {
+        if !openvein.core.is_local_provider(judge.provider) || judge.provider == .Mock { return .Err("judge must be a local model") }
+        let _ = validate_eval_target(judge)?
+    }
+    let names: Map<str, bool> = Map.new()
+    for v in suite.variants {
+        if !openvein.core.valid_prompt_name(v.name) || names.lookup_str(v.name) is .Some(_) { return .Err("invalid or duplicate variant name") }
+        if redact_text(v.name) != v.name || v.name.starts_with("ovk_") || v.name.starts_with("sk-") || v.name.starts_with("gsk_") || v.name.starts_with("AIza") {
+            return .Err("unsafe variant name")
+        }
+        names.insert_str_view(v.name, true)
+        if v.system_prompt.len() > 16_384u64 { return .Err("system prompt too long") }
+        let _ = validate_eval_target(v.target)?
+    }
+    for c in suite.cases { let _ = validate_eval_case(c, suite.judge is .Some(_))? }
+    .Ok(true)
+}

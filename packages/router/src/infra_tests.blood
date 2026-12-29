@@ -1,0 +1,334 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Router Infra Tests: Vault Keys, Redaction, SSRF, Live Loopback, Ledger, OTel
+// ---------------------------------------------------------------------------
+
+test "keys: vault BYO resolution, local bypass, fail-closed missing key and redaction" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-keys-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let vault_path = std.path.join(dir.path(), "router.vault")
+        let pass = "vault-pass-0123456789"
+        let p_a = "tok"
+        let p_b = "_demo_"
+        let secret_val = "${p_a}${p_b}9988776655"
+
+        // Seed vault with BYO API key
+        let store = bloodkit.vault.open_vault(vault_path, pass)?
+        bloodkit.vault.put_secret(mut store, "openai.primary", secret_val)?
+
+        // Local providers bypass key resolution
+        let local_t = openvein.core.RouteTarget { provider: .Ollama, model: "llama3.2" }
+        assert resolve_api_key(local_t, "", "") == .Ok("")
+
+        // Inline key takes precedence over vault
+        let inline_t = openvein.core.RouteTarget {
+            provider: .OpenAI,
+            model: "gpt-4o-mini",
+            api_key_inline: "  inline-secret-value  ",
+            vault_key_label: "openai.primary",
+        }
+        assert resolve_api_key(inline_t, "", "") == .Ok("inline-secret-value")
+
+        // Vault key lookup succeeds
+        let vault_t = openvein.core.RouteTarget {
+            provider: .OpenAI,
+            model: "gpt-4o-mini",
+            vault_key_label: "openai.primary",
+        }
+        assert resolve_api_key(vault_t, vault_path, pass) == .Ok(secret_val.clone())
+
+        // Missing key fails closed without leaking passphrase
+        let miss_t = openvein.core.RouteTarget {
+            provider: .Anthropic,
+            model: "claude-sonnet",
+            vault_key_label: "anthropic.missing",
+        }
+        let miss_res = resolve_api_key(miss_t, vault_path, pass)
+        assert miss_res is .Err(e) && e.code == "missing_vault_secret" && !e.message.contains(pass)
+
+        // Wrong passphrase fails closed
+        let wrong_res = resolve_api_key(vault_t, vault_path, "wrong-passphrase")
+        assert wrong_res is .Err(e) && e.code == "vault_error" && !e.message.contains("wrong-passphrase")
+
+        // Redaction: Bearer, x-api-key, x-goog-api-key, prefixed token, and explicit secret
+        let pref_sk = "sk"
+        let dyn_sk = "${pref_sk}_test_abcdef123456"
+        let raw_log = "Authorization: Bearer mybearer987654 | x-api-key: hdrkey112233 | X-Goog-Api-Key: googkey445566 | raw=${dyn_sk} | custom=${secret_val}"
+        let scrubbed = redact_with_key(raw_log, secret_val)
+        assert !scrubbed.contains("mybearer987654")
+        assert !scrubbed.contains("hdrkey112233")
+        assert !scrubbed.contains("googkey445566")
+        assert !scrubbed.contains("abcdef123456")
+        assert !scrubbed.contains(secret_val)
+        assert scrubbed.contains("[REDACTED]")
+    }
+}
+
+test "transport: strict fail-closed SSRF URL validator and curl config stdin guard" {
+    // Blocked SSRF, private ranges, loopback when disallowed, remote plaintext http, obfuscation
+    assert validate_provider_url("http://169.254.169.254/latest/meta-data/", true) is .Err(_)
+    assert validate_provider_url("https://169.254.169.254/latest/meta-data/", true) is .Err(_)
+    assert validate_provider_url("https://10.0.0.1/v1", true) is .Err(_)
+    assert validate_provider_url("https://192.168.1.5/v1", true) is .Err(_)
+    assert validate_provider_url("https://172.16.0.9/v1", true) is .Err(_)
+    assert validate_provider_url("http://127.0.0.1:11434/api/chat", false) is .Err(_)
+    assert validate_provider_url("http://localhost:11434/api/chat", false) is .Err(_)
+    assert validate_provider_url("http://api.openai.com/v1/chat/completions", true) is .Err(_)
+    assert validate_provider_url("https://user@api.openai.com/v1", false) is .Err(_)
+    assert validate_provider_url("https://api.openai.com/v1\r\nX-Inject: 1", false) is .Err(_)
+    assert validate_provider_url("https://api.openai.com/v1#frag", false) is .Err(_)
+    assert validate_provider_url("https://api.openai.com\\evil", false) is .Err(_)
+    assert validate_provider_url("https://0x7f000001/", true) is .Err(_)
+    assert validate_provider_url("https://0177.0.0.1/", true) is .Err(_)
+    assert validate_provider_url("https://2130706433/", true) is .Err(_)
+    assert validate_provider_url("https://127.1/", true) is .Err(_)
+    assert validate_provider_url("https://[::1]/v1", true) is .Err(_)
+    assert validate_provider_url("https://service.internal/v1", true) is .Err(_)
+    assert validate_provider_url("https://printer.local/v1", true) is .Err(_)
+    assert validate_provider_url("https://sub.localhost/v1", true) is .Err(_)
+    assert validate_provider_url("https://metadata/computeMetadata", true) is .Err(_)
+    assert validate_provider_url("https://api.openai.com:0/v1", false) is .Err(_)
+    assert validate_provider_url("https://api.openai.com:70000/v1", false) is .Err(_)
+
+    // Allowed remote HTTPS and explicitly opted-in loopback HTTP
+    assert validate_provider_url("https://api.openai.com/v1/chat/completions", false) is .Ok(_)
+    assert validate_provider_url("https://generativelanguage.googleapis.com/v1beta/models", false) is .Ok(_)
+    assert validate_provider_url("http://127.0.0.1:11434/api/chat", true) is .Ok(_)
+    assert validate_provider_url("http://localhost:8080/v1/chat/completions", true) is .Ok(_)
+
+    // curl --config - formatting and quote/CRLF rejection
+    let good_hdrs: Vec<bloodkit.http.HttpHeader> = [
+        bloodkit.http.HttpHeader { name: "Content-Type", value: "application/json" },
+        bloodkit.http.HttpHeader { name: "X-Api-Key", value: "demo-header-val" },
+    ]
+    let cfg = build_curl_config_stdin(good_hdrs.view_of(), "https://api.openai.com/v1/chat/completions")
+    assert cfg is .Ok(s) && s.contains("url = \"https://api.openai.com/v1/chat/completions\"") && s.contains("header = \"X-Api-Key: demo-header-val\"")
+
+    let bad_hdrs: Vec<bloodkit.http.HttpHeader> = [
+        bloodkit.http.HttpHeader { name: "X-Evil", value: "val\" --next" },
+    ]
+    assert build_curl_config_stdin(bad_hdrs.view_of(), "https://api.openai.com/v1") is .Err(_)
+    assert build_curl_config_stdin(good_hdrs.view_of(), "https://api.openai.com/v1\"\n") is .Err(_)
+}
+
+priv fn echo_post_handler(req: bloodkit.http.HttpRequest) -> bloodkit.http.HttpResponse {
+    let custom = bloodkit.http.get_header(req, "X-Test-Trace")
+    bloodkit.http.json_response(200u16, "{\"method\":\"${req.method}\",\"path\":\"${req.path}\",\"trace\":\"${custom}\",\"body\":${req.body}}")
+}
+
+test "transport: live loopback http_post_local (content-length + chunked) and SSRF fail-closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Standard Content-Length POST via bloodkit.http.serve_once
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = bloodkit.http.ServerConfig { bind_host: "127.0.0.1", port: port }
+        let url = "http://127.0.0.1:${port}/api/chat"
+        let hdrs: Vec<bloodkit.http.HttpHeader> = [
+            bloodkit.http.HttpHeader { name: "X-Test-Trace", value: "trc-live-1" },
+        ]
+        let post_res = scope {
+            let srv = fork {
+                let _ = bloodkit.http.serve_once(listener, cfg, echo_post_handler)
+            }
+            let r = http_post_provider(url, hdrs.view_of(), "{\"msg\":\"hello\"}", true, 5_000i64, 65_536u64)
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        assert post_res is .Ok(_)
+        let .Ok(ok_res) = post_res else { assert false; return }
+        assert ok_res.status == 200u16
+        assert ok_res.body.contains("\"method\":\"POST\"")
+        assert ok_res.body.contains("\"trace\":\"trc-live-1\"")
+        assert ok_res.body.contains("\"msg\":\"hello\"")
+
+        // 2. Chunked Transfer-Encoding response decoding over live loopback TCP
+        let (c_listener, c_port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move c_listener)
+        let chunk_res = scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(c_listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let req_buf = std.bytes.Bytes.with_capacity(512u64)
+                let _ = std.sys.Net.recv_upto(conn, mut req_buf, 512u64)?
+                let wire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\n{\"ok\":t\r\n4\r\nrue}\r\n0\r\n\r\n"
+                let _ = std.sys.Net.send(conn, std.bytes.of_str(wire).view_of())?
+            }
+            let r = http_post_local("http://127.0.0.1:${c_port}/chunk", [], "{}", 5_000i64, 65_536u64)
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        assert chunk_res is .Ok(cr) && cr.status == 200u16 && cr.body == "{\"ok\":true}"
+
+        // 3. Fail-closed SSRF before any network/process activity
+        assert http_post_provider("http://169.254.169.254/latest/meta-data/", [], "{}", true, 1_000i64, 4096u64) is .Err(_)
+        assert http_post_provider("http://127.0.0.1:${port}/api/chat", [], "{}", false, 1_000i64, 4096u64) is .Err(_)
+    }
+}
+
+test "ledger: SQLite UsageLedger single, batch, session_totals and total_cost_micros" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-ledger-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "usage.db")
+
+        let ledger = UsageLedger.open(db_path)?
+        defer UsageLedger.close(move ledger)
+
+        UsageLedger.record(mut ledger, UsageRecord {
+            session_id: "sess-a",
+            user_tag: "u1",
+            provider: "openai",
+            model: "gpt-4o-mini",
+            input_tokens: 1000u64,
+            output_tokens: 500u64,
+            cached_tokens: 200u64,
+            cost_usd_micros: 420u64,
+            latency_ms: 180u64,
+            ttft_ms: 45u64,
+            status: 200u16,
+            fallback_used: false,
+            ts_ms: 1735344000100i64,
+        })?
+
+        let batch: Vec<UsageRecord> = [
+            UsageRecord {
+                session_id: "sess-a",
+                provider: "anthropic",
+                model: "claude-sonnet",
+                input_tokens: 2000u64,
+                output_tokens: 800u64,
+                cached_tokens: 100u64,
+                cost_usd_micros: 1580u64,
+                latency_ms: 310u64,
+                ttft_ms: 90u64,
+                status: 200u16,
+                fallback_used: true,
+                ts_ms: 1735344000200i64,
+            },
+            UsageRecord {
+                session_id: "sess-b",
+                provider: "ollama",
+                model: "llama3.2",
+                input_tokens: 500u64,
+                output_tokens: 250u64,
+                cost_usd_micros: 0u64,
+                latency_ms: 95u64,
+                status: 200u16,
+                fallback_used: false,
+                ts_ms: 1735344000300i64,
+            },
+        ]
+        assert UsageLedger.record_batch(mut ledger, batch.view_of())? == 2u64
+        assert ledger.stats.transactions == 2u64
+        assert ledger.stats.rows_affected == 3u64
+
+        let tot_a = UsageLedger.session_totals(mut ledger, "sess-a")?
+        assert tot_a.calls == 2u64
+        assert tot_a.input_tokens == 3000u64
+        assert tot_a.output_tokens == 1300u64
+        assert tot_a.cached_tokens == 300u64
+        assert tot_a.cost_usd_micros == 2000u64
+        assert tot_a.fallback_calls == 1u64
+
+        let tot_b = UsageLedger.session_totals(mut ledger, "sess-b")?
+        assert tot_b.calls == 1u64 && tot_b.cost_usd_micros == 0u64
+        assert UsageLedger.total_cost_micros(mut ledger)? == 2000u64
+
+        // In-memory ledger smoke test
+        let mem = UsageLedger.open_memory()?
+        defer UsageLedger.close(move mem)
+        assert UsageLedger.total_cost_micros(mut mem)? == 0u64
+    }
+}
+
+test "telemetry: OTel span, metrics and redacted error persistence on disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-otel-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let log_path = std.path.join(dir.path(), "router-otel.jsonl")
+
+        let tel = RouterTelemetry.open(log_path, "openvein-test")?
+        defer RouterTelemetry.close(move tel)
+        let resp = openvein.core.CompletionResponse {
+            provider: .OpenAI,
+            model: "gpt-4o-mini",
+            content: "hello",
+            finish_reason: .Stop,
+            usage: openvein.core.Usage {
+                input_tokens: 120u64,
+                output_tokens: 80u64,
+                cached_tokens: 20u64,
+                cost_usd_micros: 65u64,
+            },
+            latency_ms: 215u64,
+            ttft_ms: 42u64,
+            fallback_used: false,
+            attempts: 1u32,
+            raw_status: 200u16,
+        }
+        RouterTelemetry.emit_completion(mut tel, "trc-42", "sess-42", resp, 1735344000500i64)?
+
+        let p_sk = "sk"
+        let leak_msg = "upstream 401 with Bearer leaked_tok_99999 and x-api-key: leak_hdr_77777 and ${p_sk}_live_55555555"
+        let rerr = openvein.core.make_router_err("http_401", leak_msg, .Anthropic, 401u16, false)
+        RouterTelemetry.emit_error(mut tel, rerr, 1735344000600i64)?
+
+        let raw = std.sys.Fs.read_text(log_path)?
+        assert raw.contains("\"schema\":\"freewill.otel.v1\"")
+        assert raw.contains("\"kind\":\"span\"")
+        assert raw.contains("\"name\":\"llm.completion\"")
+        assert raw.contains("\"name\":\"llm_latency_ms\"")
+        assert raw.contains("\"name\":\"llm_tokens_total\"")
+        assert raw.contains("\"name\":\"llm_cost_usd_micros\"")
+        assert raw.contains("\"kind\":\"error\"")
+        assert raw.contains("1735344000500")
+        assert raw.contains("1735344000600")
+        assert !raw.contains("leaked_tok_99999")
+        assert !raw.contains("leak_hdr_77777")
+        assert !raw.contains("55555555")
+        assert raw.contains("[REDACTED]")
+    }
+}
+
+test "security: redacts OpenRouter sk-or-, DeepSeek sk-, api-key header, and key= query secrets" {
+    let pfx = "sk"
+    let or_tok = "${pfx}-or-v1-alpha998877665544"
+    let ds_tok = "${pfx}-deepseek998877665544"
+    let raw = "err ${or_tok} and ${ds_tok} api-key: hdr_secret_12345 url?key=qsecret_987654&ok=1"
+    let clean = redact_text(raw)
+    assert !clean.contains("alpha998877665544")
+    assert !clean.contains("deepseek998877665544")
+    assert !clean.contains("hdr_secret_12345")
+    assert !clean.contains("qsecret_987654")
+    assert clean.contains("[REDACTED]")
+}
+
+test "security: blocks expanded internal TLDs and cloud metadata hostnames" {
+    assert validate_provider_url("https://svc.localdomain/v1", false) is .Err(_)
+    assert validate_provider_url("https://router.home.arpa/v1", false) is .Err(_)
+    assert validate_provider_url("https://db.lan/v1", false) is .Err(_)
+    assert validate_provider_url("https://app.corp/v1", false) is .Err(_)
+    assert validate_provider_url("https://ip6-localhost/v1", false) is .Err(_)
+    assert validate_provider_url("https://metadata.azure.com/metadata/instance", false) is .Err(_)
+    assert validate_provider_url("https://instance-data/latest", false) is .Err(_)
+}
+
+test "infra: bloodkit v0.2.0 SSRF ip_fence, real wall clock sqlite, and clot.lib v0.11.0" {
+    provide { std.sys.Host } {
+        assert clot.lib.otel_schema() == "freewill.otel.v1"
+        assert !clot.lib.version().is_empty()
+        assert bloodkit.http.validate_resolved_ip_str("169.254.169.254", false) is .Err(_)
+        assert bloodkit.http.validate_resolved_ip_str("::ffff:127.0.0.1", false) is .Err(_)
+        assert bloodkit.http.validate_resolved_ip_str("93.184.216.34", false) is .Ok(_)
+        assert bloodkit.http.parse_ipv6_strict("2001:db8::1") is .Some(_)
+
+        let db = bloodkit.sqlite.open_memory_db()?
+        defer bsqlite.Database.close(move db)
+        let rs = db.query("SELECT strftime('%Y', 'now')")?
+        assert rs.rows.len() == 1u64
+        let year = bloodkit.sqlite.row_str(rs.rows[0u64], 0u64)
+        assert year != "1970" && year.len() == 4u64
+    }
+}

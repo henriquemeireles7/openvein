@@ -1,0 +1,399 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Dynamic Routing Policy: per-target EWMA stats, catalog-aware filtering & ranking
+// ---------------------------------------------------------------------------
+
+pub const ROUTE_EWMA_ALPHA: f64 = 0.5
+pub const ROUTE_ERROR_PENALTY: f64 = 8.0
+pub const ROUTE_UNKNOWN_KEY: f64 = 1.0e30
+
+/// Rolling per-target health. `ok_samples` counts successes that fed TTFT/TPS.
+@derive(Copy, Eq, Show)
+pub struct TargetStats {
+    pub samples: u64 = 0u64
+    pub ok_samples: u64 = 0u64
+    pub failures: u64 = 0u64
+    pub ewma_ttft_ms: f64 = 0.0
+    pub ewma_tps: f64 = 0.0
+    pub ewma_error_rate: f64 = 0.0
+    pub circuit_opened_ms: i64 = 0i64
+}
+
+/// Catalog facts resolved once per target at `Router.new`.
+@derive(Copy, Eq, Show)
+pub struct TargetRouteInfo {
+    pub has_spec: bool = false
+    pub zdr: bool = false
+    pub is_local: bool = false
+    pub model_from_request: bool = false
+    pub input_per_1m: u64 = 0u64
+    pub output_per_1m: u64 = 0u64
+    pub context_window: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct RoutingState {
+    pub catalog: ModelCatalog = ModelCatalog {}
+    pub info: Vec<TargetRouteInfo> = []
+    pub stats: Vec<TargetStats> = []
+    priv floor_order: Vec<u64> = []
+    priv prices: Vec<openvein.core.ModelPrice> = []
+    priv identities: Vec<(openvein.core.ProviderKind, str, str)> = []
+}
+
+/// Ordered target indices plus why the rest were dropped.
+@derive(Eq, Show)
+pub struct RouteSelection {
+    pub order: Vec<u64> = []
+    pub circuit_skipped: u64 = 0u64
+    pub policy_skipped: u64 = 0u64
+}
+
+priv fn target_is_loopback(t: openvein.core.RouteTarget) -> bool {
+    if t.provider == .Mock { return true }
+    if !openvein.core.is_local_provider(t.provider) { return false }
+    let base = t.base_url.trim()
+    if base.is_empty() { return true }
+    base.starts_with("http://") && validate_provider_url(base, true).is_ok()
+}
+
+priv fn route_info_for(catalog: ModelCatalog, t: openvein.core.RouteTarget, model: str) -> TargetRouteInfo {
+    let provider = t.provider
+    let local = target_is_loopback(t)
+    let .Some(i) = ModelCatalog.lookup_index(catalog, provider, model) else {
+        return TargetRouteInfo { zdr: local, is_local: local }
+    }
+    let s = catalog.specs[i]
+    TargetRouteInfo {
+        has_spec: true,
+        zdr: local || (s.zdr_certified && !openvein.core.is_local_provider(provider)),
+        is_local: local,
+        input_per_1m: s.input_per_1m_micros,
+        output_per_1m: s.output_per_1m_micros,
+        context_window: s.context_window,
+    }
+}
+
+pub fn RoutingState.new(targets: [openvein.core.RouteTarget], overrides: [openvein.core.ModelSpec]) -> RoutingState {
+    routing_state_with_prices(targets, overrides, [])
+}
+
+priv fn route_priced_info(catalog: ModelCatalog, t: openvein.core.RouteTarget, model: str, prices: [openvein.core.ModelPrice]) -> TargetRouteInfo {
+    let ti = route_info_for(catalog, t, model)
+    if prices.is_empty() { return ti }
+    if find_best_price(t.provider, std.text.ascii_lower_str(model.trim()), prices) is .Some(price) {
+        ti.input_per_1m = price.input_per_1m_micros
+        ti.output_per_1m = price.output_per_1m_micros
+        ti.has_spec = true
+    }
+    ti
+}
+
+priv fn routing_state_with_prices(targets: [openvein.core.RouteTarget], overrides: [openvein.core.ModelSpec], prices: [openvein.core.ModelPrice]) -> RoutingState {
+    let catalog = ModelCatalog.with_overrides(overrides)
+    let custom = Vec.with_capacity<openvein.core.ModelPrice>(prices.len)
+    for p in prices { custom.push(p.clone()) }
+    let identities = Vec.with_capacity<(openvein.core.ProviderKind, str, str)>(targets.len)
+    let info = Vec.with_capacity<TargetRouteInfo>(targets.len)
+    let stats = Vec.with_capacity<TargetStats>(targets.len)
+    for t in targets {
+        let m = t.model.trim()
+        let ti = route_priced_info(catalog, t, m, prices)
+        identities.push((t.provider, t.model.clone(), t.base_url.clone()))
+        ti.model_from_request = m.is_empty()
+        info.push(ti)
+        stats.push(TargetStats {})
+    }
+    let order = sorted_floor_indices(info.view_of())
+    RoutingState { catalog: move catalog, info: move info, stats: move stats, floor_order: move order, prices: move custom, identities: move identities }
+}
+
+/// Pre-sort fixed targets once. Dynamic targets resolve their model per request.
+priv fn sorted_floor_indices(info: [TargetRouteInfo]) -> Vec<u64> {
+    let order = Vec.with_capacity<u64>(info.len)
+    let keys = Vec.with_capacity<f64>(info.len)
+    let i: u64 = 0u64
+    for ti in info {
+        if ti.model_from_request { return [] }
+        insert_sorted(mut order, mut keys, i, rank_key(.CostFloor, i, ti, TargetStats {}))
+        i += 1u64
+    }
+    order
+}
+
+priv fn ewma(prev: f64, sample: f64, first: bool) -> f64 {
+    if first { sample } else { prev + ROUTE_EWMA_ALPHA * (sample - prev) }
+}
+
+/// Feeds a successful response into the target's EWMA TTFT / TPS / error rate.
+pub fn TargetStats.record_success(mut s: TargetStats, resp: openvein.core.CompletionResponse) {
+    let ttft = if resp.ttft_ms > 0u64 { resp.ttft_ms } else { resp.latency_ms }
+    let gen_ms = if resp.latency_ms > ttft { resp.latency_ms - ttft } else { resp.latency_ms }
+    let tps = resp.usage.output_tokens.to_f64() * 1000.0 / std.num.max(gen_ms, 1u64).to_f64()
+    let first_ok = s.ok_samples == 0u64
+    s.ewma_ttft_ms = ewma(s.ewma_ttft_ms, ttft.to_f64(), first_ok)
+    s.ewma_tps = ewma(s.ewma_tps, tps, first_ok)
+    s.ewma_error_rate = ewma(s.ewma_error_rate, 0.0, s.samples == 0u64)
+    s.samples = std.u64.saturating_add(s.samples, 1u64)
+    s.ok_samples = std.u64.saturating_add(s.ok_samples, 1u64)
+    s.circuit_opened_ms = 0i64
+}
+
+/// Records a failed attempt; `circuit_open` marks when the breaker tripped.
+pub fn TargetStats.record_failure(mut s: TargetStats, now_ms: i64, circuit_open: bool) {
+    s.ewma_error_rate = ewma(s.ewma_error_rate, 1.0, s.samples == 0u64)
+    s.samples = std.u64.saturating_add(s.samples, 1u64)
+    s.failures = std.u64.saturating_add(s.failures, 1u64)
+    s.circuit_opened_ms = if circuit_open { std.num.max(now_ms, 1i64) } else { 0i64 }
+}
+
+priv fn rank_key(sort: openvein.core.RouteSort, pos: u64, ti: TargetRouteInfo, s: TargetStats) -> f64 {
+    let penalty = 1.0 + ROUTE_ERROR_PENALTY * s.ewma_error_rate
+    match sort {
+        .Order => pos.to_f64()
+        .CostFloor => if ti.has_spec { std.u64.saturating_add(ti.input_per_1m, ti.output_per_1m).to_f64() } else { ROUTE_UNKNOWN_KEY }
+        .LatencyFast => {
+            if s.samples == 0u64 { -1.0 } else if s.ok_samples == 0u64 { ROUTE_UNKNOWN_KEY } else { s.ewma_ttft_ms * penalty }
+        }
+        .ThroughputNitro => {
+            if s.samples == 0u64 { -ROUTE_UNKNOWN_KEY } else if s.ok_samples == 0u64 { 0.0 } else { -(s.ewma_tps / penalty) }
+        }
+    }
+}
+
+priv fn price_ok(cap: u64, price: u64, ti: TargetRouteInfo) -> bool {
+    if cap == 0u64 { return true }
+    if !ti.has_spec { return ti.is_local }
+    price <= cap
+}
+
+priv fn target_passes_gates(t: openvein.core.RouteTarget, ti: TargetRouteInfo, policy: openvein.core.RoutePolicy) -> bool {
+    if policy.ignore_providers.contains(t.provider) { return false }
+    if policy.local_only && !ti.is_local { return false }
+    if policy.zdr_only && !ti.zdr { return false }
+    price_ok(policy.max_input_micros, ti.input_per_1m, ti) && price_ok(policy.max_output_micros, ti.output_per_1m, ti)
+}
+
+priv fn has_context_limit(ti: TargetRouteInfo) -> bool {
+    ti.has_spec && ti.context_window > 0u64
+}
+
+/// Pure policy gate: provider ignore list, local-only, ZDR, max price, context window.
+pub fn target_passes_policy(
+    t: openvein.core.RouteTarget,
+    ti: TargetRouteInfo,
+    policy: openvein.core.RoutePolicy,
+    needed_tokens: u64,
+) -> bool {
+    target_passes_gates(t, ti, policy) && !(has_context_limit(ti) && needed_tokens > ti.context_window)
+}
+
+priv const ROUTE_TOKENS_UNSET: u64 = 18_446_744_073_709_551_615u64
+
+/// Prompt + max_tokens estimate, computed at most once per selection and only
+/// when a candidate has a known context window (the estimate is O(prompt bytes)).
+priv fn needed_tokens_once(mut cache: u64, req: openvein.core.CompletionRequest) -> u64 {
+    if cache == ROUTE_TOKENS_UNSET {
+        let est = openvein.core.estimate_messages_tokens(req.messages.view_of())
+        cache = std.num.min(std.u64.saturating_add(est, req.max_tokens.to_u64()), ROUTE_TOKENS_UNSET - 1u64)
+    }
+    cache
+}
+
+priv fn fits_context(ti: TargetRouteInfo, mut cache: u64, req: openvein.core.CompletionRequest) -> bool {
+    !has_context_limit(ti) || needed_tokens_once(mut cache, req) <= ti.context_window
+}
+
+/// Mirrors the breaker's own half-open rule. Uses `cb.recovery_ms`, not the config
+/// value: `CircuitBreaker.new` replaces a non-positive recovery with its default.
+priv fn circuit_blocks(cb: bloodkit.resilience.CircuitBreaker, s: TargetStats, now_ms: i64) -> bool {
+    if !(bloodkit.resilience.CircuitBreaker.state(cb) is .Open) { return false }
+    if s.circuit_opened_ms <= 0i64 || now_ms < s.circuit_opened_ms { return true }
+    now_ms - s.circuit_opened_ms < cb.recovery_ms
+}
+
+priv fn insert_sorted(mut order: Vec<u64>, mut keys: Vec<f64>, idx: u64, key: f64) {
+    order.push(idx)
+    keys.push(key)
+    let j = order.len() - 1u64
+    while j > 0u64 && keys[j - 1u64] > key {
+        keys[j] = keys[j - 1u64]
+        order[j] = order[j - 1u64]
+        j -= 1u64
+    }
+    keys[j] = key
+    order[j] = idx
+}
+
+priv fn resolve_info(st: RoutingState, i: u64, t: openvein.core.RouteTarget, req_model: str) -> TargetRouteInfo {
+    let base = st.info[i]
+    if !base.model_from_request { return base }
+    let ti = route_priced_info(st.catalog, t, req_model, st.prices.view_of())
+    ti.model_from_request = true
+    ti
+}
+
+/// Changing a target in place invalidates its policy facts and breaker identity.
+priv fn target_unchanged(st: RoutingState, i: u64, t: openvein.core.RouteTarget) -> bool {
+    if i >= st.identities.len() { return false }
+    let (provider, model, base) = st.identities[i]
+    provider == t.provider && model == t.model && base == t.base_url
+}
+
+priv fn policy_allows(st: RoutingState, i: u64, t: openvein.core.RouteTarget, ti: TargetRouteInfo, policy: openvein.core.RoutePolicy,
+    mut needed: u64, req: openvein.core.CompletionRequest) -> bool {
+    target_unchanged(st, i, t) && target_passes_gates(t, ti, policy) && fits_context(ti, mut needed, req)
+}
+
+/// Filters and ranks targets for `req` under `policy`. Stable: ties keep config order.
+pub fn RoutingState.select(
+    st: RoutingState,
+    targets: [openvein.core.RouteTarget],
+    breakers: [bloodkit.resilience.CircuitBreaker],
+    req: openvein.core.CompletionRequest,
+    policy: openvein.core.RoutePolicy,
+    now_ms: i64,
+) -> RouteSelection {
+    let n = std.num.min(targets.len, std.num.min(st.info.len(), st.stats.len()))
+    let needed = ROUTE_TOKENS_UNSET
+    let out = RouteSelection { order: Vec.with_capacity<u64>(n) }
+    let sorted_floor = policy.sort == .CostFloor && st.floor_order.len() == n
+    let sorted = sorted_floor || policy.sort == .Order
+    let keys = Vec.with_capacity<f64>(if sorted { 0u64 } else { n })
+    let pos: u64 = 0u64
+    while pos < n {
+        let i = if sorted_floor { st.floor_order[pos] } else { pos }
+        let t = targets[i]
+        let ti = resolve_info(st, i, t, req.model)
+        if !policy_allows(st, i, t, ti, policy, mut needed, req) {
+            out.policy_skipped += 1u64
+        } else if i < breakers.len && circuit_blocks(breakers[i], st.stats[i], now_ms) {
+            out.circuit_skipped += 1u64
+        } else if sorted {
+            out.order.push(i)
+        } else {
+            insert_sorted(mut out.order, mut keys, i, rank_key(policy.sort, i, ti, st.stats[i]))
+        }
+        pos += 1u64
+    }
+    if !policy.allow_fallbacks && out.order.len() > 1u64 {
+        out.order.truncate(1u64)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Router Hooks
+// ---------------------------------------------------------------------------
+
+/// True when `cfg.route_policy` or a model suffix asks for policy routing.
+pub fn route_needs_planning(policy: openvein.core.RoutePolicy, model: str) -> bool {
+    openvein.core.route_policy_is_active(policy) || openvein.core.has_route_suffix(model)
+}
+
+/// Effective policy for `model`: config policy plus any `:floor`/`:nitro`/`:fast`/`:local` suffix.
+pub fn effective_route_policy(base: openvein.core.RoutePolicy, model: str) -> openvein.core.RoutePolicy {
+    if !openvein.core.has_route_suffix(model) { return base.clone() }
+    openvein.core.apply_route_suffix(base, openvein.core.parse_route_suffix(model))
+}
+
+pub fn Router.select_ordered_targets(
+    r: Router,
+    req: openvein.core.CompletionRequest,
+    policy: openvein.core.RoutePolicy,
+) -> RouteSelection needs { std.sys.Clock } {
+    RoutingState.select(
+        r.routing,
+        r.config.targets.view_of(),
+        r.breakers.view_of(),
+        req,
+        policy,
+        router_now_ms(),
+    )
+}
+
+pub fn Router.target_stats(r: Router, target_idx: u64) -> Option<TargetStats> {
+    r.routing.stats.get_cloned(target_idx)
+}
+
+/// Updates EWMA stats after one `attempt_single_target` result. A `circuit_open`
+/// short-circuit (no upstream call) is not counted.
+priv fn router_note_attempt(
+    mut r: Router,
+    idx: u64,
+    res: Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) needs { std.sys.Clock } {
+    if idx >= r.routing.stats.len() || idx >= r.breakers.len() { return }
+    match res {
+        .Ok(resp) => TargetStats.record_success(mut r.routing.stats[idx], resp)
+        .Err(e) => {
+            if e.code == "circuit_open" { return }
+            let open = bloodkit.resilience.CircuitBreaker.state(r.breakers[idx]) is .Open
+            TargetStats.record_failure(mut r.routing.stats[idx], router_now_ms(), open)
+        }
+    }
+}
+
+priv fn route_empty_error(sel: RouteSelection) -> openvein.core.RouterError {
+    if sel.circuit_skipped > 0u64 {
+        return openvein.core.make_router_err("circuit_open", "circuit breaker is open for every eligible target", .Mock, 503u16, true)
+    }
+    openvein.core.make_router_err("no_eligible_targets", "route policy rejected every target", .Mock, 0u16, false)
+}
+
+/// Policy-routed variant of `complete_with_mock`: strips route suffixes from the
+/// request model, ranks targets, then tries them in order with EWMA feedback.
+priv fn router_complete_routed(
+    mut r: Router,
+    req: openvein.core.CompletionRequest,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let suffix = openvein.core.parse_route_suffix(req.model)
+    if openvein.core.has_route_suffix(suffix.base_model) {
+        return .Err(openvein.core.make_router_err("invalid_request", "too many route suffixes", .Mock, 400u16, false))
+    }
+    let policy = openvein.core.apply_route_suffix(r.config.route_policy, suffix)
+    let routed = req.clone()
+    routed.model = suffix.base_model
+    let sel = Router.select_ordered_targets(r, routed, policy)
+    restrict_conditions(mut sel.order, r.config.conditions.view_of(), routed)
+    if sel.order.is_empty() { return .Err(route_empty_error(sel)) }
+    router_run_route_order(mut r, sel.order.view_of(), routed, on_chunk, mock_fn)
+}
+
+/// Tries targets in `order` (first = primary, rest = fallbacks), feeding EWMA stats.
+priv fn router_run_route_order(
+    mut r: Router,
+    order: [u64],
+    req: openvein.core.CompletionRequest,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let started_ms = router_now_ms()
+    let total_attempts: u32 = 0u32
+    let last_err = openvein.core.make_router_err("all_targets_failed", "all route targets failed", .Mock, 0u16, false)
+    let pos: u64 = 0u64
+    // Empty order indicates the legacy path. Avoid allocating an identity array per call.
+    let n = if order.is_empty() { r.config.targets.len() } else { order.len }
+    while pos < n {
+        let idx = if order.is_empty() { pos } else { order[pos] }
+        let res = attempt_single_target(mut r, idx, req, on_chunk, mock_fn, started_ms, mut total_attempts, pos > 0u64)
+        router_note_attempt(mut r, idx, res)
+        match res {
+            .Ok(resp) => {
+                r.total_requests += 1u64
+                if resp.fallback_used { r.total_fallbacks += 1u64 }
+                return .Ok(resp)
+            }
+            .Err(err) => { last_err = move err }
+        }
+        pos += 1u64
+    }
+    .Err(move last_err)
+}

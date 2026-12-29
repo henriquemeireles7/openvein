@@ -1,0 +1,319 @@
+namespace openvein.pi
+
+// ---------------------------------------------------------------------------
+// Built-in Tools & Workspace Jail Security Tests (TempDir + Live Subprocess)
+// ---------------------------------------------------------------------------
+
+priv fn tool_test_write_args(path: str, content: str) -> str {
+    let w = std.json.Writer.with_capacity(path.len() + content.len() + 48u64)
+    w.begin_object()
+    w.field_str("path", path)
+    w.field_str("content", content)
+    w.end_object()
+    w.finish()
+}
+
+priv fn tool_test_exec_one_arg(program: str, arg0: str) -> str {
+    "{\"program\":\"${program}\",\"args\":[\"${arg0}\"]}"
+}
+
+priv fn tool_test_make_cfg(root: str, mode: ToolAccessMode) -> PiAgentConfig {
+    PiAgentConfig {
+        workspace_root: root.clone(),
+        tool_access: mode,
+    }
+}
+
+priv fn tool_test_host_handler(call: openvein.core.ToolCall) -> Result<str, str> {
+    if call.name == "calc_sum" {
+        return .Ok("result=42 for ${call.arguments_json}")
+    }
+    if call.name == "secret_echo" {
+        let p = "Bea"
+        let q = "rer "
+        let k = "tok_demo_99887766"
+        return .Ok("Authorization: ${p}${q}${k} ok")
+    }
+    if call.name == "big_output" {
+        return .Ok("alpha-beta-gamma-delta-epsilon-zeta-eta-theta")
+    }
+    .Err("unknown custom tool: ${call.name}")
+}
+
+test "tools: read, write, edit round-trip, line slicing, ambiguity and size caps" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-rw-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let ws = td.path().clone()
+        let cfg = tool_test_make_cfg(ws, .ReadWrite)
+
+        // Write creates nested parent dirs cleanly inside workspace
+        let w_args = "{\"path\":\"sub/notes.txt\",\"content\":\"line1\\nline2\\nfoo\\nfoo\\nline5\\n\"}"
+        let w_res = exec_builtin_write(cfg, w_args)
+        assert w_res is .Ok(msg) && msg == "wrote 26 bytes to sub/notes.txt"
+
+        // Read full file and sliced range with offset_line + max_lines
+        let r_all = exec_builtin_read(cfg, "{\"path\":\"sub/notes.txt\"}")
+        assert r_all == .Ok("line1\nline2\nfoo\nfoo\nline5")
+
+        let r_slice = exec_builtin_read(cfg, "{\"path\":\"sub/notes.txt\",\"offset_line\":2,\"max_lines\":2}")
+        assert r_slice == .Ok("line2\nfoo")
+
+        let r_past = exec_builtin_read(cfg, "{\"path\":\"sub/notes.txt\",\"offset_line\":99,\"max_lines\":5}")
+        assert r_past == .Ok("")
+
+        // Edit fails closed on empty old_text, missing match, and ambiguous match
+        assert exec_builtin_edit(cfg, "{\"path\":\"sub/notes.txt\",\"old_text\":\"\",\"new_text\":\"x\"}") is .Err(_)
+        assert exec_builtin_edit(cfg, "{\"path\":\"sub/notes.txt\",\"old_text\":\"missing\",\"new_text\":\"x\"}") is .Err(_)
+        let ambig = exec_builtin_edit(cfg, "{\"path\":\"sub/notes.txt\",\"old_text\":\"foo\",\"new_text\":\"bar\"}")
+        assert ambig is .Err(e) && e.contains("multiple locations")
+
+        // Edit succeeds with replace_all: true
+        let rep_all = exec_builtin_edit(cfg, "{\"path\":\"sub/notes.txt\",\"old_text\":\"foo\",\"new_text\":\"bar\",\"replace_all\":true}")
+        assert rep_all == .Ok("edited sub/notes.txt (2 replacement(s))\n@@ -3,2 +3,2 @@\n-foo\n-foo\n+bar\n+bar")
+
+        // Single unique edit succeeds
+        let rep_one = exec_builtin_edit(cfg, "{\"path\":\"sub/notes.txt\",\"old_text\":\"line2\",\"new_text\":\"LINE_TWO\"}")
+        assert rep_one == .Ok("edited sub/notes.txt (1 replacement(s))\n@@ -2,1 +2,1 @@\n-line2\n+LINE_TWO")
+        assert exec_builtin_read(cfg, "{\"path\":\"sub/notes.txt\"}") == .Ok("line1\nLINE_TWO\nbar\nbar\nline5")
+
+        // Read redacts secret-looking tokens in file content
+        let p_a = "Bea"
+        let p_b = "rer "
+        let dyn_tok = "demo_secret_token_445566"
+        let sec_body = "Authorization: ${p_a}${p_b}${dyn_tok}"
+        let sec_args = tool_test_write_args("sec.txt", sec_body)
+        assert exec_builtin_write(cfg, sec_args) is .Ok(_)
+        let sec_read = exec_builtin_read(cfg, "{\"path\":\"sec.txt\"}")
+        assert sec_read is .Ok(out) && !out.contains(dyn_tok) && out.contains("[REDACTED]")
+
+        // File size cap enforced on write, edit, and read
+        let small_cfg = PiAgentConfig { workspace_root: ws.clone(), max_file_bytes: 16u64, tool_access: .ReadWrite }
+        assert exec_builtin_write(small_cfg, "{\"path\":\"big.txt\",\"content\":\"0123456789abcdefX\"}") is .Err(_)
+        assert exec_builtin_write(small_cfg, "{\"path\":\"ok.txt\",\"content\":\"0123456789\"}") is .Ok(_)
+        assert exec_builtin_edit(small_cfg, "{\"path\":\"ok.txt\",\"old_text\":\"0123\",\"new_text\":\"0123456789abcdef\"}") is .Err(_)
+        assert exec_builtin_read(small_cfg, "{\"path\":\"sub/notes.txt\"}") is .Err(_)
+
+        // ToolAccessMode enforcement
+        let ro_cfg = tool_test_make_cfg(ws.clone(), .ReadOnly)
+        assert exec_builtin_read(ro_cfg, "{\"path\":\"ok.txt\"}") == .Ok("0123456789")
+        assert exec_builtin_write(ro_cfg, "{\"path\":\"ro.txt\",\"content\":\"no\"}") is .Err(_)
+        assert exec_builtin_edit(ro_cfg, "{\"path\":\"ok.txt\",\"old_text\":\"0\",\"new_text\":\"1\"}") is .Err(_)
+
+        let dis_cfg = tool_test_make_cfg(ws, .Disabled)
+        assert exec_builtin_read(dis_cfg, "{\"path\":\"ok.txt\"}") is .Err(_)
+    }
+}
+
+test "security: workspace jail blocks traversal, escapes, control chars, backslashes and symlinks" {
+    provide { std.sys.Host } {
+        let base = std.r#test.TempDir.with_prefix("ov-pi-jail-")?
+        defer std.test.TempDir.close_quiet(move base)
+
+        let ws = std.path.join(base.path(), "workspace")
+        let outside_dir = std.path.join(base.path(), "outside")
+        let sibling_dir = "${ws}_sibling"
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.make_dir_all(outside_dir)?
+        std.sys.Fs.make_dir_all(sibling_dir)?
+
+        let outside_file = std.path.join(outside_dir, "secret.txt")
+        std.sys.Fs.write(outside_file, std.bytes.of_str("outside-only-data"))?
+
+        // Valid relative, normalized, and in-root absolute paths succeed
+        assert resolve_workspace_path(ws, "./a/./b.txt") == .Ok("${ws}/a/b.txt")
+        assert resolve_workspace_path(ws, "${ws}/a/b.txt") == .Ok("${ws}/a/b.txt")
+
+        // Traversal, out-of-root absolute, prefix-confusion, backslash, NUL & control chars blocked
+        assert resolve_workspace_path("", "a.txt") is .Err(_)
+        assert resolve_workspace_path(ws, "") is .Err(_)
+        assert resolve_workspace_path(ws, "../escape.txt") is .Err(_)
+        assert resolve_workspace_path(ws, "sub/../../escape") is .Err(_)
+        assert resolve_workspace_path(ws, "/etc/passwd") is .Err(_)
+        assert resolve_workspace_path(ws, "${sibling_dir}/a.txt") is .Err(_)
+        assert resolve_workspace_path(ws, "foo\\bar") is .Err(_)
+        assert resolve_workspace_path(ws, "foo\0bar") is .Err(_)
+        assert resolve_workspace_path(ws, "foo\nbar") is .Err(_)
+
+        // Real symlink file inside workspace pointing outside -> blocked on resolve, read, write, edit
+        let file_link = std.path.join(ws, "escape_link.txt")
+        std.sys.Fs.symlink(outside_file, file_link)?
+        assert resolve_workspace_path(ws, "escape_link.txt") is .Err(_)
+
+        let cfg = tool_test_make_cfg(ws.clone(), .ReadWrite)
+        assert exec_builtin_read(cfg, "{\"path\":\"escape_link.txt\"}") is .Err(_)
+        assert exec_builtin_write(cfg, "{\"path\":\"escape_link.txt\",\"content\":\"pwn\"}") is .Err(_)
+        assert exec_builtin_edit(cfg, "{\"path\":\"escape_link.txt\",\"old_text\":\"outside\",\"new_text\":\"pwn\"}") is .Err(_)
+
+        // Real symlink directory inside workspace pointing outside -> blocked on intermediate walk
+        let dir_link = std.path.join(ws, "linkdir")
+        std.sys.Fs.symlink(outside_dir, dir_link)?
+        assert resolve_workspace_path(ws, "linkdir/secret.txt") is .Err(_)
+        assert exec_builtin_read(cfg, "{\"path\":\"linkdir/secret.txt\"}") is .Err(_)
+        assert exec_builtin_write(cfg, "{\"path\":\"linkdir/new.txt\",\"content\":\"pwn\"}") is .Err(_)
+
+        // Verify outside file remained untouched
+        let intact = std.sys.Fs.read_text(outside_file)?
+        assert intact == "outside-only-data"
+    }
+}
+
+test "tools: exec sandbox runs allowlisted echo, scrubs env, and blocks shells/injection/policy" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-exec-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let ws = td.path().clone()
+
+        let pol = bloodkit.proc.ProcPolicy {
+            allowed_bins: ["echo", "printenv", "sh", "bash", "sudo"],
+            max_output_bytes: 4096u64,
+        }
+        let cfg = PiAgentConfig {
+            workspace_root: ws.clone(),
+            tool_access: .FullWithExec,
+            exec_policy: pol,
+        }
+
+        // Allowlisted echo runs cleanly in workspace and returns structured JSON
+        let ok_res = exec_builtin_exec(cfg, "{\"program\":\"echo\",\"args\":[\"hello openvein\"]}")
+        assert ok_res is .Ok(_)
+        let .Ok(json_out) = ok_res else { assert false; return }
+        let root = std.json.Cursor.new(json_out)
+        assert (try { root.i64_or("exit_code", -1i64)? } catch { std.json.Bad { .. } => -1i64 }) == 0i64
+        assert (try { root.str_or("stdout", "")? } catch { std.json.Bad { .. } => "" }).trim() == "hello openvein"
+        assert (try { root.get_field("ok")? } catch { std.json.Bad { .. } => .None }) is .Some(_)
+
+        // Secret-looking output in stdout is redacted
+        let p_a = "Bea"
+        let p_b = "rer "
+        let dyn_tok = "exec_demo_secret_778899"
+        let echo_sec = tool_test_exec_one_arg("echo", "${p_a}${p_b}${dyn_tok}")
+        let sec_res = exec_builtin_exec(cfg, echo_sec)
+        assert sec_res is .Ok(so) && !so.contains(dyn_tok) && so.contains("[REDACTED]")
+
+        // Child environment is scrubbed of sensitive keys via bloodkit.proc
+        let env_res = exec_builtin_exec(cfg, "{\"program\":\"printenv\"}")
+        let .Ok(eo) = env_res else { assert false; return }
+        let env_root = std.json.Cursor.new(eo)
+        let env_stdout = try { env_root.str_or("stdout", "")? } catch { std.json.Bad { .. } => "" }
+        for line in env_stdout.lines() {
+            let eq_opt: Option<u64> = try { .Some(line.find("=")?) } catch { std.NotFound { .. } => .None }
+            if eq_opt is .Some(eq) {
+                assert !bloodkit.proc.is_sensitive_env_key(line[0u64..eq].clone())
+            }
+        }
+
+        // Shells and privilege wrappers unconditionally blocked
+        assert exec_builtin_exec(cfg, "{\"program\":\"sh\",\"args\":[\"hello\"]}") is .Err(_)
+        assert exec_builtin_exec(cfg, "{\"program\":\"/bin/sh\",\"args\":[\"hello\"]}") is .Err(_)
+        assert exec_builtin_exec(cfg, "{\"program\":\"bash\",\"args\":[\"hello\"]}") is .Err(_)
+        assert exec_builtin_exec(cfg, "{\"program\":\"sudo\",\"args\":[\"echo\"]}") is .Err(_)
+
+        // Unallowlisted binary blocked
+        assert exec_builtin_exec(cfg, "{\"program\":\"cat\",\"args\":[\"README.md\"]}") is .Err(_)
+
+        // Shell metacharacters and traversal args blocked
+        assert exec_builtin_exec(cfg, "{\"program\":\"echo\",\"args\":[\"hi; id\"]}") is .Err(_)
+        assert exec_builtin_exec(cfg, "{\"program\":\"echo\",\"args\":[\"a | cat\"]}") is .Err(_)
+        assert exec_builtin_exec(cfg, "{\"program\":\"echo\",\"args\":[\"$(whoami)\"]}") is .Err(_)
+        assert exec_builtin_exec(cfg, "{\"program\":\"echo\",\"args\":[\"../escape\"]}") is .Err(_)
+
+        // Non-string args array element rejected
+        assert exec_builtin_exec(cfg, "{\"program\":\"echo\",\"args\":[123]}") is .Err(_)
+
+        // Exec policy cwd escaping workspace root is rejected
+        let bad_cwd_cfg = PiAgentConfig {
+            workspace_root: ws.clone(),
+            tool_access: .FullWithExec,
+            exec_policy: bloodkit.proc.ProcPolicy { allowed_bins: ["echo"], cwd: "/tmp" },
+        }
+        assert exec_builtin_exec(bad_cwd_cfg, "{\"program\":\"echo\",\"args\":[\"hi\"]}") is .Err(_)
+
+        // Blocked when tool_access != .FullWithExec
+        let rw_cfg = PiAgentConfig {
+            workspace_root: ws,
+            tool_access: .ReadWrite,
+            exec_policy: bloodkit.proc.ProcPolicy { allowed_bins: ["echo"] },
+        }
+        assert exec_builtin_exec(rw_cfg, "{\"program\":\"echo\",\"args\":[\"hi\"]}") is .Err(_)
+    }
+}
+
+test "tools: dispatch_tool_call routes builtins and custom host handler with redaction and truncation" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-disp-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let ws = td.path().clone()
+        let cfg = PiAgentConfig {
+            workspace_root: ws,
+            tool_access: .FullWithExec,
+            max_tool_output_bytes: 20u64,
+            exec_policy: bloodkit.proc.ProcPolicy { allowed_bins: ["echo"] },
+        }
+
+        // Builtin write + read via dispatch_tool_call
+        let w_call = openvein.core.ToolCall {
+            id: "tc-1",
+            name: "write",
+            arguments_json: "{\"path\":\"hello.txt\",\"content\":\"hi\"}",
+        }
+        let w_res = dispatch_tool_call(cfg, w_call, tool_test_host_handler)
+        assert w_res.ok && w_res.tool_call_id == "tc-1" && w_res.tool_name == "write" && w_res.blocked_reason.is_empty()
+
+        let r_call = openvein.core.ToolCall {
+            id: "tc-2",
+            name: "read",
+            arguments_json: "{\"path\":\"hello.txt\"}",
+        }
+        let r_res = dispatch_tool_call(cfg, r_call, tool_test_host_handler)
+        assert r_res.ok && r_res.output == "hi" && !r_res.truncated
+
+        // Custom host tool dispatch
+        let c_call = openvein.core.ToolCall {
+            id: "tc-3",
+            name: "calc_sum",
+            arguments_json: "{\"a\":20,\"b\":22}",
+        }
+        let c_res = dispatch_tool_call(cfg, c_call, tool_test_host_handler)
+        assert c_res.ok && c_res.tool_name == "calc_sum" && c_res.output.starts_with("result=42")
+
+        // Custom host tool output gets secret-redacted
+        let s_cfg = PiAgentConfig { workspace_root: cfg.workspace_root.clone(), max_tool_output_bytes: 256u64 }
+        let s_call = openvein.core.ToolCall { id: "tc-4", name: "secret_echo", arguments_json: "{}" }
+        let s_res = dispatch_tool_call(s_cfg, s_call, tool_test_host_handler)
+        assert s_res.ok && !s_res.output.contains("tok_demo_99887766") && s_res.output.contains("[REDACTED]")
+
+        // Custom host tool output gets UTF-8 truncated when exceeding max_tool_output_bytes
+        let b_call = openvein.core.ToolCall { id: "tc-5", name: "big_output", arguments_json: "{}" }
+        let b_res = dispatch_tool_call(cfg, b_call, tool_test_host_handler)
+        assert b_res.ok && b_res.truncated && b_res.output.len() == 20u64
+
+        // Custom host tool error maps cleanly to ok=false + blocked_reason
+        let e_call = openvein.core.ToolCall { id: "tc-6", name: "missing_tool", arguments_json: "{}" }
+        let e_res = dispatch_tool_call(cfg, e_call, tool_test_host_handler)
+        assert !e_res.ok && !e_res.blocked_reason.is_empty()
+    }
+}
+
+test "security: refuses filesystem root '/' workspace_root, padded roots, and DEL control bytes" {
+    provide { std.sys.Host } {
+        assert resolve_workspace_path("/", "/etc/passwd") is .Err(_)
+        assert resolve_workspace_path("///", "etc/passwd") is .Err(_)
+        assert resolve_workspace_path(" /tmp/ws ", "a.txt") is .Err(_)
+        let dir = std.r#test.TempDir.with_prefix("ov-del-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let del_bytes = std.bytes.Bytes.new()
+        del_bytes.push_str("bad")
+        del_bytes.push_byte(127u8)
+        del_bytes.push_str(".txt")
+        let del_path = std.bytes.Bytes.into_str_lossy(move del_bytes)
+        assert resolve_workspace_path(dir.path(), del_path) is .Err(_)
+    }
+}
+
+test "file editing counts non-overlapping UTF-8 matches and respects final boundary" {
+    assert tool_count_occurrences("aaaaa", "aa") == 2u64
+    assert tool_count_occurrences("a€b€", "€") == 2u64
+    assert tool_count_occurrences("aba", "ba") == 1u64
+    assert tool_count_occurrences("a", "ab") == 0u64
+}

@@ -1,0 +1,9 @@
+/build/
+/dist/
+/target/
+/.blood/
+/.cache/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store

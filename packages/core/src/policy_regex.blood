@@ -1,0 +1,92 @@
+namespace openvein.core
+
+// Bounded byte regex for policy patterns. Supports literals, escapes, . ? * +,
+// \d, \s, anchors. Reject unsupported operators instead of matching them literally.
+// Two rows of dynamic programming keep the matcher independent of backtracking.
+priv struct PatternAtom {
+    value: u8
+    kind: u8 = 0u8
+    quantifier: u8 = 0u8
+}
+
+priv fn policy_quantifier(b: u8) -> bool {
+    b == '?' || b == '*' || b == '+'
+}
+
+priv fn policy_atom(bs: [u8], mut i: u64) -> Result<PatternAtom, str> {
+    let c = bs[i]
+    i += 1u64
+    if c == '\\' {
+        if i >= bs.len { return .Err("dangling escape") }
+        let esc = bs[i]
+        i += 1u64
+        if esc == 'd' || esc == 's' { return .Ok(PatternAtom { value: esc, kind: esc }) }
+        if esc >= 'A' && esc <= 'z' { return .Err("unsupported escape") }
+        return .Ok(PatternAtom { value: esc })
+    }
+    if policy_quantifier(c) { return .Err("invalid quantifier") }
+    match c {
+        '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$' => .Err("unsupported pattern operator")
+        '.' => .Ok(PatternAtom { value: c, kind: c })
+        _ => .Ok(PatternAtom { value: c })
+    }
+}
+
+priv fn policy_matches_atom(a: PatternAtom, b: u8) -> bool {
+    if a.kind == '.' { return b != '\n' }
+    if a.kind == 'd' { return b >= '0' && b <= '9' }
+    if a.kind == 's' { return b == ' ' || b == '\n' || b == '\r' || b == '\t' }
+    a.value == b
+}
+
+priv fn pattern_step(atoms: [PatternAtom], mut row: Vec<bool>, b: u8, anchored: bool) {
+    let diag = row[0u64]
+    row[0u64] = !anchored
+    let j = 1u64
+    for atom in atoms {
+        let prev = row[j]
+        let same = policy_matches_atom(atom, b)
+        let q = atom.quantifier
+        let repeat_ok = (q == '*' || q == '+') && prev
+        let empty_ok = (q == '*' || q == '?') && row[j - 1u64]
+        row[j] = empty_ok || (same && (diag || repeat_ok))
+        diag = prev
+        j += 1u64
+    }
+}
+
+priv fn policy_match_atoms(atoms: [PatternAtom], bs: [u8], start: bool, end: bool) -> bool {
+    let row = Vec.with_capacity<bool>(atoms.len + 1u64)
+    row.push(true)
+    let empty = true
+    for a in atoms {
+        empty = empty && (a.quantifier == '?' || a.quantifier == '*')
+        row.push(empty)
+    }
+    if !end && empty { return true }
+    for b in bs {
+        pattern_step(atoms, mut row, b, start)
+        if !end && row[atoms.len] { return true }
+    }
+    row[atoms.len]
+}
+
+/// Tests a byte pattern with a fixed maximum of 4M state transitions.
+pub fn policy_regex_search(pattern: str, text: str) -> Result<bool, str> {
+    if pattern.is_empty() || pattern.len() > 128u64 { return .Err("bad pattern length") }
+    if text.len() > 4_194_304u64 / pattern.len() { return .Err("pattern scan too large") }
+    let bs: [u8] = pattern
+    let atoms = Vec.with_capacity<PatternAtom>(bs.len)
+    let start = bs[0u64] == '^'
+    let i = if start { 1u64 } else { 0u64 }
+    while i < bs.len {
+        if bs[i] == '$' && i + 1u64 == bs.len { break }
+        let a = policy_atom(bs, mut i)?
+        if i < bs.len && policy_quantifier(bs[i]) {
+            a.quantifier = bs[i]
+            i += 1u64
+        }
+        atoms.push(move a)
+    }
+    .Ok(policy_match_atoms(atoms.view_of(), text, start, i < bs.len))
+}

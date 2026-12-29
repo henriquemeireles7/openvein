@@ -1,0 +1,278 @@
+namespace openvein.router
+
+@derive(std.Json, Eq, Show)
+pub struct KeyPolicy {
+    pub label: str
+    pub allowed_models: str
+    pub max_budget_micros: i64 = 0i64
+    pub budget_window: str = "daily"
+    pub rpm_limit: i64 = 0i64
+    pub tpm_limit: i64 = 0i64
+    pub max_parallel: i64 = 1i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VirtualKey {
+    pub key_id: str
+    pub policy: KeyPolicy
+    pub revoked: bool
+}
+
+pub struct Reservation {
+    pub request_id: str
+    pub key_id: str
+    pub ts_ms: i64
+    pub tokens: i64
+    pub cost: i64
+}
+
+priv fn gov_id() -> Result<str,str> needs { std.sys.Random } {
+    let .Ok(bs) = try std.sys.Random.bytes(32u64) else { return .Err("random unavailable") }
+    .Ok(std.enc.hex_32(std.crypto.sha256(bs.view_of())))
+}
+
+priv fn gov_hash(token: str) -> str {
+    let bytes: [u8] = token
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn gov_window(window: str, now: i64) -> i64 {
+    match window {
+        "total" => 0i64
+        "daily" => now - 86400000i64
+        "monthly" => now - 2592000000i64
+        _ => -1i64
+    }
+}
+
+priv fn gov_policy_ok(p: KeyPolicy) -> bool {
+    if p.label.contains("ovk_") || p.allowed_models.contains("ovk_") || redact_text(p.allowed_models) != p.allowed_models { return false }
+    if p.label.trim().is_empty() || p.label.len() > 100u64 || redact_text(p.label) != p.label { return false }
+    if p.allowed_models.trim().is_empty() || p.allowed_models.len() > 2048u64 { return false }
+    if gov_window(p.budget_window, 3000000000i64) < 0i64 { return false }
+    p.max_budget_micros >= 0i64 && p.rpm_limit >= 0i64 && p.tpm_limit >= 0i64 && p.max_parallel > 0i64
+}
+
+pub fn UsageLedger.create_key(mut l: UsageLedger, p: KeyPolicy) -> Result<str,str> needs { std.sys.Fs, std.sys.Random } {
+    if !gov_policy_ok(p) { return .Err("invalid key policy") }
+    let raw = "ovk_${gov_id()?}"
+    let hash = gov_hash(raw)
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(hash[0u64..16u64]), bloodkit.sqlite.sql_text(p.label), bloodkit.sqlite.sql_text(hash),
+        bloodkit.sqlite.sql_text(p.allowed_models), bloodkit.sqlite.sql_int(p.max_budget_micros), bloodkit.sqlite.sql_text(p.budget_window),
+        bloodkit.sqlite.sql_int(p.rpm_limit), bloodkit.sqlite.sql_int(p.tpm_limit), bloodkit.sqlite.sql_int(p.max_parallel),
+    ]
+    let sql = "INSERT INTO virtual_keys(key_id,label,key_hash,allowed_models,max_budget_micros,budget_window,rpm_limit,tpm_limit,max_parallel) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)"
+    let .Ok(_) = try l.db.exec_params(sql,params.view_of()) else { return .Err("key creation failed") }
+    .Ok(raw)
+}
+
+priv fn gov_key(row: bsqlite.OutRow) -> VirtualKey {
+    VirtualKey {
+        key_id: bloodkit.sqlite.row_str(row,0u64),
+        policy: KeyPolicy {
+            label: bloodkit.sqlite.row_str(row,1u64),
+            allowed_models: bloodkit.sqlite.row_str(row,2u64),
+            max_budget_micros: bloodkit.sqlite.row_i64(row,3u64),
+            budget_window: bloodkit.sqlite.row_str(row,4u64),
+            rpm_limit: bloodkit.sqlite.row_i64(row,5u64),
+            tpm_limit: bloodkit.sqlite.row_i64(row,6u64),
+            max_parallel: bloodkit.sqlite.row_i64(row,7u64),
+        },
+        revoked: bloodkit.sqlite.row_bool(row,8u64),
+    }
+}
+
+priv const KEY_QUERY: str = "SELECT key_id,label,allowed_models,max_budget_micros,budget_window,rpm_limit,tpm_limit,max_parallel,revoked,key_hash FROM virtual_keys"
+
+pub fn UsageLedger.list_keys(mut l: UsageLedger) -> Vec<VirtualKey> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = l.db.query(KEY_QUERY)?
+    let keys: Vec<VirtualKey> = []
+    for row in rs.rows { keys.push(gov_key(row)) }
+    keys
+}
+
+pub fn UsageLedger.revoke_key(mut l: UsageLedger, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(id)]
+    l.db.exec_params("UPDATE virtual_keys SET revoked=1 WHERE key_id=?1 AND revoked=0",params.view_of())? == 1i64
+}
+
+priv fn gov_find(mut l: UsageLedger, token: str) -> Result<VirtualKey,str> needs { std.sys.Fs } {
+    if !token.starts_with("ovk_") || token.len() != 68u64 { return .Err("unauthorized") }
+    let digest = gov_hash(token)
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(digest[0u64..16u64])]
+    let .Ok(rs) = try l.db.query_params("${KEY_QUERY} WHERE key_id=?1 AND revoked=0",params.view_of()) else { return .Err("ledger_unavailable") }
+    if rs.rows.is_empty() { return .Err("unauthorized") }
+    if !bloodkit.http.constant_time_eq(digest,bloodkit.sqlite.row_str(rs.rows[0u64],9u64)) { return .Err("unauthorized") }
+    .Ok(gov_key(rs.rows[0u64]))
+}
+
+priv const GOV_MIN_MS: i64 = 60_000i64
+priv const GOV_HOUR_MINS: i64 = 60i64
+priv const GOV_SAFE_MAX_SINCE: i64 = 9_000_000_000_000_000_000i64
+priv const GOV_SPEND_SQL_P2: str = "SELECT (SELECT COALESCE(SUM(cost_usd_micros),0) FROM usage_events WHERE key_id=?1 AND ts_ms>=?2 AND ts_ms<?3)+(SELECT COALESCE(SUM(cost),0) FROM key_spend WHERE key_id=?1 AND unit=0 AND bucket>=?4 AND bucket<?5)+(SELECT COALESCE(SUM(cost),0) FROM key_spend WHERE key_id=?1 AND unit=1 AND bucket>=?6)"
+priv const GOV_SPEND_EXPR_P3: str = "((SELECT COALESCE(SUM(cost_usd_micros),0) FROM usage_events WHERE key_id=?1 AND ts_ms>=?3 AND ts_ms<?4)+(SELECT COALESCE(SUM(cost),0) FROM key_spend WHERE key_id=?1 AND unit=0 AND bucket>=?5 AND bucket<?6)+(SELECT COALESCE(SUM(cost),0) FROM key_spend WHERE key_id=?1 AND unit=1 AND bucket>=?7))"
+
+priv fn gov_ceil_div(x: i64, d: i64) -> i64 {
+    let q = x / d
+    if x % d > 0i64 { q + 1i64 } else { q }
+}
+
+priv fn gov_spend_push_bounds(mut params: Vec<bsqlite.OwnedVal>, since: i64) {
+    let next_min = gov_ceil_div(since, GOV_MIN_MS)
+    let next_min_ms = next_min * GOV_MIN_MS
+    let next_hour = gov_ceil_div(next_min, GOV_HOUR_MINS)
+    let next_hour_min = next_hour * GOV_HOUR_MINS
+    params.push(bloodkit.sqlite.sql_int(since))
+    params.push(bloodkit.sqlite.sql_int(next_min_ms))
+    params.push(bloodkit.sqlite.sql_int(next_min))
+    params.push(bloodkit.sqlite.sql_int(next_hour_min))
+    params.push(bloodkit.sqlite.sql_int(next_hour))
+}
+
+priv fn gov_rollup_safe(id: str, since: i64) -> bool {
+    !id.is_empty() && since <= GOV_SAFE_MAX_SINCE && since >= -GOV_SAFE_MAX_SINCE
+}
+
+pub fn UsageLedger.window_spend_micros(mut l: UsageLedger, id: str, since: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !gov_rollup_safe(id, since) {
+        let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(id), bloodkit.sqlite.sql_int(since)]
+        let rs = l.db.query_params("SELECT COALESCE(SUM(cost_usd_micros),0) FROM usage_events WHERE key_id=?1 AND ts_ms>=?2", params.view_of())?
+        return bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64)
+    }
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(id)]
+    gov_spend_push_bounds(mut params, since)
+    let rs = l.db.query_params(GOV_SPEND_SQL_P2, params.view_of())?
+    bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64)
+}
+
+priv fn gov_permitted(models: str, model: str) -> bool {
+    if model.trim().is_empty() || model.contains(",") { return false }
+    models == "*" || ",${models},".contains(",${model},")
+}
+
+priv fn gov_limits_sql(free: bool, tpm_limit: i64, use_rollup: bool) -> str {
+    if free {
+        return "SELECT COUNT(*),0,COALESCE(SUM(cost),0),(SELECT COUNT(*) FROM usage_events WHERE key_id=?1 AND ts_ms>?2),0,0 FROM reservations WHERE key_id=?1"
+    }
+    let spend = if use_rollup { GOV_SPEND_EXPR_P3 } else { "(SELECT COALESCE(SUM(cost_usd_micros),0) FROM usage_events WHERE key_id=?1 AND ts_ms>=?3)" }
+    if tpm_limit == 0i64 {
+        "SELECT COUNT(*),0,COALESCE(SUM(cost),0),(SELECT COUNT(*) FROM usage_events WHERE key_id=?1 AND ts_ms>?2),0,${spend} FROM reservations WHERE key_id=?1"
+    } else {
+        "SELECT COUNT(*),COALESCE(SUM(tokens),0),COALESCE(SUM(cost),0),(SELECT COUNT(*) FROM usage_events WHERE key_id=?1 AND ts_ms>?2),(SELECT COALESCE(SUM(input_tokens+output_tokens),0) FROM usage_events WHERE key_id=?1 AND ts_ms>?2),${spend} FROM reservations WHERE key_id=?1"
+    }
+}
+
+priv fn gov_limits(mut l: UsageLedger, k: VirtualKey, h: Reservation) -> Result<bool,str> needs { std.sys.Fs } {
+    let p = k.policy
+    let since = gov_window(p.budget_window,h.ts_ms)
+    let free = p.tpm_limit == 0i64 && p.max_budget_micros == 0i64 && h.cost == 0i64
+    let use_rollup = !free && gov_rollup_safe(k.key_id, since)
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(k.key_id), bloodkit.sqlite.sql_int(h.ts_ms - 60000i64)]
+    if use_rollup {
+        gov_spend_push_bounds(mut params, since)
+    } else if !free {
+        params.push(bloodkit.sqlite.sql_int(since))
+    }
+    let sql = gov_limits_sql(free, p.tpm_limit, use_rollup)
+    let .Ok(rs) = try l.db.query_params(sql, params.view_of()) else { return .Err("ledger_unavailable") }
+    let row = rs.rows[0u64]
+    let inflight = bloodkit.sqlite.row_i64(row,0u64)
+    let costs = p.max_budget_micros - bloodkit.sqlite.row_i64(row,5u64)
+    if costs < h.cost || costs - h.cost < bloodkit.sqlite.row_i64(row,2u64) { return .Err("budget_exceeded") }
+    if inflight >= p.max_parallel { return .Err("rate_limit_exceeded") }
+    if p.rpm_limit > 0i64 && p.rpm_limit - inflight <= bloodkit.sqlite.row_i64(row,3u64) { return .Err("rate_limit_exceeded") }
+    if p.tpm_limit > 0i64 {
+        let remain = p.tpm_limit - bloodkit.sqlite.row_i64(row,4u64)
+        if remain < h.tokens || remain - h.tokens < bloodkit.sqlite.row_i64(row,1u64) { return .Err("rate_limit_exceeded") }
+    }
+    .Ok(true)
+}
+
+priv fn gov_hold(mut l: UsageLedger, token: str, model: str, h: Reservation) -> Result<Reservation,str> needs { std.sys.Fs } {
+    let k = gov_find(mut l, token)?
+    if !gov_permitted(k.policy.allowed_models, model) { return .Err("model_forbidden") }
+    let _ = gov_limits(mut l,k,h)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(h.request_id),bloodkit.sqlite.sql_text(k.key_id),bloodkit.sqlite.sql_int(h.ts_ms),
+        bloodkit.sqlite.sql_int(h.tokens),bloodkit.sqlite.sql_int(h.cost),
+    ]
+    let .Ok(_) = try l.db.exec_params("INSERT INTO reservations VALUES (?1,?2,?3,?4,?5)",params.view_of()) else { return .Err("ledger_unavailable") }
+    let value = h.clone()
+    value.key_id = k.key_id
+    .Ok(value)
+}
+
+pub fn UsageLedger.reserve(mut l: UsageLedger, token: str, model: str, tokens: i64, cost: i64, ts: i64) -> Result<Reservation,str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if tokens < 0i64 || cost < 0i64 || ts < 0i64 { return .Err("invalid_reservation") }
+    let h = Reservation { request_id: gov_id()?, key_id: "", ts_ms: ts, tokens: tokens, cost: cost }
+    let .Ok(_) = try bloodkit.sqlite.begin_immediate_retry(mut l.db, mut l.stats, bloodkit.sqlite.DEFAULT_BUSY_MAX_TRIES) else { return .Err("ledger_unavailable") }
+    let result = gov_hold(mut l,token,model,h)
+    if result is .Ok(_) {
+        if (try l.db.exec("COMMIT")) is .Ok(_) {
+            l.stats.transactions += 1u64
+            return result
+        }
+        let _ = try l.db.exec("ROLLBACK")
+        l.stats.rollbacks += 1u64
+        return .Err("ledger_unavailable")
+    }
+    let _ = try l.db.exec("ROLLBACK")
+    l.stats.rollbacks += 1u64
+    result
+}
+
+/// Replace a hold exactly once. Keep the reservation if metering fails.
+pub fn UsageLedger.settle(mut l: UsageLedger, h: Reservation, rec: UsageRecord) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(h.request_id),bloodkit.sqlite.sql_text(h.key_id)]
+    let row = rec.clone()
+    row.key_id = h.key_id.clone()
+    row.ts_ms = h.ts_ms
+    let values = usage_params(row)
+    let .Ok(_) = try bloodkit.sqlite.begin_immediate_retry(mut l.db, mut l.stats, bloodkit.sqlite.DEFAULT_BUSY_MAX_TRIES) else { return false }
+    let complete = try {
+        let removed = l.db.exec_params("DELETE FROM reservations WHERE request_id=?1 AND key_id=?2", params.view_of())?
+        if removed == 1i64 {
+            let _ = l.db.exec_params(INSERT_USAGE_SQL,values.view_of())?
+            let _ = l.db.exec("COMMIT")?
+            true
+        } else { false }
+    }
+    if complete is .Ok(true) {
+        l.stats.transactions += 1u64
+        l.stats.rows_affected += 1u64
+        return true
+    }
+    let _ = try l.db.exec("ROLLBACK")
+    l.stats.rollbacks += 1u64
+    false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UsageGroup {
+    pub name: str
+    pub calls: i64
+    pub tokens: i64
+    pub cost_micros: i64
+}
+
+priv fn gov_groups(mut l: UsageLedger, field: str) -> Vec<UsageGroup> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "SELECT ${field},COUNT(*),SUM(input_tokens+output_tokens),SUM(cost_usd_micros) FROM usage_events GROUP BY ${field} ORDER BY 1"
+    let rs = l.db.query(sql)?
+    let out: Vec<UsageGroup> = []
+    for row in rs.rows {
+        out.push(UsageGroup {
+            name: redact_text(bloodkit.sqlite.row_str(row,0u64)), calls: bloodkit.sqlite.row_i64(row,1u64),
+            tokens: bloodkit.sqlite.row_i64(row,2u64), cost_micros: bloodkit.sqlite.row_i64(row,3u64),
+        })
+    }
+    out
+}
+
+pub fn UsageLedger.usage_by_model(mut l: UsageLedger) -> Vec<UsageGroup> needs { std.sys.Fs } fails { bsqlite.Error } {
+    gov_groups(mut l,"model")?
+}
+
+pub fn UsageLedger.usage_by_user_tag(mut l: UsageLedger) -> Vec<UsageGroup> needs { std.sys.Fs } fails { bsqlite.Error } {
+    gov_groups(mut l,"user_tag")?
+}

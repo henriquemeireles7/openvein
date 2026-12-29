@@ -1,0 +1,140 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Ollama Local Chat API Wire Adapter (/api/chat)
+// ---------------------------------------------------------------------------
+
+priv fn write_ollama_tool_calls(mut w: std.json.Writer, calls: [openvein.core.ToolCall]) {
+    w.key("tool_calls")
+    w.begin_array()
+    for tc in calls {
+        w.begin_object()
+        w.key("function")
+        w.begin_object()
+        w.field_str("name", tc.name)
+        write_raw_object_field(mut w, "arguments", tc.arguments_json)
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_ollama_message(mut w: std.json.Writer, m: openvein.core.Message) {
+    w.begin_object()
+    w.field_str("role", openvein.core.role_name(m.role))
+    w.field_str("content", message_text(m))
+    write_ollama_images(mut w, m)
+    if m.role == .Assistant && !m.tool_calls.is_empty() {
+        write_ollama_tool_calls(mut w, m.tool_calls.view_of())
+    }
+    if m.role == .Tool && !m.name.is_empty() {
+        w.field_str("tool_name", m.name)
+    }
+    w.end_object()
+}
+
+priv fn write_ollama_format(mut w: std.json.Writer, fmt: openvein.core.ResponseFormat) {
+    match fmt {
+        .Text => ()
+        .JsonObject => w.field_str("format", "json")
+        .JsonSchema { name: _, schema_json, strict: _ } => write_raw_schema_field(mut w, "format", schema_json)
+    }
+}
+
+pub fn build_ollama_plan(
+    target: openvein.core.RouteTarget,
+    req: openvein.core.CompletionRequest,
+) -> ProviderHttpPlan {
+    let base = resolve_base_url(target)
+    let url = "${base}/api/chat"
+    let headers: Vec<bloodkit.http.HttpHeader> = [wire_header("Content-Type", "application/json")]
+    let model = resolve_model(target, req)
+
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_str("model", model)
+    w.key("messages")
+    w.begin_array()
+    for m in req.messages {
+        write_ollama_message(mut w, m)
+    }
+    w.end_array()
+    if !req.tools.is_empty() {
+        if req.tool_choice == .Auto {
+            write_openai_tools(mut w, req.tools.view_of())
+        } else {
+            let visible = ollama_visible_tools(req)
+            if !visible.is_empty() { write_openai_tools(mut w, visible.view_of()) }
+        }
+    }
+    let override = openvein.core.meta_value(req.metadata.view_of(), "keep_alive")
+    let duration = if override.is_empty() { target.keep_alive.clone() } else { override }
+    if !duration.is_empty() { w.field_str("keep_alive", duration) }
+    w.field_bool("stream", req.stream)
+    write_ollama_format(mut w, req.response_format)
+    if req.reasoning_effort != .None { w.field_bool("think", true) }
+    w.key("options")
+    w.begin_object()
+    w.field_f64("temperature", wire_safe_f64(req.temperature))
+    w.field_i64("num_predict", req.max_tokens.to_i64())
+    write_ollama_option_extras(mut w, req)
+    w.end_object()
+    w.end_object()
+
+    ProviderHttpPlan {
+        url: url,
+        headers: headers,
+        body_json: w.finish(),
+        is_local: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ollama Response Decoding
+// ---------------------------------------------------------------------------
+
+priv fn map_ollama_done_reason(raw: str, has_tools: bool) -> openvein.core.FinishReason {
+    match raw {
+        "length" => .Length
+        "stop" => if has_tools { .ToolCalls } else { .Stop }
+        _ => if has_tools { .ToolCalls } else { .Stop }
+    }
+}
+
+pub fn parse_ollama_response(
+    model: str,
+    status: u16,
+    body: str,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    if status < 200u16 || status >= 300u16 {
+        return .Err(wire_http_error(.Ollama, status, body))
+    }
+    let root = parse_json_object_root(.Ollama, status, body)?
+    let resp_model = cursor_str_or(root, "model", model)
+    let final_model = if resp_model.is_empty() { model.clone() } else { resp_model }
+
+    let .Some(msg) = cursor_field_opt(root, "message") else {
+        return .Err(wire_parse_error(.Ollama, status, "Ollama response missing message object"))
+    }
+    let content = cursor_str_or(msg, "content", "")
+    let reasoning = cursor_str_or(msg, "thinking", "")
+    let tool_calls = parse_openai_tool_calls(msg)
+    let done_raw = cursor_str_or(root, "done_reason", "stop")
+    let finish_reason = map_ollama_done_reason(done_raw, !tool_calls.is_empty())
+    let usage = openvein.core.Usage {
+        input_tokens: cursor_u64_or(root, "prompt_eval_count", 0u64),
+        output_tokens: cursor_u64_or(root, "eval_count", 0u64),
+        cached_tokens: 0u64,
+    }
+
+    .Ok(openvein.core.CompletionResponse {
+        provider: .Ollama,
+        model: final_model,
+        content: content,
+        reasoning: reasoning,
+        tool_calls: tool_calls,
+        finish_reason: finish_reason,
+        usage: usage,
+        raw_status: status,
+    })
+}

@@ -1,0 +1,626 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Non-Blocking std.sys.Poll Multiplexed Local HTTP/1.1 Batch Transport
+// Continuous prefix-affinity slot refill (or the wave-barrier baseline) with
+// per-node slot caps, leader gates, and the fail-closed node host policy.
+// ---------------------------------------------------------------------------
+
+const BATCH_DEFAULT_CONCURRENCY: u32 = 8u32
+const BATCH_MAX_CONCURRENCY: u32 = 16u32
+const BATCH_DEFAULT_TIMEOUT_MS: i64 = 15_000i64
+const BATCH_MAX_TIMEOUT_MS: i64 = 300_000i64
+const BATCH_DEFAULT_MAX_RESPONSE_BYTES: u64 = 4_194_304u64
+const BATCH_MAX_WAIT_NS: u64 = 5_000_000_000u64
+const BATCH_MAX_NODES: u64 = 16u64
+
+@derive(Copy, Eq)
+priv enum DrainOutcome {
+    Pending,
+    Eof,
+    Overflow,
+    IoError,
+}
+
+@derive(Copy, Eq)
+priv enum SlotState {
+    Free,
+    InFlight,
+}
+
+@derive(Copy, Eq)
+priv enum JobState {
+    Pending,
+    Running,
+    Done,
+}
+
+@derive(Eq, Show)
+pub struct LocalBatchHttpItem {
+    pub index: u64
+    pub ok: bool
+    pub status: u16 = 0u16
+    pub body: str = ""
+    pub elapsed_ms: u64 = 0u64
+    pub error: str = ""
+    pub dispatch_ms: u64 = 0u64
+    pub node: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub struct LocalBatchTransportOut {
+    pub items: Vec<LocalBatchHttpItem>
+    pub peak_in_flight: u32 = 0u32
+    pub wall_ms: u64 = 0u64
+}
+
+/// One schedulable request. `gate` names an earlier job that must finish first (prefix
+/// leader / warmup); `affinity` is the prefix hash used for same-prefix slot refill.
+@derive(Eq, Show)
+pub struct LocalBatchJob {
+    pub plan: ProviderHttpPlan
+    pub node: u32 = 0u32
+    pub gate: i64 = -1i64
+    pub affinity: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct LocalBatchSchedOpts {
+    pub max_concurrency: u32 = 8u32
+    pub timeout_ms: i64 = 15_000i64
+    pub max_response_bytes: u64 = 4_194_304u64
+    pub schedule: openvein.core.BatchSchedule = .Continuous
+    pub node_slots: Vec<u32> = []
+    pub policy: openvein.core.LocalBatchPolicy = openvein.core.LocalBatchPolicy {}
+}
+
+priv struct BatchActiveSlot {
+    state: SlotState = .Free
+    raw_fd: i32 = -1i32
+    plan_index: u64 = 0u64
+    node: u32 = 0u32
+    affinity: u64 = 0u64
+    has_affinity: bool = false
+    started_ns: u64 = 0u64
+    deadline_ns: u64 = 0u64
+    buf: std.bytes.Bytes
+}
+
+priv struct BatchPollState {
+    slots: Vec<BatchActiveSlot>
+    results: Vec<LocalBatchHttpItem>
+    job_state: Vec<JobState>
+    node_caps: Vec<u32>
+    node_inflight: Vec<u32>
+    scan_from: u64 = 0u64
+    eff_concurrency: u32 = 1u32
+    active_count: u32 = 0u32
+    peak_in_flight: u32 = 0u32
+    t0_ns: u64 = 0u64
+}
+
+priv fn clamp_batch_concurrency(max_concurrency: u32) -> u32 {
+    if max_concurrency == 0u32 { return BATCH_DEFAULT_CONCURRENCY }
+    if max_concurrency > BATCH_MAX_CONCURRENCY { return BATCH_MAX_CONCURRENCY }
+    max_concurrency
+}
+
+priv fn clamp_batch_timeout_ms(timeout_ms: i64) -> i64 {
+    if timeout_ms <= 0i64 { return BATCH_DEFAULT_TIMEOUT_MS }
+    if timeout_ms > BATCH_MAX_TIMEOUT_MS { return BATCH_MAX_TIMEOUT_MS }
+    timeout_ms
+}
+
+@inline
+priv fn batch_elapsed_ms(start_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now > start_ns { (now - start_ns) / 1_000_000u64 } else { 0u64 }
+}
+
+priv fn make_batch_err(index: u64, started_ns: u64, msg: str) -> LocalBatchHttpItem needs { std.sys.Clock } {
+    LocalBatchHttpItem {
+        index: index,
+        ok: false,
+        status: 0u16,
+        body: "",
+        elapsed_ms: batch_elapsed_ms(started_ns),
+        error: msg.clone(),
+    }
+}
+
+priv fn send_all_str(fd: std.os.Fd, wire: str) -> bool needs { std.sys.Net } {
+    let wire_bs: [u8] = wire
+    try {
+        std.sys.Net.send(fd, wire_bs)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn connect_and_send_slot(
+    parsed: bloodkit.http.ParsedClientUrl,
+    wire: str,
+    timeout_ms: i64,
+) -> Result<i32, str> needs { std.sys.Net } {
+    let eff_timeout_ms = clamp_batch_timeout_ms(timeout_ms)
+    let addr = std.sys.SocketAddr.V4 { ip: parsed.ip_v4, port: parsed.port }
+    let ts = std.os.Timespec {
+        sec: eff_timeout_ms / 1000i64,
+        nsec: (eff_timeout_ms % 1000i64) * 1_000_000i64,
+    }
+    let fd = match move try std.sys.Net.connect(addr, .Some(ts)) {
+        .Ok(c) => move c
+        .Err(_) => return .Err("local node TCP connect failed")
+    }
+    if !send_all_str(fd, wire) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("local node TCP send failed")
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("failed setting non-blocking mode on local node socket")
+    }
+    .Ok(std.os.into_raw(move fd))
+}
+
+priv fn parse_batch_http_item(
+    plan_index: u64,
+    started_ns: u64,
+    raw_wire: str,
+    cap: u64,
+) -> LocalBatchHttpItem needs { std.sys.Clock } {
+    let raw_bs: [u8] = raw_wire
+    let resp = match bloodkit.http.parse_client_response_bytes(raw_bs, cap) {
+        .Ok(r) => r
+        .Err(e) => return make_batch_err(plan_index, started_ns, e)
+    }
+    LocalBatchHttpItem {
+        index: plan_index,
+        ok: true,
+        status: resp.status,
+        body: resp.body,
+        elapsed_ms: batch_elapsed_ms(started_ns),
+        error: "",
+    }
+}
+
+priv fn build_node_caps(node_slots: [u32], eff_concurrency: u32) -> Vec<u32> {
+    if node_slots.len == 0u64 { return [eff_concurrency] }
+    let n = std.num.min(node_slots.len, BATCH_MAX_NODES)
+    let caps = Vec.with_capacity<u32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c = node_slots[i]
+        caps.push(if c == 0u32 { 1u32 } else { std.num.min(c, BATCH_MAX_CONCURRENCY) })
+        i += 1u64
+    }
+    caps
+}
+
+priv fn init_batch_state(jobs_len: u64, eff_concurrency: u32, move caps: Vec<u32>, t0: u64) -> BatchPollState {
+    let slots = Vec.with_capacity<BatchActiveSlot>(eff_concurrency.to_u64())
+    let s: u32 = 0u32
+    while s < eff_concurrency {
+        slots.push(BatchActiveSlot { buf: std.bytes.Bytes.new() })
+        s += 1u32
+    }
+    let results = Vec.with_capacity<LocalBatchHttpItem>(jobs_len)
+    let states = Vec.with_capacity<JobState>(jobs_len)
+    let i: u64 = 0u64
+    while i < jobs_len {
+        results.push(LocalBatchHttpItem { index: i, ok: false, error: "request not dispatched" })
+        states.push(JobState.Pending)
+        i += 1u64
+    }
+    let inflight = Vec.with_capacity<u32>(caps.len())
+    let k: u64 = 0u64
+    while k < caps.len() {
+        inflight.push(0u32)
+        k += 1u64
+    }
+    BatchPollState {
+        slots: move slots,
+        results: move results,
+        job_state: move states,
+        node_caps: move caps,
+        node_inflight: move inflight,
+        eff_concurrency: eff_concurrency,
+        t0_ns: t0,
+    }
+}
+
+/// Fails jobs with an unknown node or a gate that does not point at an earlier job, so the
+/// dependency graph is acyclic and the lowest pending job is always eligible when idle.
+priv fn reject_malformed_jobs(mut st: BatchPollState, jobs: [LocalBatchJob]) needs { std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < jobs.len {
+        let bad_gate = jobs[i].gate >= 0i64 && jobs[i].gate.to_u64() >= i
+        let bad_node = jobs[i].node.to_u64() >= st.node_caps.len()
+        if bad_gate || bad_node {
+            let msg = if bad_gate { "batch job gate must reference an earlier job" } else { "batch job references an unknown node" }
+            st.results[i] = make_batch_err(i, st.t0_ns, msg)
+            st.job_state[i] = .Done
+        }
+        i += 1u64
+    }
+}
+
+@inline
+priv fn job_is_eligible(st: BatchPollState, jobs: [LocalBatchJob], j: u64) -> bool {
+    if st.job_state[j] != .Pending { return false }
+    let g = jobs[j].gate
+    if g >= 0i64 && st.job_state[g.to_u64()] != .Done { return false }
+    let n = jobs[j].node.to_u64()
+    st.node_inflight[n] < st.node_caps[n]
+}
+
+@inline
+priv fn node_busy_ratio(st: BatchPollState, node: u32) -> u64 {
+    let n = node.to_u64()
+    (st.node_inflight[n].to_u64() * 1024u64) / std.num.max(st.node_caps[n].to_u64(), 1u64)
+}
+
+priv fn advance_scan_from(mut st: BatchPollState) {
+    while st.scan_from < st.job_state.len() && st.job_state[st.scan_from] != .Pending {
+        st.scan_from += 1u64
+    }
+}
+
+/// Picks the job for a freed slot: same-prefix affinity first, then the least busy node
+/// (fair across nodes, so no node starves), then input order.
+priv fn pick_next_job(
+    mut st: BatchPollState,
+    jobs: [LocalBatchJob],
+    pref_affinity: u64,
+    has_pref: bool,
+) -> Option<u64> {
+    advance_scan_from(mut st)
+    let best: Option<u64> = .None
+    let best_score: u64 = 0u64
+    let j = st.scan_from
+    while j < jobs.len {
+        if job_is_eligible(st, jobs, j) {
+            let miss = if has_pref && jobs[j].affinity == pref_affinity { 0u64 } else { 1u64 }
+            let score = miss * 4096u64 + node_busy_ratio(st, jobs[j].node)
+            if score == 0u64 { return .Some(j) }
+            if best is .None || score < best_score {
+                best = .Some(j)
+                best_score = score
+            }
+        }
+        j += 1u64
+    }
+    best
+}
+
+priv fn find_free_slot(slots: [BatchActiveSlot]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < slots.len {
+        if slots[i].state == .Free { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn activate_batch_slot(
+    mut st: BatchPollState,
+    slot_idx: u64,
+    job: LocalBatchJob,
+    job_idx: u64,
+    raw_fd: i32,
+    started_ns: u64,
+    deadline_ns: u64,
+) {
+    st.slots[slot_idx].state = .InFlight
+    st.slots[slot_idx].raw_fd = raw_fd
+    st.slots[slot_idx].plan_index = job_idx
+    st.slots[slot_idx].node = job.node
+    st.slots[slot_idx].affinity = job.affinity
+    st.slots[slot_idx].has_affinity = true
+    st.slots[slot_idx].started_ns = started_ns
+    st.slots[slot_idx].deadline_ns = deadline_ns
+    st.slots[slot_idx].buf = std.bytes.Bytes.with_capacity(4096u64)
+    st.job_state[job_idx] = .Running
+    st.node_inflight[job.node.to_u64()] += 1u32
+    st.active_count += 1u32
+    if st.active_count > st.peak_in_flight {
+        st.peak_in_flight = st.active_count
+    }
+}
+
+priv fn fail_job_now(mut st: BatchPollState, job_idx: u64, started_ns: u64, msg: str) needs { std.sys.Clock } {
+    st.results[job_idx] = make_batch_err(job_idx, started_ns, msg)
+    st.job_state[job_idx] = .Done
+}
+
+priv fn open_job_in_slot(
+    mut poller: std.sys.Poller,
+    mut st: BatchPollState,
+    slot_idx: u64,
+    job_idx: u64,
+    job: LocalBatchJob,
+    opts: LocalBatchSchedOpts,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let started_ns = std.sys.Clock.now()
+    let eff_timeout_ms = clamp_batch_timeout_ms(opts.timeout_ms)
+    let parsed = match validate_local_node_url(job.plan.url, opts.policy) {
+        .Ok(p) => p
+        .Err(e) => return fail_job_now(mut st, job_idx, started_ns, e)
+    }
+    let wire = match build_local_post_wire(parsed, job.plan.headers.view_of(), job.plan.body_json) {
+        .Ok(w) => w
+        .Err(e) => return fail_job_now(mut st, job_idx, started_ns, e)
+    }
+    let raw_fd = match connect_and_send_slot(parsed, wire, eff_timeout_ms) {
+        .Ok(fd) => fd
+        .Err(e) => return fail_job_now(mut st, job_idx, started_ns, e)
+    }
+    let tok = std.sys.Token { raw: slot_idx + 1u64 }
+    let reg_ok = try {
+        std.sys.Poll.register(mut poller, raw_fd, tok, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !reg_ok {
+        std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+        return fail_job_now(mut st, job_idx, started_ns, "failed registering local node socket with poller")
+    }
+    let deadline_ns = started_ns + eff_timeout_ms.to_u64() * 1_000_000u64
+    activate_batch_slot(mut st, slot_idx, job, job_idx, raw_fd, started_ns, deadline_ns)
+}
+
+priv fn refill_batch_slots(
+    mut poller: std.sys.Poller,
+    mut st: BatchPollState,
+    jobs: [LocalBatchJob],
+    opts: LocalBatchSchedOpts,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if opts.schedule == .Wave && st.active_count > 0u32 { return }
+    while st.active_count < st.eff_concurrency {
+        let .Some(slot_idx) = find_free_slot(st.slots.view_of()) else { break }
+        let pref = st.slots[slot_idx].affinity
+        let has_pref = st.slots[slot_idx].has_affinity
+        let .Some(job_idx) = pick_next_job(mut st, jobs, pref, has_pref) else { break }
+        open_job_in_slot(mut poller, mut st, slot_idx, job_idx, jobs[job_idx], opts)
+    }
+}
+
+priv fn close_batch_slot(
+    mut poller: std.sys.Poller,
+    mut st: BatchPollState,
+    slot_idx: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let raw = st.slots[slot_idx].raw_fd
+    if st.slots[slot_idx].state == .InFlight {
+        let n = st.slots[slot_idx].node.to_u64()
+        if n < st.node_inflight.len() && st.node_inflight[n] > 0u32 { st.node_inflight[n] -= 1u32 }
+        if st.active_count > 0u32 { st.active_count -= 1u32 }
+    }
+    st.slots[slot_idx].state = .Free
+    st.slots[slot_idx].raw_fd = -1i32
+    st.slots[slot_idx].buf = std.bytes.Bytes.new()
+    if raw >= 0i32 {
+        try { std.sys.Poll.deregister(mut poller, raw)? } catch { std.sys.IoError { .. } => () }
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+    }
+}
+
+/// Closes the slot and records `item` for its job with the dispatch offset and node.
+priv fn complete_slot(
+    mut poller: std.sys.Poller,
+    mut st: BatchPollState,
+    slot_idx: u64,
+    move item: LocalBatchHttpItem,
+) needs { std.sys.Net, std.sys.Poll } {
+    let job_idx = st.slots[slot_idx].plan_index
+    let started_ns = st.slots[slot_idx].started_ns
+    let node = st.slots[slot_idx].node
+    close_batch_slot(mut poller, mut st, slot_idx)
+    let out = move item
+    out.dispatch_ms = if started_ns > st.t0_ns { (started_ns - st.t0_ns) / 1_000_000u64 } else { 0u64 }
+    out.node = node
+    st.results[job_idx] = move out
+    st.job_state[job_idx] = .Done
+}
+
+priv fn drain_slot_fd(
+    raw_fd: i32,
+    mut buf: std.bytes.Bytes,
+    cap: u64,
+) -> DrainOutcome needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw_fd)
+    let outcome = DrainOutcome.Pending
+    loop {
+        if buf.len() > cap { outcome = .Overflow; break }
+        let want = if buf.len() < cap { std.num.min(32_768u64, cap - buf.len()) } else { 1u64 }
+        let got: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut buf, want)?)
+        } catch { e => .Err(e) }
+        match got {
+            .Ok(n) => {
+                if n == 0u64 { outcome = .Eof; break }
+                if buf.len() > cap { outcome = .Overflow; break }
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                outcome = if kind is .WouldBlock { .Pending } else { .IoError }
+                break
+            }
+        }
+    }
+    let _kept = std.os.into_raw(move fd)
+    outcome
+}
+
+priv fn handle_poll_event(
+    mut poller: std.sys.Poller,
+    mut st: BatchPollState,
+    ev: std.sys.PollEvent,
+    cap: u64,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if ev.token.raw == 0u64 { return }
+    let slot_idx = ev.token.raw - 1u64
+    if slot_idx >= st.slots.len() || st.slots[slot_idx].state != .InFlight { return }
+    let raw = st.slots[slot_idx].raw_fd
+    let job_idx = st.slots[slot_idx].plan_index
+    let started_ns = st.slots[slot_idx].started_ns
+    match drain_slot_fd(raw, mut st.slots[slot_idx].buf, cap) {
+        .Eof => {
+            let raw_buf = std.mem.replace(mut st.slots[slot_idx].buf, std.bytes.Bytes.new())
+            let raw_wire = std.bytes.Bytes.into_str_lossy(move raw_buf)
+            complete_slot(mut poller, mut st, slot_idx, parse_batch_http_item(job_idx, started_ns, raw_wire, cap))
+        }
+        .Overflow => complete_slot(mut poller, mut st, slot_idx, make_batch_err(job_idx, started_ns, "local HTTP response exceeded max_response_bytes"))
+        .IoError => complete_slot(mut poller, mut st, slot_idx, make_batch_err(job_idx, started_ns, "local node TCP recv failed"))
+        .Pending => {
+            if ev.error {
+                complete_slot(mut poller, mut st, slot_idx, make_batch_err(job_idx, started_ns, "local node TCP recv failed"))
+            }
+        }
+    }
+}
+
+priv fn expire_timed_out_slots(
+    mut poller: std.sys.Poller,
+    mut st: BatchPollState,
+    now_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let any_expired = false
+    let i: u64 = 0u64
+    while i < st.slots.len() {
+        if st.slots[i].state == .InFlight && now_ns >= st.slots[i].deadline_ns {
+            let job_idx = st.slots[i].plan_index
+            let started_ns = st.slots[i].started_ns
+            complete_slot(mut poller, mut st, i, make_batch_err(job_idx, started_ns, "local HTTP batch request timed out"))
+            any_expired = true
+        }
+        i += 1u64
+    }
+    any_expired
+}
+
+priv fn shortest_wait_ns(slots: [BatchActiveSlot], now_ns: u64) -> u64 {
+    let min_rem = BATCH_MAX_WAIT_NS
+    let found = false
+    for s in slots {
+        if s.state != .InFlight { continue }
+        let rem = if s.deadline_ns > now_ns { s.deadline_ns - now_ns } else { 1_000_000u64 }
+        if !found || rem < min_rem {
+            min_rem = rem
+            found = true
+        }
+    }
+    std.num.min(min_rem, BATCH_MAX_WAIT_NS)
+}
+
+priv fn cleanup_active_slots(
+    mut poller: std.sys.Poller,
+    mut st: BatchPollState,
+) needs { std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0u64
+    while i < st.slots.len() {
+        if st.slots[i].state == .InFlight || st.slots[i].raw_fd >= 0i32 {
+            close_batch_slot(mut poller, mut st, i)
+        }
+        i += 1u64
+    }
+}
+
+priv fn fail_all_plans(plans_len: u64, started_ns: u64, msg: str) -> Vec<LocalBatchHttpItem> needs { std.sys.Clock } {
+    let items = Vec.with_capacity<LocalBatchHttpItem>(plans_len)
+    let i: u64 = 0u64
+    while i < plans_len {
+        items.push(make_batch_err(i, started_ns, msg))
+        i += 1u64
+    }
+    items
+}
+
+priv fn poll_once(
+    mut poller: std.sys.Poller,
+    mut st: BatchPollState,
+    mut evs: Vec<std.sys.PollEvent>,
+    cap: u64,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let now_ns = std.sys.Clock.now()
+    if expire_timed_out_slots(mut poller, mut st, now_ns) { return }
+    let wait_ns = shortest_wait_ns(st.slots.view_of(), now_ns)
+    let _n = try { std.sys.Poll.wait(mut poller, mut evs, .Some(wait_ns))? } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    for ev in evs.view_of() {
+        handle_poll_event(mut poller, mut st, ev, cap)
+    }
+    let _exp = expire_timed_out_slots(mut poller, mut st, std.sys.Clock.now())
+}
+
+priv fn run_batch_poll_loop(
+    jobs: [LocalBatchJob],
+    opts: LocalBatchSchedOpts,
+    eff_concurrency: u32,
+    cap: u64,
+    t0: u64,
+) -> LocalBatchTransportOut needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => {
+            return LocalBatchTransportOut {
+                items: fail_all_plans(jobs.len, t0, "failed opening OS poller"),
+                peak_in_flight: 0u32,
+                wall_ms: batch_elapsed_ms(t0),
+            }
+        }
+    }
+    defer { try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () } }
+
+    let st = init_batch_state(jobs.len, eff_concurrency, build_node_caps(opts.node_slots.view_of(), eff_concurrency), t0)
+    reject_malformed_jobs(mut st, jobs)
+    let evs = Vec.with_capacity<std.sys.PollEvent>(32u64)
+    loop {
+        refill_batch_slots(mut poller, mut st, jobs, opts)
+        if st.active_count == 0u32 { break }
+        poll_once(mut poller, mut st, mut evs, cap)
+    }
+    cleanup_active_slots(mut poller, mut st)
+    LocalBatchTransportOut {
+        items: move st.results,
+        peak_in_flight: st.peak_in_flight,
+        wall_ms: batch_elapsed_ms(t0),
+    }
+}
+
+/// Dispatches scheduled jobs over one non-blocking `std.sys.Poll` loop. `Continuous` refills
+/// each freed slot at once (same-prefix affinity, then least-busy node); `Wave` waits for the
+/// whole wave to drain first. Results keep input order; every URL passes the node policy
+/// before any socket opens.
+pub fn http_post_local_batch_jobs(
+    jobs: [LocalBatchJob],
+    opts: LocalBatchSchedOpts,
+) -> LocalBatchTransportOut needs { std.sys.Net, std.sys.Clock } {
+    if jobs.len == 0u64 {
+        return LocalBatchTransportOut { items: [], peak_in_flight: 0u32, wall_ms: 0u64 }
+    }
+    let t0 = std.sys.Clock.now()
+    let eff_concurrency = clamp_batch_concurrency(opts.max_concurrency)
+    let cap = if opts.max_response_bytes == 0u64 { BATCH_DEFAULT_MAX_RESPONSE_BYTES } else { opts.max_response_bytes }
+    provide { std.sys.Poll.Live } {
+        run_batch_poll_loop(jobs, opts, eff_concurrency, cap, t0)
+    }
+}
+
+/// Dispatches a batch of loopback HTTP/1.1 POST plans concurrently over a single
+/// non-blocking `std.sys.Poll` event loop while preserving exact input order.
+pub fn http_post_local_batch(
+    plans: [ProviderHttpPlan],
+    max_concurrency: u32,
+    timeout_ms: i64,
+    max_response_bytes: u64,
+) -> LocalBatchTransportOut needs { std.sys.Net, std.sys.Clock } {
+    let jobs = Vec.with_capacity<LocalBatchJob>(plans.len)
+    for p in plans { jobs.push(LocalBatchJob { plan: p.clone() }) }
+    http_post_local_batch_jobs(jobs.view_of(), LocalBatchSchedOpts {
+        max_concurrency: max_concurrency,
+        timeout_ms: timeout_ms,
+        max_response_bytes: max_response_bytes,
+    })
+}

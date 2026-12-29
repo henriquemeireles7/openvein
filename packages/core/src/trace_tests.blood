@@ -1,0 +1,23 @@
+namespace openvein.core
+
+test "trace: stable span ids distinguish parents and sibling positions" {
+    let a = trace_context("trace", "p", 1u64)
+    assert a == trace_context("trace", "p", 1u64)
+    assert a.span_id != trace_context("trace", "p", 2u64).span_id
+    assert a.span_id != trace_context("trace", "q", 1u64).span_id
+}
+
+test "prompts: bounded one-pass substitution preserves braces and never guesses names" {
+    let .Ok(t) = PromptTemplate.new("welcome", "prod", "Hello {{ name }}: {{body}}") else { assert false; return }
+    let vars: Vec<MetaEntry> = [
+        MetaEntry { key: "name", value: "reader" }, MetaEntry { key: "body", value: "{{name}}" },
+    ]
+    assert t.render(vars.view_of()) == .Ok("Hello reader: {{name}}")
+    assert t.render(vars[0u64..1u64]) is .Err(_)
+    vars.push(MetaEntry { key: "name", value: "duplicate" })
+    assert t.render(vars.view_of()) is .Err(_)
+    assert PromptTemplate.new("../bad", "prod", "text") is .Err(_)
+    assert PromptTemplate.new("ok", "other", "text") is .Err(_)
+    let .Ok(truncated) = PromptTemplate.new("bad", "prod", "{{name") else { assert false; return }
+    assert truncated.render(vars[0u64..1u64]) is .Err(_)
+}

@@ -1,0 +1,87 @@
+namespace openvein.router
+
+priv const INSERT_TRACE: str = "INSERT INTO trace_spans (trace_id, span_id, parent_id, name, started_us, duration_us, cost, ok, payload) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)"
+
+priv fn trace_sql_values(span: openvein.core.TraceSpan) -> Vec<bsqlite.OwnedVal> {
+    [
+        bloodkit.sqlite.sql_text(span.context.trace_id),
+        bloodkit.sqlite.sql_text(span.context.span_id),
+        bloodkit.sqlite.sql_text(span.context.parent_span_id),
+        bloodkit.sqlite.sql_text(span.name),
+        bloodkit.sqlite.sql_int(span.started_us.to_i64()),
+        bloodkit.sqlite.sql_int(span.duration_us.to_i64()),
+        bloodkit.sqlite.sql_int(std.num.min(span.cost_usd_micros, std.i64.MAX.to_u64()).to_i64()),
+        bloodkit.sqlite.sql_bool(span.ok),
+        bloodkit.sqlite.sql_text(span.payload),
+    ]
+}
+
+pub fn UsageLedger.record_spans(mut ledger: UsageLedger, spans: [openvein.core.TraceSpan]) -> u64
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
+{
+    let rows = Vec.with_capacity<Vec<bsqlite.OwnedVal>>(spans.len)
+    for span in spans { rows.push(trace_sql_values(span)) }
+    bloodkit.sqlite.batch_insert_in_tx(mut ledger.db, INSERT_TRACE, rows.view_of(), mut ledger.stats)?
+}
+
+priv fn row_to_span(row: bsqlite.OutRow) -> openvein.core.TraceSpan {
+    openvein.core.TraceSpan {
+        context: openvein.core.TraceContext {
+            trace_id: bloodkit.sqlite.row_str(row, 0u64),
+            span_id: bloodkit.sqlite.row_str(row, 1u64),
+            parent_span_id: bloodkit.sqlite.row_str(row, 2u64),
+        },
+        name: bloodkit.sqlite.row_str(row, 3u64),
+        started_us: nonneg_u64(bloodkit.sqlite.row_i64(row, 4u64)),
+        duration_us: nonneg_u64(bloodkit.sqlite.row_i64(row, 5u64)),
+        cost_usd_micros: nonneg_u64(bloodkit.sqlite.row_i64(row, 6u64)),
+        ok: bloodkit.sqlite.row_bool(row, 7u64),
+        payload: bloodkit.sqlite.row_str(row, 8u64),
+    }
+}
+
+/// Empty trace id lists recent roots. A specific trace returns spans in creation order.
+pub fn UsageLedger.read_traces(mut ledger: UsageLedger, id: str) -> Vec<openvein.core.TraceSpan>
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(id)]
+    let rows = if id.is_empty() {
+        ledger.db.query("SELECT trace_id, span_id, parent_id, name, started_us, duration_us, cost, ok, payload FROM trace_spans WHERE parent_id='' ORDER BY started_us DESC LIMIT 100")?
+    } else {
+        ledger.db.query_params("SELECT trace_id, span_id, parent_id, name, started_us, duration_us, cost, ok, payload FROM trace_spans WHERE trace_id=?1 ORDER BY rowid LIMIT 4096", params.view_of())?
+    }
+    let out = Vec.with_capacity<openvein.core.TraceSpan>(rows.rows.len())
+    for row in rows.rows { out.push(row_to_span(row)) }
+    out
+}
+
+/// Flush a completed trace collection to an existing or fresh local ledger.
+pub fn save_traces(path: str, spans: [openvein.core.TraceSpan]) -> Result<u64, str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let ledger = match move try UsageLedger.open(path) {
+        .Ok(db) => move db
+        .Err(_) => return .Err("cannot open trace ledger")
+    }
+    defer UsageLedger.close(move ledger)
+    match try UsageLedger.record_spans(mut ledger, spans) {
+        .Ok(n) => .Ok(n)
+        .Err(_) => .Err("cannot record trace spans")
+    }
+}
+
+pub fn load_traces(path: str, id: str) -> Result<Vec<openvein.core.TraceSpan>, str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .Err("trace database does not exist") }
+    let ledger = match move try UsageLedger.open(path) {
+        .Ok(db) => move db
+        .Err(_) => return .Err("cannot open trace ledger")
+    }
+    defer UsageLedger.close(move ledger)
+    match try UsageLedger.read_traces(mut ledger, id) {
+        .Ok(spans) => .Ok(move spans)
+        .Err(_) => .Err("cannot read trace spans")
+    }
+}

@@ -1,0 +1,66 @@
+namespace openvein.cli
+
+priv struct SessionOpts {
+    path: str = ""
+    resumed: u64 = 0u64
+    forked: u64 = 0u64
+}
+
+priv fn parse_session_flag(mut session: SessionOpts, flag: str, value: str) -> Result<(), str> {
+    if flag == "--session" {
+        if value.trim().is_empty() || !session.path.is_empty() { return .Err("expected one session path") }
+        session.path = value.clone()
+        return .Ok(())
+    }
+    if session.resumed > 0u64 || session.forked > 0u64 { return .Err("choose --resume or --fork once") }
+    let id = parse_u64_range(value, flag, 1u64, openvein.pi.SESSION_MAX_NODES)?
+    if flag == "--fork" { session.forked = id } else { session.resumed = id }
+    .Ok(())
+}
+
+priv fn prepare_session(opts: SessionOpts, mut cfg: openvein.pi.PiAgentConfig)
+    -> Result<Option<openvein.pi.SessionTree>, str> needs { std.sys.Fs, std.sys.Clock }
+{
+    if opts.path.is_empty() {
+        if opts.resumed > 0u64 || opts.forked > 0u64 { return .Err("--resume and --fork require --session") }
+        return .Ok(.None)
+    }
+    let tree = openvein.pi.open_session(opts.path)?
+    if opts.resumed > 0u64 { tree.leaf_id = opts.resumed }
+    if opts.forked > 0u64 { let _ = openvein.pi.fork_session(mut tree, opts.forked, "fork")? }
+    cfg.history = openvein.pi.reconstruct_messages(tree, tree.leaf_id)?
+    .Ok(.Some(tree))
+}
+
+priv fn save_session(mut tree: openvein.pi.SessionTree, prompt: str, result: openvein.pi.PiAgentResult)
+    -> Result<(), str> needs { std.sys.Fs, std.sys.Clock }
+{
+    let _ = openvein.pi.append_session(mut tree, "user", prompt, openvein.core.Usage {}, "")?
+    let _ = openvein.pi.append_session(mut tree, "assistant", result.final_text, result.total_usage, openvein.pi.stop_reason_name(result.stop_reason))?
+    .Ok(())
+}
+
+priv fn cmd_session(args: [str]) -> (i32, str) needs { std.sys.Fs } {
+    if args.len != 2u64 || args[0u64] != "tree" {
+        return cli_err(2i32, "invalid_args", "expected session tree <path>")
+    }
+    let tree = match openvein.pi.open_session(args[1u64]) {
+        .Ok(t) => t
+        .Err(reason) => return cli_err(1i32, "session", reason)
+    }
+    let out = std.bytes.Bytes.with_capacity(tree.nodes.len() * 32u64)
+    for n in tree.nodes {
+        out.push_u64(n.node_id)
+        out.push_str(" <- ")
+        out.push_u64(n.parent_id)
+        out.push_byte(' ')
+        out.push_str(n.kind)
+        out.push_byte(' ')
+        if !n.label.is_empty() { out.push_str(openvein.router.strip_control_bytes(n.label)) }
+        out.push_byte('\n')
+    }
+    let branches = openvein.pi.list_branches(tree)
+    out.push_str("branches")
+    for id in branches { out.push_str(" ${id}") }
+    (0i32, std.bytes.Bytes.into_str_lossy(move out))
+}

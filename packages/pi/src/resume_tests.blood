@@ -1,0 +1,77 @@
+namespace openvein.pi
+
+priv fn appr_first(_t: openvein.core.RouteTarget, _req: openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    .Ok(openvein.core.CompletionResponse {
+        provider: .Mock, model: "mock-main", finish_reason: .ToolCalls,
+        usage: openvein.core.Usage { input_tokens: 7u64 },
+        tool_calls: [openvein.core.ToolCall { id: "one", name: "send_invoice", arguments_json: "{}" }],
+    })
+}
+
+priv fn appr_final(_t: openvein.core.RouteTarget, req: openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    let last = req.messages[req.messages.len() - 1u64]
+    .Ok(openvein.core.CompletionResponse {
+        provider: .Mock, model: "mock-main",
+        usage: openvein.core.Usage { input_tokens: 5u64 },
+        content: if last.content.contains("denied") { "cancelled" } else { "sent" },
+    })
+}
+
+test "approvals pause before effects, reject mismatched IDs, allow one use or denial" {
+    provide { std.sys.Host } {
+        let cfg = appr_cfg()
+        let router = hk_sub_router()
+        let count = 0u32
+        let paused = run_agent_with_mock(mut router, cfg, "test", |_call| {
+            count += 1u32
+            .Ok("sent")
+        }, appr_first)
+        assert count == 0u32 && paused.stop_reason == .NeedsApproval
+        assert paused.pending_approvals.len() == 1u64 && paused.tool_calls_executed == 0u32
+        let wrong = openvein.core.ToolApprovalDecision { tool_call_id: "other", approved: true }
+        let bad = resume_agent_with_mock(mut router, cfg, mut paused, [wrong], default_noop_host_tool, appr_final)
+        assert bad.stop_reason == .ProviderError && paused.pending_approvals.len() == 1u64
+        let approve = openvein.core.ToolApprovalDecision { tool_call_id: "one", approved: true }
+        let ok = resume_agent_with_mock(mut router, cfg, mut paused, [approve.clone()], |_call| {
+            count += 1u32
+            .Ok("sent")
+        }, appr_final)
+        assert ok.final_text == "sent" && count == 1u32 && ok.total_usage.input_tokens == 12u64
+        assert resume_agent_with_mock(mut router, cfg, mut paused, [approve], default_noop_host_tool, appr_final).stop_reason == .ProviderError
+        let another = run_agent_with_mock(mut router, cfg, "test", default_noop_host_tool, appr_first)
+        let deny = openvein.core.ToolApprovalDecision { tool_call_id: "one", approved: false, reason: "declined" }
+        let denied = resume_agent_with_mock(mut router, cfg, mut another, [deny], |_call| {
+            count += 1u32
+            .Ok("sent")
+        }, appr_final)
+        assert denied.final_text == "cancelled" && denied.tool_calls_rejected == 1u32
+        assert denied.tool_calls_executed == 0u32 && count == 1u32 && denied.stop_reason == .Completed
+    }
+}
+
+
+test "approval requests hold earlier reads, and malformed duplicate decisions keep the pause" {
+    provide { std.sys.Host } {
+        let cfg = appr_cfg()
+        let router = hk_sub_router()
+        let count = 0u32
+        let paused = run_agent_with_mock(mut router, cfg, "test", |_call| {
+            count += 1u32
+            .Ok("sent")
+        }, |_t, _req| {
+            .Ok(openvein.core.CompletionResponse {
+                provider: .Mock, model: "mock-main", finish_reason: .ToolCalls,
+                tool_calls: [
+                    openvein.core.ToolCall { id: "first", name: "read", arguments_json: "{\"path\":\"missing\"}" },
+                    openvein.core.ToolCall { id: "one", name: "send_invoice", arguments_json: "{}" },
+                    openvein.core.ToolCall { id: "two", name: "send_invoice", arguments_json: "{}" },
+                ],
+            })
+        })
+        assert paused.stop_reason == .NeedsApproval && paused.tool_calls_executed == 0u32
+        assert paused.pending_approvals.len() == 2u64 && count == 0u32
+        let d = openvein.core.ToolApprovalDecision { tool_call_id: "one", approved: true }
+        let bad = resume_agent_with_mock(mut router, cfg, mut paused, [d.clone(), d], default_noop_host_tool, appr_final)
+        assert bad.stop_reason == .ProviderError && paused.pending_approvals.len() == 2u64
+    }
+}

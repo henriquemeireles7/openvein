@@ -1,0 +1,159 @@
+namespace openvein.pi
+
+// ---------------------------------------------------------------------------
+// Core Types & Explicit State Enums for openvein.pi Agent Harness
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_MAX_STEPS: u32 = 16u32
+pub const HARD_MAX_STEPS: u32 = 64u32
+pub const DEFAULT_MAX_TOTAL_TOKENS: u64 = 64_000u64
+pub const DEFAULT_MAX_COST_USD_MICROS: u64 = 1_000_000u64
+pub const DEFAULT_MAX_CONTEXT_TOKENS: u64 = 16_000u64
+pub const DEFAULT_KEEP_RECENT_MESSAGES: u64 = 6u64
+pub const DEFAULT_MAX_TOOL_CALLS_PER_STEP: u32 = 8u32
+pub const DEFAULT_MAX_TOOL_OUTPUT_BYTES: u64 = 16_384u64
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 65_536u64
+pub const DEFAULT_MAX_TOOL_ARGS_BYTES: u64 = 32_768u64
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum ToolAccessMode {
+    Disabled,
+    ReadOnly,
+    ReadWrite,
+    FullWithExec,
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum AgentStopReason {
+    Completed,
+    MaxStepsReached,
+    TokenBudgetExceeded,
+    CostBudgetExceeded,
+    ProviderError,
+    InvalidToolLoop,
+    NeedsApproval,
+    Cancelled,
+}
+
+/// Progress events from `run_agent_stream`. Returning `false` from the
+/// `on_event` callback cancels the run cooperatively (`AgentStopReason.Cancelled`);
+/// the return value is ignored for the terminal `Completed` and `Cancelled` events.
+@derive(Eq, Show)
+pub enum AgentEvent {
+    StepStart { step: u32 },
+    TextDelta { text: str },
+    ReasoningDelta { text: str },
+    ToolCallStart { id: str, name: str },
+    ToolCallEnd { id: str, name: str, ok: bool },
+    Compacted { messages: u64 },
+    StepFinish { step: u32, tool_calls: u64, usage: openvein.core.Usage },
+    Completed { stop_reason: AgentStopReason, final_text: str },
+    Cancelled { step: u32 },
+}
+
+@derive(Eq, Show)
+pub struct ToolExecResult {
+    pub tool_call_id: str
+    pub tool_name: str
+    pub ok: bool
+    pub output: str
+    pub truncated: bool = false
+    pub blocked_reason: str = ""
+}
+
+@derive(Eq, Show)
+pub struct CompactionResult {
+    pub messages: Vec<openvein.core.Message>
+    pub compacted: bool = false
+    pub dropped_messages: u64 = 0u64
+    pub tokens_before: u64 = 0u64
+    pub tokens_after: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct PiAgentConfig {
+    pub workspace_root: str
+    pub model: str = "auto"
+    pub system_prompt: str = ""
+    pub session_id: str = ""
+    pub user_tag: str = ""
+    pub temperature: f64 = 0.2
+    pub response_format: openvein.core.ResponseFormat = .Text
+    pub max_response_tokens: u32 = 1024u32
+    pub max_steps: u32 = DEFAULT_MAX_STEPS
+    pub max_total_tokens: u64 = DEFAULT_MAX_TOTAL_TOKENS
+    pub max_cost_usd_micros: u64 = DEFAULT_MAX_COST_USD_MICROS
+    pub max_context_tokens: u64 = DEFAULT_MAX_CONTEXT_TOKENS
+    pub keep_recent_messages: u64 = DEFAULT_KEEP_RECENT_MESSAGES
+    pub max_tool_calls_per_step: u32 = DEFAULT_MAX_TOOL_CALLS_PER_STEP
+    pub max_tool_output_bytes: u64 = DEFAULT_MAX_TOOL_OUTPUT_BYTES
+    pub max_file_bytes: u64 = DEFAULT_MAX_FILE_BYTES
+    pub max_tool_args_bytes: u64 = DEFAULT_MAX_TOOL_ARGS_BYTES
+    pub tool_access: ToolAccessMode = .ReadWrite
+    pub exec_policy: bloodkit.proc.ProcPolicy = bloodkit.proc.ProcPolicy {}
+    pub enforce_money_gate: bool = false
+    pub metadata: Vec<openvein.core.MetaEntry> = []
+    pub custom_tools: Vec<openvein.core.ToolDef> = []
+    pub permission_rules: Vec<ToolPermissionRule> = []
+    pub workspace_context: str = ""
+    pub checkpoint_db_path: str = ""
+    pub history: Vec<openvein.core.Message> = []
+    pub steering: SteeringInbox = SteeringInbox {}
+}
+
+@derive(Eq, Show)
+pub struct PiAgentResult {
+    pub pending_approvals: Vec<openvein.core.ToolCall> = []
+    pub steering_cursor: u64 = 0u64
+    pub stop_reason: AgentStopReason
+    pub final_text: str = ""
+    pub steps: u32 = 0u32
+    pub tool_calls_executed: u32 = 0u32
+    pub tool_calls_rejected: u32 = 0u32
+    pub compactions: u32 = 0u32
+    pub total_usage: openvein.core.Usage = openvein.core.Usage {}
+    pub messages: Vec<openvein.core.Message> = []
+    pub error: Option<openvein.core.RouterError> = .None
+}
+
+pub fn stop_reason_name(r: AgentStopReason) -> str {
+    match r {
+        .Completed => "completed"
+        .MaxStepsReached => "max_steps_reached"
+        .TokenBudgetExceeded => "token_budget_exceeded"
+        .CostBudgetExceeded => "cost_budget_exceeded"
+        .ProviderError => "provider_error"
+        .NeedsApproval => "needs_approval"
+        .InvalidToolLoop => "invalid_tool_loop"
+        .Cancelled => "cancelled"
+    }
+}
+
+pub fn tool_access_allows_read(m: ToolAccessMode) -> bool {
+    match m {
+        .Disabled => false
+        .ReadOnly | .ReadWrite | .FullWithExec => true
+    }
+}
+
+pub fn tool_access_allows_write(m: ToolAccessMode) -> bool {
+    match m {
+        .ReadWrite | .FullWithExec => true
+        .Disabled | .ReadOnly => false
+    }
+}
+
+pub fn tool_access_allows_exec(m: ToolAccessMode) -> bool {
+    m == .FullWithExec
+}
+
+/// Clamps `max_steps` to `[1, HARD_MAX_STEPS]`.
+pub fn effective_max_steps(cfg: PiAgentConfig) -> u32 {
+    if cfg.max_steps == 0u32 {
+        1u32
+    } else if cfg.max_steps > HARD_MAX_STEPS {
+        HARD_MAX_STEPS
+    } else {
+        cfg.max_steps
+    }
+}

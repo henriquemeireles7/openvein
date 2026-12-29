@@ -1,0 +1,543 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Shared-Prefix KV Cache Local Batch Router (Apple Silicon / Local Burst / Private Mesh)
+// Prefix-leader warmup + continuous slot refill across nodes with guaranteed $0 API spend
+// ---------------------------------------------------------------------------
+
+priv const PREFIX_CACHE_MAX_ENTRIES: u64 = 64u64
+priv const LOCAL_BATCH_MAX_LANE_BYTES: u64 = 128u64
+
+@derive(Copy, Eq, Show)
+priv struct WarmPrefixEntry {
+    hash_u64: u64
+    warmed_at_ms: i64
+    node: u64 = 0u64
+}
+
+pub struct LocalBatchRouter {
+    pub target: openvein.core.RouteTarget
+    pub config: openvein.core.LocalBatchConfig
+    pub max_response_bytes: u64 = ROUTER_DEFAULT_MAX_RESPONSE_BYTES
+    priv warm_prefixes: Vec<WarmPrefixEntry>
+    pub total_batches: u64 = 0u64
+    pub total_items_dispatched: u64 = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Validation & Bounded Per-Node Prefix Cache Tracker
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn is_valid_lane_header_val(s: str) -> bool {
+    if s.len() > LOCAL_BATCH_MAX_LANE_BYTES { return false }
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b < 32u8 || b >= 127u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn validate_local_batch_lane(prov: openvein.core.ProviderKind, lane: openvein.core.LocalBatchLane) -> Result<bool, openvein.core.RouterError> {
+    if !is_valid_lane_header_val(lane.lane_name) || !is_valid_lane_header_val(lane.node_id) || !is_valid_lane_header_val(lane.keep_alive) {
+        return .Err(openvein.core.make_router_err("invalid_header", "local batch lane metadata exceeds 128 bytes or contains forbidden control/non-ASCII bytes", prov, 0u16, false))
+    }
+    .Ok(true)
+}
+
+priv fn resolve_batch_backend(prov: openvein.core.ProviderKind, cfg_backend: openvein.core.LocalBatchBackend) -> openvein.core.LocalBatchBackend {
+    if prov == .Mock || cfg_backend == .Mock { return .Mock }
+    if cfg_backend == .BloodCpp { return .BloodCpp }
+    if cfg_backend == .Vllm && prov != .Ollama { return .Vllm }
+    if cfg_backend == .Ollama || prov == .Ollama { return .Ollama }
+    .LlamaCpp
+}
+
+priv fn backend_response_provider(b: openvein.core.LocalBatchBackend) -> openvein.core.ProviderKind {
+    match b {
+        .Ollama => .Ollama
+        .LlamaCpp | .BloodCpp | .Vllm => .LlamaCpp
+        .Mock => .Mock
+    }
+}
+
+/// Creates a fail-closed local batch router permitting only local providers ($0 spend) and
+/// loopback or explicitly allowlisted private-mesh nodes.
+pub fn LocalBatchRouter.new(
+    target: openvein.core.RouteTarget,
+    config: openvein.core.LocalBatchConfig,
+) -> Result<LocalBatchRouter, openvein.core.RouterError> {
+    let _ = openvein.core.validate_local_batch_target(target)?
+    let _ = validate_local_batch_lane(target.provider, config.lane)?
+    let _ = check_constraint_shapes(target.provider, config)?
+    if target.provider != .Mock { let _ = resolve_batch_nodes(target, config)? }
+    .Ok(LocalBatchRouter { target: target.clone(), config: config.clone(), warm_prefixes: [] })
+}
+
+@inline
+priv fn warm_entry_fresh(r: LocalBatchRouter, e: WarmPrefixEntry, now_ms: i64) -> bool {
+    now_ms >= e.warmed_at_ms && (now_ms - e.warmed_at_ms) <= r.config.prefix_ttl_ms
+}
+
+/// Returns the most recently warmed node for `hash_u64` within `config.prefix_ttl_ms`.
+priv fn warm_node_for(r: LocalBatchRouter, hash_u64: u64, now_ms: i64) -> Option<u64> {
+    if r.config.prefix_ttl_ms <= 0i64 { return .None }
+    let best: Option<u64> = .None
+    let best_at: i64 = 0i64
+    for e in r.warm_prefixes {
+        if e.hash_u64 == hash_u64 && warm_entry_fresh(r, e, now_ms) && (best is .None || e.warmed_at_ms >= best_at) {
+            best = .Some(e.node)
+            best_at = e.warmed_at_ms
+        }
+    }
+    best
+}
+
+priv fn prefix_warm_on(r: LocalBatchRouter, hash_u64: u64, node: u64, now_ms: i64) -> bool {
+    if r.config.prefix_ttl_ms <= 0i64 { return false }
+    for e in r.warm_prefixes {
+        if e.hash_u64 == hash_u64 && e.node == node && warm_entry_fresh(r, e, now_ms) { return true }
+    }
+    false
+}
+
+/// Returns `true` when `hash_u64` was warmed on any node within `config.prefix_ttl_ms`.
+pub fn LocalBatchRouter.is_prefix_warm(r: LocalBatchRouter, hash_u64: u64, now_ms: i64) -> bool {
+    warm_node_for(r, hash_u64, now_ms) is .Some(_)
+}
+
+priv fn mark_prefix_warm_on(mut r: LocalBatchRouter, hash_u64: u64, node: u64, now_ms: i64) {
+    let i: u64 = 0u64
+    while i < r.warm_prefixes.len() {
+        if r.warm_prefixes[i].hash_u64 == hash_u64 && r.warm_prefixes[i].node == node {
+            r.warm_prefixes[i].warmed_at_ms = now_ms
+            return
+        }
+        i += 1u64
+    }
+    if r.warm_prefixes.len() >= PREFIX_CACHE_MAX_ENTRIES {
+        let kept = Vec.with_capacity<WarmPrefixEntry>(PREFIX_CACHE_MAX_ENTRIES)
+        let j: u64 = 1u64
+        while j < r.warm_prefixes.len() {
+            kept.push(r.warm_prefixes[j])
+            j += 1u64
+        }
+        r.warm_prefixes = move kept
+    }
+    r.warm_prefixes.push(WarmPrefixEntry { hash_u64: hash_u64, warmed_at_ms: now_ms, node: node })
+}
+
+priv fn mark_prefix_warm(mut r: LocalBatchRouter, hash_u64: u64, now_ms: i64) {
+    mark_prefix_warm_on(mut r, hash_u64, 0u64, now_ms)
+}
+
+priv fn build_prime_request(group: openvein.core.PrefixGroup, sample_req: openvein.core.CompletionRequest) -> openvein.core.CompletionRequest {
+    openvein.core.CompletionRequest {
+        model: group.key.model.clone(),
+        messages: [openvein.core.msg_system(group.shared_system_prompt), openvein.core.msg_user("ready")],
+        tools: sample_req.tools.clone(),
+        response_format: .Text,
+        temperature: 0.0,
+        max_tokens: 1u32,
+        stream: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Job Planning: prefix group -> node, leader/prime gate, followers refill continuously
+// ---------------------------------------------------------------------------
+
+priv struct BatchJobMeta {
+    req_idx: u64 = 0u64
+    is_item: bool = true
+    is_leader: bool = false
+    slot_id: i32 = -1i32
+}
+
+/// One node's share of a prefix group: items `[lo, hi)` of the group, its own leader/prime.
+priv struct GroupSched {
+    group_idx: u64 = 0u64
+    node: u64 = 0u64
+    lo: u64 = 0u64
+    hi: u64 = 0u64
+    leader_job: i64 = -1i64
+    already_warm: bool = false
+    first_job: u64 = 0u64
+    end_job: u64 = 0u64
+}
+
+priv struct BatchJobBuild {
+    jobs: Vec<LocalBatchJob>
+    metas: Vec<BatchJobMeta>
+    groups: Vec<GroupSched>
+    assigned: Vec<u64>
+}
+
+priv struct BatchRunCtx {
+    backend: openvein.core.LocalBatchBackend
+    nodes: Vec<ResolvedBatchNode>
+    prime_cfg: openvein.core.LocalBatchConfig
+    eff_concurrency: u32
+    now_ms: i64
+}
+
+priv fn push_batch_job(
+    r: LocalBatchRouter,
+    cx: BatchRunCtx,
+    mut b: BatchJobBuild,
+    cfg: openvein.core.LocalBatchConfig,
+    req: openvein.core.CompletionRequest,
+    group: openvein.core.PrefixGroup,
+    gs: GroupSched,
+    move meta: BatchJobMeta,
+    gate: i64,
+) -> Result<i64, openvein.core.RouterError> {
+    let node = cx.nodes[gs.node]
+    let plan = build_local_batch_http_plan_for_node(r.target, cfg, cx.backend, node, req, group.key, meta.slot_id)?
+    let idx = b.jobs.len()
+    b.jobs.push(LocalBatchJob { plan: move plan, node: gs.node.to_u32(), gate: gate, affinity: group.key.hash_u64 })
+    b.metas.push(move meta)
+    .Ok(idx.to_i64())
+}
+
+priv fn add_node_share_jobs(
+    r: LocalBatchRouter,
+    cx: BatchRunCtx,
+    mut b: BatchJobBuild,
+    reqs: [openvein.core.CompletionRequest],
+    group: openvein.core.PrefixGroup,
+    move gs: GroupSched,
+) -> Result<bool, openvein.core.RouterError> {
+    let n = gs.hi - gs.lo
+    let slot_mod = std.num.min(cx.nodes[gs.node].max_slots, cx.eff_concurrency)
+    let mode = r.config.warmup_mode
+    let lead_first = !gs.already_warm && n >= 2u64 && (mode == .Auto || mode == .FirstPrompt)
+    let prime = !gs.already_warm && !lead_first && mode == .PrimeMinimal && !group.shared_system_prompt.is_empty()
+    if prime {
+        let prime_req = build_prime_request(group, reqs[group.item_indices[gs.lo]])
+        let slot0 = openvein.core.compute_slot_id(r.config.slot_policy, 0u64, slot_mod)
+        let meta = BatchJobMeta { is_item: false, is_leader: true, slot_id: slot0 }
+        gs.leader_job = push_batch_job(r, cx, mut b, cx.prime_cfg, prime_req, group, gs, move meta, -1i64)?
+    }
+    let pos: u64 = 0u64
+    while pos < n {
+        let req_idx = group.item_indices[gs.lo + pos]
+        let slot_id = openvein.core.compute_slot_id(r.config.slot_policy, pos, slot_mod)
+        let is_leader = lead_first && pos == 0u64
+        let meta = BatchJobMeta { req_idx: req_idx, is_leader: is_leader, slot_id: slot_id }
+        let idx = push_batch_job(r, cx, mut b, r.config, reqs[req_idx], group, gs, move meta, gs.leader_job)?
+        if is_leader { gs.leader_job = idx }
+        pos += 1u64
+    }
+    gs.end_job = b.jobs.len()
+    b.groups.push(move gs)
+    .Ok(true)
+}
+
+/// Splits `n` items over nodes one at a time: the home node (warm, else first pick) keeps
+/// items until it is more than one slot-round busier than the least-loaded node.
+priv fn split_group_counts(nodes: [ResolvedBatchNode], mut assigned: Vec<u64>, n: u64, warm: Option<u64>) -> (Vec<u64>, u64) {
+    let counts = Vec.with_capacity<u64>(nodes.len)
+    for _n in nodes { counts.push(0u64) }
+    let home = warm
+    let i: u64 = 0u64
+    while i < n {
+        let k = pick_batch_node(nodes, assigned.view_of(), home)
+        if home is .None { home = .Some(k) }
+        assigned[k] += 1u64
+        counts[k] += 1u64
+        i += 1u64
+    }
+    let home_idx = match home {
+        .Some(h) => if h < nodes.len { h } else { 0u64 }
+        .None => 0u64
+    }
+    (counts, home_idx)
+}
+
+priv fn add_group_jobs(
+    r: LocalBatchRouter,
+    cx: BatchRunCtx,
+    mut b: BatchJobBuild,
+    reqs: [openvein.core.CompletionRequest],
+    group: openvein.core.PrefixGroup,
+    gi: u64,
+) -> Result<bool, openvein.core.RouterError> {
+    let warm_node = warm_node_for(r, group.key.hash_u64, cx.now_ms)
+    let (counts, home) = split_group_counts(cx.nodes.view_of(), mut b.assigned, group.item_indices.len(), warm_node)
+    let lo: u64 = 0u64
+    let step: u64 = 0u64
+    while step < counts.len() {
+        let node = (home + step) % counts.len()
+        if counts[node] > 0u64 {
+            let warm = prefix_warm_on(r, group.key.hash_u64, node, cx.now_ms)
+            let gs = GroupSched { group_idx: gi, node: node, lo: lo, hi: lo + counts[node], already_warm: warm, first_job: b.jobs.len() }
+            let _ = add_node_share_jobs(r, cx, mut b, reqs, group, move gs)?
+            lo += counts[node]
+        }
+        step += 1u64
+    }
+    .Ok(true)
+}
+
+priv fn build_batch_jobs(
+    r: LocalBatchRouter,
+    cx: BatchRunCtx,
+    reqs: [openvein.core.CompletionRequest],
+    plan: openvein.core.BatchPlan,
+) -> Result<BatchJobBuild, openvein.core.RouterError> {
+    let assigned = Vec.with_capacity<u64>(cx.nodes.len())
+    for _n in cx.nodes { assigned.push(0u64) }
+    let b = BatchJobBuild {
+        jobs: Vec.with_capacity<LocalBatchJob>(reqs.len + plan.groups.len()),
+        metas: Vec.with_capacity<BatchJobMeta>(reqs.len + plan.groups.len()),
+        groups: Vec.with_capacity<GroupSched>(plan.groups.len()),
+        assigned: move assigned,
+    }
+    let gi: u64 = 0u64
+    while gi < plan.groups.len() {
+        let _ = add_group_jobs(r, cx, mut b, reqs, plan.groups[gi], gi)?
+        gi += 1u64
+    }
+    .Ok(b)
+}
+
+// ---------------------------------------------------------------------------
+// Result Collection
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn is_http_item_2xx(item: LocalBatchHttpItem) -> bool {
+    item.ok && item.status >= 200u16 && item.status < 300u16
+}
+
+priv fn group_cache_warm(gs: GroupSched, out: LocalBatchTransportOut) -> bool {
+    if gs.leader_job >= 0i64 { return is_http_item_2xx(out.items[gs.leader_job.to_u64()]) }
+    gs.already_warm
+}
+
+priv fn group_warmed_ok(gs: GroupSched, out: LocalBatchTransportOut) -> bool {
+    if gs.leader_job >= 0i64 { return is_http_item_2xx(out.items[gs.leader_job.to_u64()]) }
+    let j = gs.first_job
+    while j < gs.end_job {
+        if is_http_item_2xx(out.items[j]) { return true }
+        j += 1u64
+    }
+    false
+}
+
+priv fn collect_group_results(
+    mut r: LocalBatchRouter,
+    ctx: BatchConvertCtx,
+    nodes: [ResolvedBatchNode],
+    b: BatchJobBuild,
+    group: openvein.core.PrefixGroup,
+    gs: GroupSched,
+    reqs: [openvein.core.CompletionRequest],
+    out: LocalBatchTransportOut,
+    mut items: Vec<openvein.core.BatchItemResult>,
+    mut acc: BatchRunAcc,
+) needs { std.sys.Clock } {
+    let warm = group_cache_warm(gs, out)
+    let j = gs.first_job
+    while j < gs.end_job {
+        let meta = b.metas[j]
+        if meta.is_leader { acc.warmup_calls += 1u64 }
+        if meta.is_item {
+            let cache_warm = !meta.is_leader && warm
+            let res_item = convert_http_batch_item(ctx, reqs[meta.req_idx], group.key, meta.req_idx, meta.slot_id, cache_warm, out.items[j], nodes[gs.node])
+            if cache_warm && openvein.core.BatchItemResult.is_ok(res_item) {
+                acc.saved_prefill_tokens = u64_sat_add(acc.saved_prefill_tokens, group.key.system_tokens)
+            }
+            items[meta.req_idx] = move res_item
+        }
+        j += 1u64
+    }
+    if !gs.already_warm && group_warmed_ok(gs, out) { mark_prefix_warm_on(mut r, group.key.hash_u64, gs.node, router_now_ms()) }
+}
+
+priv fn sched_opts_for(r: LocalBatchRouter, nodes: [ResolvedBatchNode], eff_concurrency: u32, cap: u64) -> LocalBatchSchedOpts {
+    let slots = Vec.with_capacity<u32>(nodes.len)
+    for n in nodes { slots.push(n.max_slots) }
+    LocalBatchSchedOpts {
+        max_concurrency: eff_concurrency,
+        timeout_ms: r.target.timeout_ms,
+        max_response_bytes: cap,
+        schedule: r.config.schedule,
+        node_slots: move slots,
+        policy: r.config.policy.clone(),
+    }
+}
+
+/// Global in-flight cap: the planned concurrency for one implicit node, otherwise the sum
+/// of configured node slots (bounded by the transport's hard cap of 16).
+priv fn batch_global_concurrency(r: LocalBatchRouter, plan: openvein.core.BatchPlan, nodes: [ResolvedBatchNode]) -> u32 {
+    if r.config.nodes.is_empty() { return plan.effective_concurrency }
+    let total: u32 = 0u32
+    for n in nodes { total = std.num.min(total + n.max_slots, 16u32) }
+    total
+}
+
+priv fn validate_batch_requests(r: LocalBatchRouter, backend: openvein.core.LocalBatchBackend, reqs: [openvein.core.CompletionRequest]) -> Result<bool, openvein.core.RouterError> {
+    for q in reqs {
+        let _ = validate_batch_constraints(r.target.provider, backend, r.config, q)?
+    }
+    .Ok(true)
+}
+
+priv fn constraint_free_config(cfg: openvein.core.LocalBatchConfig) -> openvein.core.LocalBatchConfig {
+    let out = cfg.clone()
+    out.grammar = ""
+    out.guided_choice = []
+    out
+}
+
+/// Executes a shared-prefix local batch over loopback / allowlisted private-mesh HTTP/1.1:
+/// prefix groups are routed to nodes by warm prefix and free slots, each group's leader (or
+/// prime) gates its followers, and freed slots refill continuously. $0 API spend.
+pub fn LocalBatchRouter.run_batch(
+    mut r: LocalBatchRouter,
+    reqs: [openvein.core.CompletionRequest],
+) -> Result<openvein.core.LocalBatchResult, openvein.core.RouterError>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let _ = openvein.core.validate_local_batch_target(r.target)?
+    let backend = resolve_batch_backend(r.target.provider, r.config.backend)
+    if backend == .Mock {
+        return .Err(openvein.core.make_router_err("mock_unconfigured", "mock local batch target requires run_batch_with_mock", .Mock, 0u16, false))
+    }
+    let _ = validate_local_batch_lane(r.target.provider, r.config.lane)?
+    let nodes = resolve_batch_nodes(r.target, r.config)?
+    let _ = validate_batch_requests(r, backend, reqs)?
+    let plan = openvein.core.plan_shared_prefix_batch(reqs, r.config)?
+    let t0_ns = std.sys.Clock.now()
+    let eff = batch_global_concurrency(r, plan, nodes.view_of())
+    let cx = BatchRunCtx { backend: backend, nodes: nodes.clone(), prime_cfg: constraint_free_config(r.config), eff_concurrency: eff, now_ms: router_now_ms() }
+    let b = build_batch_jobs(r, cx, reqs, plan)?
+    let cap = if r.max_response_bytes == 0u64 { ROUTER_DEFAULT_MAX_RESPONSE_BYTES } else { r.max_response_bytes }
+    let out = http_post_local_batch_jobs(b.jobs.view_of(), sched_opts_for(r, nodes.view_of(), eff, cap))
+    let items = init_batch_results(reqs.len)
+    let acc = BatchRunAcc { peak_in_flight: out.peak_in_flight }
+    let ctx = BatchConvertCtx { prov: backend_response_provider(backend), target: r.target.clone(), choices: r.config.guided_choice.clone() }
+    let gi: u64 = 0u64
+    while gi < b.groups.len() {
+        collect_group_results(mut r, ctx, nodes.view_of(), b, plan.groups[b.groups[gi].group_idx], b.groups[gi], reqs, out, mut items, mut acc)
+        gi += 1u64
+    }
+    .Ok(finish_local_batch_run(mut r, plan, move items, acc, t0_ns))
+}
+
+// ---------------------------------------------------------------------------
+// Offline Mock Shared-Prefix Batch Execution (Zero Sockets)
+// ---------------------------------------------------------------------------
+
+priv fn run_mock_single(
+    r: LocalBatchRouter,
+    req: openvein.core.CompletionRequest,
+    key: openvein.core.PrefixKey,
+    req_idx: u64,
+    slot_id: i32,
+    cache_warm: bool,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> openvein.core.BatchItemResult {
+    let final_res: Result<openvein.core.CompletionResponse, openvein.core.RouterError> =
+        match mock_fn(r.target, req) {
+            .Ok(raw_resp) => finalize_local_batch_response(req, key, move raw_resp, cache_warm, r.config.guided_choice.view_of())
+            .Err(e) => .Err(move e)
+        }
+    make_batch_item_from_result(req_idx, key.hex, slot_id, cache_warm, move final_res)
+}
+
+priv fn dispatch_mock_wave(
+    r: LocalBatchRouter,
+    reqs: [openvein.core.CompletionRequest],
+    group: openvein.core.PrefixGroup,
+    start_pos: u64,
+    eff_concurrency: u32,
+    cache_warm: bool,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+    mut items: Vec<openvein.core.BatchItemResult>,
+    mut acc: BatchRunAcc,
+) -> bool {
+    let n = group.item_indices.len()
+    if start_pos >= n { return false }
+    update_peak_in_flight(mut acc, std.num.min(eff_concurrency.to_u64(), n - start_pos).to_u32())
+    let any_ok = false
+    let pos = start_pos
+    while pos < n {
+        let req_idx = group.item_indices[pos]
+        let slot_id = openvein.core.compute_slot_id(r.config.slot_policy, pos, eff_concurrency)
+        let res_item = run_mock_single(r, reqs[req_idx], group.key, req_idx, slot_id, cache_warm, mock_fn)
+        if openvein.core.BatchItemResult.is_ok(res_item) {
+            any_ok = true
+            if cache_warm { acc.saved_prefill_tokens = u64_sat_add(acc.saved_prefill_tokens, group.key.system_tokens) }
+        }
+        items[req_idx] = move res_item
+        pos += 1u64
+    }
+    any_ok
+}
+
+priv fn run_mock_prefix_group(
+    mut r: LocalBatchRouter,
+    reqs: [openvein.core.CompletionRequest],
+    group: openvein.core.PrefixGroup,
+    eff_concurrency: u32,
+    now_ms: i64,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+    mut items: Vec<openvein.core.BatchItemResult>,
+    mut acc: BatchRunAcc,
+) {
+    let already_warm = LocalBatchRouter.is_prefix_warm(r, group.key.hash_u64, now_ms)
+    let mode = r.config.warmup_mode
+    let n = group.item_indices.len()
+    if !already_warm && n >= 2u64 && (mode == .Auto || mode == .FirstPrompt) {
+        let idx0 = group.item_indices[0u64]
+        let slot0 = openvein.core.compute_slot_id(r.config.slot_policy, 0u64, eff_concurrency)
+        let w_item = run_mock_single(r, reqs[idx0], group.key, idx0, slot0, false, mock_fn)
+        let warmed_ok = openvein.core.BatchItemResult.is_ok(w_item)
+        acc.warmup_calls += 1u64
+        update_peak_in_flight(mut acc, 1u32)
+        items[idx0] = move w_item
+        if warmed_ok { mark_prefix_warm(mut r, group.key.hash_u64, now_ms) }
+        let _ = dispatch_mock_wave(r, reqs, group, 1u64, eff_concurrency, warmed_ok, mock_fn, mut items, mut acc)
+        return
+    }
+    if !already_warm && mode == .PrimeMinimal && !group.shared_system_prompt.is_empty() {
+        let prime_req = build_prime_request(group, reqs[group.item_indices[0u64]])
+        let warmed_ok = mock_fn(r.target, prime_req) is .Ok(_)
+        acc.warmup_calls += 1u64
+        update_peak_in_flight(mut acc, 1u32)
+        if warmed_ok { mark_prefix_warm(mut r, group.key.hash_u64, now_ms) }
+        let _ = dispatch_mock_wave(r, reqs, group, 0u64, eff_concurrency, warmed_ok, mock_fn, mut items, mut acc)
+        return
+    }
+    let any_ok = dispatch_mock_wave(r, reqs, group, 0u64, eff_concurrency, already_warm, mock_fn, mut items, mut acc)
+    if !already_warm && any_ok { mark_prefix_warm(mut r, group.key.hash_u64, now_ms) }
+}
+
+/// Runs the shared-prefix local batch planner, warmup tracker, validation, and metrics
+/// purely offline with zero sockets using `mock_fn`.
+pub fn LocalBatchRouter.run_batch_with_mock(
+    mut r: LocalBatchRouter,
+    reqs: [openvein.core.CompletionRequest],
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> Result<openvein.core.LocalBatchResult, openvein.core.RouterError>
+    needs { std.sys.Clock }
+{
+    let _ = openvein.core.validate_local_batch_target(r.target)?
+    let _ = validate_local_batch_lane(r.target.provider, r.config.lane)?
+    let _ = validate_batch_requests(r, .Mock, reqs)?
+    let plan = openvein.core.plan_shared_prefix_batch(reqs, r.config)?
+    let t0_ns = std.sys.Clock.now()
+    let now_ms = router_now_ms()
+    let items = init_batch_results(reqs.len)
+    let acc = BatchRunAcc {}
+    for group in plan.groups {
+        run_mock_prefix_group(mut r, reqs, group, plan.effective_concurrency, now_ms, mock_fn, mut items, mut acc)
+    }
+    .Ok(finish_local_batch_run(mut r, plan, move items, acc, t0_ns))
+}

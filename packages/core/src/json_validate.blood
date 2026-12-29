@@ -1,0 +1,572 @@
+namespace openvein.core
+
+// ---------------------------------------------------------------------------
+// Bounded Recursive Candidate Walker for Compiled JSON Schemas (caps: [])
+// ---------------------------------------------------------------------------
+// Walks the candidate once with `std.json.Pull`. The happy path builds no
+// pointer text: a failing leaf records its code and expectation, and each
+// enclosing frame prepends its `.key` / `[i]` segment while unwinding.
+
+priv const VC_TYPE: u8 = 1u8
+priv const VC_MISSING: u8 = 2u8
+priv const VC_ENUM: u8 = 3u8
+priv const VC_ADDL: u8 = 4u8
+priv const VC_BOUND: u8 = 5u8
+priv const VC_ALT: u8 = 6u8
+priv const VC_DEPTH: u8 = 7u8
+priv const VC_MAX_SHOWN_KEY: u64 = 64u64
+priv const VC_MAX_SHOWN_ENUMS: u64 = 8u64
+
+// With `repair` set (only after strict validation failed), a numeric string or
+// a case-folded enum value that would fail is recorded in `fix` as an edit and
+// accepted; see json_repair.blood.
+priv struct VFail {
+    pointer: str = ""
+    expected: str = ""
+    code: u8 = 0u8
+    repair: bool = false
+    fix: RepairLog = RepairLog {}
+}
+
+priv struct SeenSet {
+    lo: u64 = 0u64
+    hi: Vec<bool> = []
+}
+
+@inline
+priv fn mask_allows(mask: u16, bit: u16) -> bool {
+    mask == 0u16 || (mask & bit) != 0u16
+}
+
+priv fn set_fail(mut err: VFail, code: u8, move expected: str) -> bool {
+    err.code = code
+    err.expected = move expected
+    err.pointer = ""
+    false
+}
+
+priv fn is_plain_key_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn is_plain_key(key: str) -> bool {
+    let bs: [u8] = key
+    if bs.len == 0u64 || bs.len > VC_MAX_SHOWN_KEY { return false }
+    for b in bs {
+        if !is_plain_key_byte(b) { return false }
+    }
+    true
+}
+
+priv fn pointer_key_segment(key: str) -> str {
+    if is_plain_key(key) { return ".${key}" }
+    if key.len() <= VC_MAX_SHOWN_KEY { return "[${std.json.encode(key)}]" }
+    let cut = key.floor_char_boundary(VC_MAX_SHOWN_KEY)
+    let shown: view str = key[0u64..cut]
+    "[${std.json.encode(shown.to_owned())}...]"
+}
+
+priv fn prepend_segment(mut err: VFail, seg: str) {
+    err.pointer = "${seg}${err.pointer}"
+}
+
+@inline
+priv fn is_json_integer_raw(raw: [u8]) -> bool {
+    if raw.len == 0u64 { return false }
+    for b in raw {
+        if b == '.' || b == 'e' || b == 'E' { return false }
+    }
+    true
+}
+
+priv fn utf8_char_count(bs: [u8]) -> u64 {
+    let n: u64 = 0u64
+    for b in bs {
+        if (b & 0xC0u8) != 0x80u8 { n += 1u64 }
+    }
+    n
+}
+
+priv fn seen_mark(mut s: SeenSet, rel: u64) -> bool {
+    if rel < 64u64 {
+        let bit = 1u64 << rel
+        if (s.lo & bit) != 0u64 { return false }
+        s.lo = s.lo | bit
+        return true
+    }
+    let hi_idx = rel - 64u64
+    if s.hi[hi_idx] { return false }
+    s.hi[hi_idx] = true
+    true
+}
+
+priv fn seen_has(s: SeenSet, rel: u64) -> bool {
+    if rel < 64u64 { return (s.lo & (1u64 << rel)) != 0u64 }
+    s.hi[rel - 64u64]
+}
+
+priv fn new_seen_set(count: u64) -> SeenSet {
+    if count <= 64u64 { return SeenSet {} }
+    SeenSet { hi: Vec.filled(count - 64u64, false) }
+}
+
+priv fn enum_has_indexed(sch: CompiledSchema, n: SchemaNode, is_str: bool, target: [u8]) -> bool {
+    let mask = n.enum_ht_mask.to_u64()
+    let base = n.enum_ht_lo.to_u64()
+    let slot = enum_hash(is_str, target) & mask
+    loop {
+        let entry = sch.ht[base + slot]
+        if entry == 0u32 { return false }
+        let ei = (entry - 1u32).to_u64()
+        if sch.enums[ei].is_str == is_str && std.bytes.eq(sch.enums[ei].text, target) { return true }
+        slot = (slot + 1u64) & mask
+    }
+}
+
+priv fn enum_has_str(sch: CompiledSchema, n: SchemaNode, s: [u8]) -> bool {
+    if n.enum_ht_mask != 0u32 { return enum_has_indexed(sch, n, true, s) }
+    let i = n.enum_lo
+    while i < n.enum_hi {
+        if sch.enums[i].is_str && std.bytes.eq(sch.enums[i].text, s) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn enum_has_raw(sch: CompiledSchema, n: SchemaNode, raw: [u8]) -> bool {
+    if n.enum_ht_mask != 0u32 { return enum_has_indexed(sch, n, false, raw) }
+    let i = n.enum_lo
+    while i < n.enum_hi {
+        if !sch.enums[i].is_str && std.bytes.eq(sch.enums[i].text, raw) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn enum_expected(sch: CompiledSchema, n: SchemaNode) -> str {
+    let shown: Vec<str> = []
+    let i = n.enum_lo
+    while i < n.enum_hi && shown.len() < VC_MAX_SHOWN_ENUMS {
+        let e = sch.enums[i]
+        if e.is_str { shown.push(std.json.encode(e.text)) } else { shown.push(e.text.clone()) }
+        i += 1u64
+    }
+    let more = if n.enum_hi - n.enum_lo > VC_MAX_SHOWN_ENUMS { ", ..." } else { "" }
+    "one of [${std.text.join(shown, ", ")}${more}]"
+}
+
+priv fn check_scalar_enum(mut p: std.json.Pull, sch: CompiledSchema, n: SchemaNode, mut err: VFail) -> bool fails { std.json.Bad } {
+    if n.enum_hi == n.enum_lo {
+        p.skip_value()?
+        return true
+    }
+    let raw = p.read_raw()?
+    if enum_has_raw(sch, n, raw) { return true }
+    set_fail(mut err, VC_ENUM, enum_expected(sch, n))
+}
+
+priv fn check_string(
+    mut p: std.json.Pull,
+    sch: CompiledSchema,
+    n: SchemaNode,
+    mut scratch: std.bytes.Bytes,
+    mut err: VFail,
+) -> bool fails { std.json.Bad } {
+    if !mask_allows(n.types, TM_STR) {
+        if err.repair && numeric_target(n) { return fix_numeric_string(mut p, sch, n, mut err)? }
+        return set_fail(mut err, VC_TYPE, type_mask_names(n.types))
+    }
+    let has_len = n.min_len > 0u64 || n.max_len != std.u64.MAX
+    let has_enum = n.enum_hi > n.enum_lo
+    if !has_len && !has_enum {
+        p.skip_value()?
+        return true
+    }
+    let lo = p.offset()
+    let s = p.read_str_bytes(mut scratch)?
+    if has_len {
+        let chars = utf8_char_count(s)
+        if chars < n.min_len { return set_fail(mut err, VC_BOUND, "string of at least ${n.min_len} characters") }
+        if chars > n.max_len { return set_fail(mut err, VC_BOUND, "string of at most ${n.max_len} characters") }
+    }
+    if has_enum && !enum_has_str(sch, n, s) {
+        if err.repair && fix_enum_case(sch, n, s, lo, mut err) { return true }
+        return set_fail(mut err, VC_ENUM, enum_expected(sch, n))
+    }
+    true
+}
+
+priv fn check_number_range(n: SchemaNode, raw: [u8], mut err: VFail) -> bool {
+    let .Ok(v) = try std.num.parse_f64_bytes(raw) else { return set_fail(mut err, VC_BOUND, "finite number") }
+    if n.has_min && v < n.minimum { return set_fail(mut err, VC_BOUND, "number >= ${n.minimum}") }
+    if n.has_max && v > n.maximum { return set_fail(mut err, VC_BOUND, "number <= ${n.maximum}") }
+    true
+}
+
+priv fn check_number_raw(sch: CompiledSchema, n: SchemaNode, raw: [u8], int_only: bool, mut err: VFail) -> bool {
+    if int_only && !is_json_integer_raw(raw) { return set_fail(mut err, VC_TYPE, type_mask_names(n.types)) }
+    if (n.has_min || n.has_max) && !check_number_range(n, raw, mut err) { return false }
+    if n.enum_hi > n.enum_lo && !enum_has_raw(sch, n, raw) { return set_fail(mut err, VC_ENUM, enum_expected(sch, n)) }
+    true
+}
+
+priv fn check_number(mut p: std.json.Pull, sch: CompiledSchema, n: SchemaNode, mut err: VFail) -> bool fails { std.json.Bad } {
+    let allows_num = mask_allows(n.types, TM_NUMBER)
+    let int_only = !allows_num && (n.types & TM_INTEGER) != 0u16
+    if !allows_num && !int_only { return set_fail(mut err, VC_TYPE, type_mask_names(n.types)) }
+    if !int_only && !n.has_min && !n.has_max && n.enum_hi == n.enum_lo {
+        p.skip_value()?
+        return true
+    }
+    check_number_raw(sch, n, p.read_raw()?, int_only, mut err)
+}
+
+priv fn find_schema_prop_bytes(sch: CompiledSchema, n: SchemaNode, key: [u8]) -> Option<u64> {
+    let mask = n.prop_ht_mask.to_u64()
+    let base = n.prop_ht_lo.to_u64()
+    let slot = std.hash.wyhash(key, JS_PROP_HASH_SEED) & mask
+    loop {
+        let entry = sch.ht[base + slot]
+        if entry == 0u32 { return .None }
+        let pi = (entry - 1u32).to_u64()
+        if std.bytes.eq(sch.props[pi].key, key) { return .Some(pi) }
+        slot = (slot + 1u64) & mask
+    }
+}
+
+priv fn find_schema_prop(sch: CompiledSchema, n: SchemaNode, raw_key: [u8]) -> Option<u64> {
+    if n.prop_ht_mask != 0u32 {
+        if std.bytes.find_byte(raw_key, 0u64, raw_key.len, 92u8) >= raw_key.len {
+            return find_schema_prop_bytes(sch, n, raw_key)
+        }
+        let unesc = try { std.json.key_str(raw_key)? } catch { std.json.Bad { .. } => return .None }
+        return find_schema_prop_bytes(sch, n, unesc)
+    }
+    let i = n.props_lo
+    while i < n.props_hi {
+        if std.json.key_eq(raw_key, sch.props[i].key) { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn check_prop_value(
+    mut p: std.json.Pull,
+    sch: CompiledSchema,
+    pi: u64,
+    depth: u64,
+    mut scratch: std.bytes.Bytes,
+    mut err: VFail,
+) -> bool fails { std.json.Bad } {
+    let child = sch.props[pi].node
+    if child == 0u64 {
+        p.skip_value()?
+        return true
+    }
+    if err.repair { err.fix.path.push(PathSeg { kind: RP_SEG_PROP, n: pi }) }
+    let ok = check_value(mut p, sch, child, depth + 1u64, mut scratch, mut err)?
+    if err.repair { fix_path_pop(mut err.fix) }
+    if ok { return true }
+    prepend_segment(mut err, pointer_key_segment(sch.props[pi].key))
+    false
+}
+
+priv fn check_extra_value(
+    mut p: std.json.Pull,
+    sch: CompiledSchema,
+    n: SchemaNode,
+    move key: str,
+    depth: u64,
+    mut scratch: std.bytes.Bytes,
+    mut err: VFail,
+) -> bool fails { std.json.Bad } {
+    if n.closed {
+        set_fail(mut err, VC_ADDL, "no additional properties")
+        prepend_segment(mut err, pointer_key_segment(key))
+        return false
+    }
+    if err.repair { err.fix.path.push(PathSeg { kind: RP_SEG_KEY, key: key.clone() }) }
+    let ok = check_value(mut p, sch, n.addl, depth + 1u64, mut scratch, mut err)?
+    if err.repair { fix_path_pop(mut err.fix) }
+    if ok { return true }
+    prepend_segment(mut err, pointer_key_segment(key))
+    false
+}
+
+priv fn report_missing_required(sch: CompiledSchema, n: SchemaNode, seen: SeenSet, mut err: VFail) -> bool {
+    let i = n.props_lo
+    while i < n.props_hi {
+        if sch.props[i].required && !seen_has(seen, i - n.props_lo) {
+            set_fail(mut err, VC_MISSING, "required property")
+            prepend_segment(mut err, pointer_key_segment(sch.props[i].key))
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+priv fn object_needs_walk(n: SchemaNode) -> bool {
+    n.props_hi > n.props_lo || n.closed || n.addl != 0u64
+}
+
+priv fn check_object(
+    mut p: std.json.Pull,
+    sch: CompiledSchema,
+    n: SchemaNode,
+    depth: u64,
+    mut scratch: std.bytes.Bytes,
+    mut err: VFail,
+) -> bool fails { std.json.Bad } {
+    if depth > JSON_SCHEMA_MAX_DEPTH { return set_fail(mut err, VC_DEPTH, "nesting depth <= ${JSON_SCHEMA_MAX_DEPTH}") }
+    if !object_needs_walk(n) {
+        p.skip_value()?
+        return true
+    }
+    let seen = new_seen_set(if n.req_total == 0u64 { 0u64 } else { n.props_hi - n.props_lo })
+    let seen_req: u64 = 0u64
+    p.enter_object()?
+    loop {
+        let .Some(ck) = p.next_field_key()? else { break }
+        let found = find_schema_prop(sch, n, ck)
+        if found is .Some(pi) {
+            if sch.props[pi].required && seen_mark(mut seen, pi - n.props_lo) { seen_req += 1u64 }
+            if !check_prop_value(mut p, sch, pi, depth, mut scratch, mut err)? { return false }
+        } else if n.closed || n.addl != 0u64 {
+            let key = std.json.key_str(ck)?
+            if !check_extra_value(mut p, sch, n, move key, depth, mut scratch, mut err)? { return false }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if seen_req < n.req_total { return report_missing_required(sch, n, seen, mut err) }
+    true
+}
+
+priv fn check_item(
+    mut p: std.json.Pull,
+    sch: CompiledSchema,
+    idx: u64,
+    depth: u64,
+    count: u64,
+    mut scratch: std.bytes.Bytes,
+    mut err: VFail,
+) -> bool fails { std.json.Bad } {
+    if !err.repair { return check_value(mut p, sch, idx, depth + 1u64, mut scratch, mut err)? }
+    err.fix.path.push(PathSeg { kind: RP_SEG_INDEX, n: count })
+    let ok = check_value(mut p, sch, idx, depth + 1u64, mut scratch, mut err)?
+    fix_path_pop(mut err.fix)
+    ok
+}
+
+@inline
+priv fn array_needs_walk(n: SchemaNode) -> bool {
+    n.items != 0u64 || n.min_items > 0u64 || n.max_items != std.u64.MAX
+}
+
+priv fn check_array(
+    mut p: std.json.Pull,
+    sch: CompiledSchema,
+    n: SchemaNode,
+    depth: u64,
+    mut scratch: std.bytes.Bytes,
+    mut err: VFail,
+) -> bool fails { std.json.Bad } {
+    if depth > JSON_SCHEMA_MAX_DEPTH { return set_fail(mut err, VC_DEPTH, "nesting depth <= ${JSON_SCHEMA_MAX_DEPTH}") }
+    if !array_needs_walk(n) {
+        p.skip_value()?
+        return true
+    }
+    let count: u64 = 0u64
+    p.enter_array()?
+    loop {
+        let .Some(_) = p.next_elem_kind()? else { break }
+        if count >= n.max_items { return set_fail(mut err, VC_BOUND, "at most ${n.max_items} items") }
+        if n.items == 0u64 {
+            p.skip_value()?
+        } else if !check_item(mut p, sch, n.items, depth, count, mut scratch, mut err)? {
+            prepend_segment(mut err, "[${count}]")
+            return false
+        }
+        count += 1u64
+    }
+    if count < n.min_items { return set_fail(mut err, VC_BOUND, "at least ${n.min_items} items") }
+    true
+}
+
+// An enum on an object/array compares the compact raw JSON text.
+priv fn check_container(
+    mut p: std.json.Pull,
+    sch: CompiledSchema,
+    n: SchemaNode,
+    depth: u64,
+    is_object: bool,
+    mut scratch: std.bytes.Bytes,
+    mut err: VFail,
+) -> bool fails { std.json.Bad } {
+    let bit = if is_object { TM_OBJECT } else { TM_ARRAY }
+    if !mask_allows(n.types, bit) { return set_fail(mut err, VC_TYPE, type_mask_names(n.types)) }
+    if n.enum_hi > n.enum_lo {
+        let raw = p.read_raw()?
+        if !enum_has_raw(sch, n, raw) { return set_fail(mut err, VC_ENUM, enum_expected(sch, n)) }
+        // Offsets in `nested` are relative to `raw`, so no repair edits here.
+        let repair = err.repair
+        err.repair = false
+        let nested = std.json.Pull.new(raw)
+        let ok = if is_object { check_object(mut nested, sch, n, depth, mut scratch, mut err)? } else { check_array(mut nested, sch, n, depth, mut scratch, mut err)? }
+        err.repair = repair
+        return ok
+    }
+    if is_object { return check_object(mut p, sch, n, depth, mut scratch, mut err)? }
+    check_array(mut p, sch, n, depth, mut scratch, mut err)?
+}
+
+priv fn check_typed(
+    mut p: std.json.Pull,
+    sch: CompiledSchema,
+    n: SchemaNode,
+    depth: u64,
+    mut scratch: std.bytes.Bytes,
+    mut err: VFail,
+) -> bool fails { std.json.Bad } {
+    let k = p.peek_kind()?
+    match k {
+        .Object => check_container(mut p, sch, n, depth, true, mut scratch, mut err)?
+        .Array => check_container(mut p, sch, n, depth, false, mut scratch, mut err)?
+        .Str => check_string(mut p, sch, n, mut scratch, mut err)?
+        .Number => check_number(mut p, sch, n, mut err)?
+        .Bool => {
+            if !mask_allows(n.types, TM_BOOL) { return set_fail(mut err, VC_TYPE, type_mask_names(n.types)) }
+            check_scalar_enum(mut p, sch, n, mut err)?
+        }
+        .Null => {
+            if !mask_allows(n.types, TM_NULL) { return set_fail(mut err, VC_TYPE, type_mask_names(n.types)) }
+            check_scalar_enum(mut p, sch, n, mut err)?
+        }
+    }
+}
+
+priv fn alt_expected(one: bool, first: VFail) -> str {
+    let kind = if one { "exactly one oneOf branch" } else { "at least one anyOf branch" }
+    if first.code == 0u8 { return "a value matching ${kind}" }
+    let at = if first.pointer.is_empty() { "" } else { "at ${first.pointer} " }
+    "a value matching ${kind} (first branch: ${at}expected ${first.expected})"
+}
+
+priv fn check_alternatives(
+    mut p: std.json.Pull,
+    sch: CompiledSchema,
+    n: SchemaNode,
+    depth: u64,
+    mut scratch: std.bytes.Bytes,
+    mut err: VFail,
+) -> bool fails { std.json.Bad } {
+    let raw = p.read_raw()?
+    let own = std.json.Pull.new(raw)
+    if !check_typed(mut own, sch, n, depth, mut scratch, mut err)? { return false }
+    let matches: u64 = 0u64
+    let first = VFail {}
+    let i = n.alt_lo
+    while i < n.alt_hi {
+        let sub = std.json.Pull.new(raw)
+        let tmp = VFail {}
+        let ok = try { check_value(mut sub, sch, sch.alts[i], depth + 1u64, mut scratch, mut tmp)? } catch { std.json.Bad { .. } => false }
+        if ok {
+            matches += 1u64
+            if !n.alt_one { return true }
+        } else if first.code == 0u8 {
+            first = move tmp
+        }
+        i += 1u64
+    }
+    if n.alt_one && matches == 1u64 { return true }
+    if matches > 1u64 { return set_fail(mut err, VC_ALT, "exactly one oneOf branch to match (${matches} matched)") }
+    set_fail(mut err, VC_ALT, alt_expected(n.alt_one, first))
+}
+
+priv fn check_value(
+    mut p: std.json.Pull,
+    sch: CompiledSchema,
+    idx: u64,
+    depth: u64,
+    mut scratch: std.bytes.Bytes,
+    mut err: VFail,
+) -> bool fails { std.json.Bad } {
+    let n = sch.nodes[idx]
+    if n.alt_hi > n.alt_lo {
+        // A coercion could change which branch matches: anyOf/oneOf is never repaired.
+        let repair = err.repair
+        err.repair = false
+        let ok = check_alternatives(mut p, sch, n, depth, mut scratch, mut err)?
+        err.repair = repair
+        return ok
+    }
+    check_typed(mut p, sch, n, depth, mut scratch, mut err)?
+}
+
+priv fn relative_pointer(ptr: str) -> str {
+    if ptr.starts_with(".") { return ptr[1u64..] }
+    ptr.clone()
+}
+
+priv fn finalize_vfail(err: VFail) -> ValidationError {
+    let rel = relative_pointer(err.pointer)
+    let detail = if err.code == VC_TYPE && err.pointer.is_empty() {
+        "JSON payload root does not match expected type '${err.expected}'"
+    } else if err.code == VC_TYPE {
+        "field '${rel}' does not match expected type '${err.expected}'"
+    } else if err.code == VC_MISSING {
+        "missing required JSON field '${rel}'"
+    } else if err.pointer.is_empty() {
+        "JSON payload does not match schema: expected ${err.expected}"
+    } else {
+        "field '${rel}' does not match schema: expected ${err.expected}"
+    }
+    ValidationError { pointer: "$$${err.pointer}", expected: err.expected.clone(), detail: detail }
+}
+
+// Also cap containers skipped by the schema walk (unknown fields and empty schemas).
+priv fn within_candidate_depth(bs: [u8]) -> bool {
+    if bs.len < 2u64 * JSON_SCHEMA_MAX_DEPTH { return true }
+    let depth = 0u64
+    let i = 0u64
+    let quoted = false
+    while i < bs.len {
+        let b = bs[i]
+        if b == '"' { quoted = !quoted }
+        else if quoted {
+            if b == 92u8 { i += 1u64 }
+        } else if b == '[' || b == '{' {
+            depth += 1u64
+            if depth > JSON_SCHEMA_MAX_DEPTH + 1u64 { return false }
+        } else if b == ']' || b == '}' {
+            if depth == 0u64 { return false }
+            depth -= 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn validate_candidate_schema(cand: [u8], sch: CompiledSchema) -> Result<bool, ValidationError> {
+    let err = VFail {}
+    validate_candidate_with(cand, sch, mut err)
+}
+
+priv fn validate_candidate_with(cand: [u8], sch: CompiledSchema, mut err: VFail) -> Result<bool, ValidationError> {
+    if !within_candidate_depth(cand) { return .Err(not_json_error("JSON nesting exceeds depth limit")) }
+    let p = std.json.Pull.new(cand)
+    let scratch = std.bytes.Bytes.new()
+    let ok = try {
+        let r = check_value(mut p, sch, sch.root, 0u64, mut scratch, mut err)?
+        if r && !pull_at_eof(cand, p.offset()) {
+            return .Err(not_json_error("response is not valid JSON"))
+        }
+        r
+    } catch {
+        std.json.Bad { .. } => return .Err(not_json_error("response is not valid JSON"))
+    }
+    if ok { return .Ok(true) }
+    .Err(finalize_vfail(err))
+}

@@ -1,0 +1,543 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Unified LLM Router: Fallback Routing, Circuit Breakers, Retries & Metering
+// ---------------------------------------------------------------------------
+
+pub const ROUTER_DEFAULT_MAX_RESPONSE_BYTES: u64 = 4_194_304u64
+
+@derive(Eq, Show)
+pub struct RouterConfig {
+    pub targets: Vec<openvein.core.RouteTarget>
+    pub guardrails: GuardrailConfig = GuardrailConfig {}
+    pub conditions: Vec<ConditionRule> = []
+    pub custom_prices: Vec<openvein.core.ModelPrice> = []
+    pub vault_path: str = ""
+    pub vault_passphrase: str = ""
+    pub max_response_bytes: u64 = ROUTER_DEFAULT_MAX_RESPONSE_BYTES
+    pub circuit_failure_threshold: u32 = 3u32
+    pub circuit_recovery_ms: i64 = 30_000i64
+    pub retry_base_ms: u64 = 100u64
+    pub retry_max_ms: u64 = 2_000u64
+    pub retry_sleep_enabled: bool = true
+    pub ledger_db_path: str = ""
+    pub telemetry_path: str = ""
+    pub trace_enabled: bool = false
+    pub trace_capture_payload: bool = false
+    pub telemetry_project_id: str = ""
+    pub route_policy: openvein.core.RoutePolicy = openvein.core.RoutePolicy {}
+    pub catalog_overrides: Vec<openvein.core.ModelSpec> = []
+    /// Self-healing structured output: re-ask with the pointer error this many times (capped at 3).
+    pub max_validation_retries: u32 = 0u32
+}
+
+pub struct Router {
+    pub config: RouterConfig
+    pub guard_events: Vec<GuardrailEvent> = []
+    priv keys: Vec<KeyHealth> = []
+    priv breakers: Vec<bloodkit.resilience.CircuitBreaker>
+    priv routing: RoutingState = RoutingState {}
+    pub total_requests: u64 = 0u64
+    pub total_fallbacks: u64 = 0u64
+    priv middleware: Vec<RouterMiddleware> = []
+    pub trace: TraceBuffer = TraceBuffer {}
+    pub mw_stats: MiddlewareStats = MiddlewareStats {}
+}
+
+pub fn Router.new(config: RouterConfig) -> Router {
+    let breakers = Vec.with_capacity<bloodkit.resilience.CircuitBreaker>(config.targets.len())
+    let i: u64 = 0u64
+    while i < config.targets.len() {
+        breakers.push(bloodkit.resilience.CircuitBreaker.new(
+            config.circuit_failure_threshold,
+            config.circuit_recovery_ms,
+            1u32,
+        ))
+        i += 1u64
+    }
+    Router {
+        config: config.clone(),
+        breakers: move breakers,
+        routing: routing_state_with_prices(config.targets.view_of(), config.catalog_overrides.view_of(), config.custom_prices.view_of()),
+    }
+}
+
+pub fn Router.target_circuit_state(r: Router, target_idx: u64) -> Option<bloodkit.resilience.CircuitState> {
+    if target_idx >= r.breakers.len() { return .None }
+    .Some(bloodkit.resilience.CircuitBreaker.state(r.breakers[target_idx]))
+}
+
+priv fn router_now_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000u64).to_i64()
+}
+
+priv fn router_wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn default_unconfigured_mock(
+    target: openvein.core.RouteTarget,
+    _req: openvein.core.CompletionRequest,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    .Err(openvein.core.make_router_err(
+        "mock_unconfigured",
+        "mock target requires complete_with_mock handler",
+        target.provider,
+        0u16,
+        false,
+    ))
+}
+
+priv fn noop_chunk_cb(_chunk: openvein.core.StreamChunk) -> bool {
+    true
+}
+
+priv fn target_model_name(target: openvein.core.RouteTarget, req: openvein.core.CompletionRequest) -> str {
+    let tm = target.model.trim()
+    if !tm.is_empty() { tm.clone() } else { req.model.clone() }
+}
+
+priv fn scrub_router_error(err: openvein.core.RouterError, api_key: str) -> openvein.core.RouterError {
+    openvein.core.RouterError {
+        code: err.code.clone(),
+        message: redact_with_key(err.message, api_key),
+        provider: err.provider,
+        status: err.status,
+        retryable: err.retryable,
+        retry_after_ms: err.retry_after_ms,
+        usage: err.usage.clone(),
+    }
+}
+
+priv fn map_non_2xx_error(
+    provider: openvein.core.ProviderKind,
+    model: str,
+    status: u16,
+    body: str,
+    api_key: str,
+) -> openvein.core.RouterError {
+    let err_res = parse_provider_response(provider, model, status, body)
+    match err_res {
+        .Ok(_) => openvein.core.make_router_err(
+            "provider_http_error",
+            redact_with_key("provider returned HTTP ${status}", api_key),
+            provider,
+            status,
+            openvein.core.is_retryable_status(status),
+        )
+        .Err(e) => scrub_router_error(e, api_key)
+    }
+}
+
+priv fn dispatch_http_stream_target(
+    target: openvein.core.RouteTarget,
+    plan: ProviderHttpPlan,
+    model: str,
+    api_key: str,
+    cap: u64,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let dec = StreamDecoder.new(target.provider)
+    let parse_err: Option<openvein.core.RouterError> = .None
+    let err_seen: u64 = 0u64
+    let stream_res = http_post_provider_stream_with_idle(
+        plan.url,
+        plan.headers.view_of(),
+        plan.body_json,
+        plan.is_local,
+        target.timeout_ms,
+        target.stream_idle_timeout_ms,
+        cap,
+        |body_bytes, elapsed_ms, is_eof| {
+            if parse_err.is_some() {
+                err_seen += body_bytes.len
+                return err_seen < MAX_STREAM_ERROR_BYTES
+            }
+            let res = if is_eof {
+                StreamDecoder.finish_eof(mut dec, elapsed_ms, on_chunk)
+            } else {
+                StreamDecoder.feed_at(mut dec, body_bytes, elapsed_ms, on_chunk)
+            }
+            match res {
+                .Ok(keep) => keep
+                .Err(e) => {
+                    parse_err = .Some(e)
+                    err_seen += body_bytes.len
+                    err_seen < MAX_STREAM_ERROR_BYTES
+                }
+            }
+        },
+    )
+    let http_res = match stream_res {
+        .Ok(res) => res
+        .Err(msg) => {
+            return .Err(openvein.core.make_router_err(
+                "transport_error",
+                redact_with_key(msg, api_key),
+                target.provider,
+                0u16,
+                true,
+            ))
+        }
+    }
+    if http_res.status < 200u16 || http_res.status >= 300u16 {
+        let err = map_non_2xx_error(target.provider, model, http_res.status, http_res.error_body, api_key)
+        err.retry_after_ms = http_res.retry_after_ms
+        return .Err(move err)
+    }
+    if parse_err is .Some(pe) {
+        return .Err(scrub_router_error(pe, api_key))
+    }
+    let has_ttft = dec.has_ttft
+    let out = StreamDecoder.into_response(move dec, target.provider, model)
+    out.raw_status = http_res.status
+    out.latency_ms = http_res.elapsed_ms
+    if !has_ttft { out.ttft_ms = http_res.elapsed_ms }
+    .Ok(out)
+}
+
+priv fn dispatch_http_target(
+    cfg: RouterConfig,
+    target: openvein.core.RouteTarget,
+    req: openvein.core.CompletionRequest,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let api_key = resolve_api_key(target, cfg.vault_path, cfg.vault_passphrase)?
+    let plan = build_provider_plan(target, req, api_key)?
+    let cap = if cfg.max_response_bytes == 0u64 { DEFAULT_MAX_RESPONSE_BYTES } else { cfg.max_response_bytes }
+    let model = target_model_name(target, req)
+    if req.stream {
+        return dispatch_http_stream_target(target, plan, model, api_key, cap, on_chunk)
+    }
+    let http_res = match http_post_provider(
+        plan.url,
+        plan.headers.view_of(),
+        plan.body_json,
+        plan.is_local,
+        target.timeout_ms,
+        cap,
+    ) {
+        .Ok(res) => res
+        .Err(msg) => {
+            return .Err(openvein.core.make_router_err(
+                "transport_error",
+                redact_with_key(msg, api_key),
+                target.provider,
+                0u16,
+                true,
+            ))
+        }
+    }
+    if http_res.status < 200u16 || http_res.status >= 300u16 {
+        let err = map_non_2xx_error(target.provider, model, http_res.status, http_res.body, api_key)
+        err.retry_after_ms = http_res.retry_after_ms
+        return .Err(move err)
+    }
+    let parsed = parse_provider_response(target.provider, model, http_res.status, http_res.body)
+    match parsed {
+        .Ok(resp) => {
+            let out = resp
+            out.raw_status = http_res.status
+            if out.latency_ms == 0u64 { out.latency_ms = http_res.elapsed_ms }
+            .Ok(out)
+        }
+        .Err(e) => .Err(scrub_router_error(e, api_key))
+    }
+}
+
+priv fn finalize_response(
+    cfg: RouterConfig,
+    catalog: ModelCatalog,
+    target: openvein.core.RouteTarget,
+    req: openvein.core.CompletionRequest,
+    move raw_resp: openvein.core.CompletionResponse,
+    started_ms: i64,
+    attempts: u32,
+    fallback_used: bool,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> needs { std.sys.Clock } {
+    let resp = move raw_resp
+    if target.provider == .Anthropic && req.tools.is_empty() && req.response_format is .JsonSchema { name: _, schema_json: _, strict: _ } {
+        let _ = unwrap_anthropic_extraction(mut resp)?
+    }
+    if resp.tool_calls.is_empty() && !(req.response_format is .Text) && cfg.max_validation_retries == 0u32 {
+        let validated = match openvein.core.validate_structured_output_repaired(resp.content, req.response_format) {
+            .Ok(clean) => clean
+            .Err(e) => {
+                return .Err(openvein.core.make_router_err(
+                    "invalid_structured_output",
+                    redact_text(e.detail),
+                    target.provider,
+                    resp.raw_status,
+                    false,
+                ))
+            }
+        }
+        resp.content = move validated.content
+        resp.structured_repairs = move validated.coercions
+    }
+    let cache_only = target.provider == .Anthropic && (resp.usage.cache_write_tokens > 0u64 || resp.usage.cached_tokens > 0u64)
+    if !cache_only && resp.usage.input_tokens == 0u64 && !req.messages.is_empty() {
+        resp.usage.input_tokens = openvein.core.estimate_messages_tokens(req.messages.view_of())
+    }
+    if resp.usage.output_tokens == 0u64 && !resp.content.is_empty() {
+        resp.usage.output_tokens = openvein.core.estimate_tokens(resp.content)
+    }
+    resp.usage = ModelCatalog.meter(catalog, target.provider, resp.model, resp.usage, cfg.custom_prices.view_of())
+    let now = router_now_ms()
+    let elapsed = if now > started_ms { (now - started_ms).to_u64() } else { 0u64 }
+    if resp.latency_ms == 0u64 { resp.latency_ms = elapsed }
+    resp.attempts = attempts
+    resp.fallback_used = fallback_used
+    .Ok(resp)
+}
+
+priv fn sleep_retry_backoff(cfg: RouterConfig, attempt: u32, idx: u64) needs { std.sys.Clock } {
+    if !cfg.retry_sleep_enabled { return }
+    let seed = (idx + 1u64) * 0x517C_C1B7_2722_0A95u64
+    let delay = bloodkit.resilience.backoff_delay_ms(attempt, cfg.retry_base_ms, cfg.retry_max_ms, seed)
+    if delay > 0u64 {
+        std.time.sleep(std.time.millis(delay.to_i64()))
+    }
+}
+
+priv fn wait_retry(cfg: RouterConfig, attempt: u32, idx: u64, delay: u64) -> bool needs { std.sys.Clock } {
+    if delay == 0u64 {
+        sleep_retry_backoff(cfg, attempt, idx)
+        return true
+    }
+    if delay > cfg.retry_max_ms { return false }
+    if cfg.retry_sleep_enabled { std.time.sleep(std.time.millis(delay.to_i64())) }
+    true
+}
+
+priv fn commit_probe(mut breaker: bloodkit.resilience.CircuitBreaker, probe: bloodkit.resilience.CircuitBreaker, attempt: u32) {
+    if attempt == 0u32 { breaker = probe.clone() }
+}
+
+priv fn record_validation(mut breaker: bloodkit.resilience.CircuitBreaker, valid: bool) needs { std.sys.Clock } {
+    if valid {
+        bloodkit.resilience.CircuitBreaker.record_success(mut breaker)
+    } else {
+        bloodkit.resilience.CircuitBreaker.record_failure(mut breaker, router_now_ms())
+    }
+}
+
+priv fn attempt_single_target(
+    mut r: Router,
+    idx: u64,
+    req: openvein.core.CompletionRequest,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+    started_ms: i64,
+    mut total_attempts: u32,
+    is_fallback: bool,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let target = r.config.targets[idx].clone()
+    let now_open = router_now_ms()
+    // Hold a tentative probe. A cooling pool or quota rejection consumes no breaker slot.
+    let probe = r.breakers[idx].clone()
+    if !bloodkit.resilience.CircuitBreaker.allow_request(mut probe, now_open) {
+        return .Err(openvein.core.make_router_err(
+            "circuit_open",
+            "circuit breaker is open for provider target",
+            target.provider,
+            503u16,
+            true,
+        ))
+    }
+    let last_err = openvein.core.make_router_err("target_failed", "target attempt failed", target.provider, 0u16, false)
+    let attempt: u32 = 0u32
+    let rotations = 0u64
+    while attempt <= target.max_retries {
+        let key = choose_key(mut r.keys, idx, mut target, router_now_ms())?
+        total_attempts += 1u32
+        let call_res = if target.provider == .Mock {
+            mock_dispatch_target(target, req, on_chunk, mock_fn)
+        } else {
+            dispatch_http_target(r.config, target, req, on_chunk)
+        }
+        record_key_result(mut r.keys, key, call_res, router_now_ms())
+        match call_res {
+            .Ok(raw_resp) => {
+                commit_probe(mut r.breakers[idx], probe, attempt)
+                let result = finalize_response(r.config, r.routing.catalog, target, req, move raw_resp, started_ms, total_attempts, is_fallback)
+                record_validation(mut r.breakers[idx], result.is_ok())
+                return move result
+            }
+            .Err(err) => {
+                if err.status == 429u16 && !target.api_key_pool.is_empty() {
+                    rotations += 1u64
+                    if rotations < target.api_key_pool.len() { continue }
+                    return .Err(err)
+                }
+                commit_probe(mut r.breakers[idx], probe, attempt)
+                bloodkit.resilience.CircuitBreaker.record_failure(mut r.breakers[idx], router_now_ms())
+                last_err = move err
+                if !last_err.retryable || attempt >= target.max_retries {
+                    break
+                }
+                if !wait_retry(r.config, attempt, idx, last_err.retry_after_ms) { break }
+                attempt += 1u32
+            }
+        }
+    }
+    .Err(move last_err)
+}
+
+priv fn mock_dispatch_target(
+    target: openvein.core.RouteTarget,
+    req: openvein.core.CompletionRequest,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    let res = mock_fn(target, req)
+    if req.stream && res is .Ok(resp) {
+        let _ = replay_response_chunks(resp, 0u64, on_chunk)
+    }
+    res
+}
+
+/// Executes a completion request across configured fallback targets with retries,
+/// per-target circuit breakers, structured JSON output validation, and cost metering.
+/// Registered middleware and attached ledger/telemetry sinks run around dispatch.
+pub fn Router.complete_with_mock(
+    mut r: Router,
+    req: openvein.core.CompletionRequest,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    r.guard_events.clear()
+    if !r.config.trace_enabled { return complete_inner(mut r, req, on_chunk, mock_fn) }
+    let token = Router.start_span(mut r, "llm.completion")
+    let result = complete_inner(mut r, req, on_chunk, mock_fn)
+    finish_completion_trace(mut r, token, result)
+    result
+}
+
+priv fn complete_inner(
+    mut r: Router,
+    req: openvein.core.CompletionRequest,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    if !(req.response_format is .Text) {
+        let _ = precheck_response_format(req.response_format)?
+        // Delay structured streams until the accepted turn. Failed corrections
+        // and the provider's private extraction tool must never reach callers.
+        let result = if r.config.max_validation_retries > 0u32 {
+            complete_structured_with_retries(mut r, req, noop_chunk_cb, mock_fn)
+        } else {
+            route_across_targets(mut r, req, noop_chunk_cb, mock_fn)
+        }
+        if req.stream && result is .Ok(resp) {
+            let _ = replay_response_chunks(resp, 0u64, on_chunk)
+        }
+        return result
+    }
+    if req.stream && guard_output_active(r.config.guardrails) {
+        let result = route_across_targets(mut r, req, noop_chunk_cb, mock_fn)
+        if result is .Ok(resp) { let _ = replay_response_chunks(resp, 0u64, on_chunk) }
+        return result
+    }
+    route_across_targets(mut r, req, on_chunk, mock_fn)
+}
+
+priv fn route_across_targets(
+    mut r: Router,
+    req: openvein.core.CompletionRequest,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    if !router_has_chain(r) {
+        return router_dispatch(mut r, req, on_chunk, mock_fn)
+    }
+    router_complete_chained(mut r, req, on_chunk, mock_fn)
+}
+
+/// Validates, then runs the fallback loop (no middleware).
+priv fn router_dispatch(
+    mut r: Router,
+    req: openvein.core.CompletionRequest,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    if r.config.targets.is_empty() {
+        return .Err(openvein.core.make_router_err(
+            "no_targets",
+            "router has no configured route targets",
+            .Mock,
+            0u16,
+            false,
+        ))
+    }
+    if openvein.core.validate_request_params(req) is .Err(reason) {
+        return .Err(openvein.core.make_router_err("invalid_request", redact_text(reason), .Mock, 400u16, false))
+    }
+    if !r.config.conditions.is_empty() || route_needs_planning(r.config.route_policy, req.model) {
+        return router_complete_routed(mut r, req, on_chunk, mock_fn)
+    }
+    router_run_route_order(mut r, [], req, on_chunk, mock_fn)
+}
+
+/// Executes a non-streaming completion across configured real/local provider targets.
+pub fn Router.complete(
+    mut r: Router,
+    req: openvein.core.CompletionRequest,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let non_stream = req.clone()
+    non_stream.stream = false
+    Router.complete_with_mock(mut r, non_stream, noop_chunk_cb, default_unconfigured_mock)
+}
+
+/// Executes a streaming completion across configured real/local provider targets,
+/// invoking `on_chunk` for each decoded `StreamChunk`.
+pub fn Router.complete_stream(
+    mut r: Router,
+    req: openvein.core.CompletionRequest,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let stream_req = req.clone()
+    stream_req.stream = true
+    Router.complete_with_mock(mut r, stream_req, on_chunk, default_unconfigured_mock)
+}
+
+/// Converts a `CompletionResponse` into a `UsageRecord` and persists it to `UsageLedger`.
+pub fn record_completion_to_ledger(
+    mut ledger: UsageLedger,
+    req: openvein.core.CompletionRequest,
+    res: openvein.core.CompletionResponse,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    UsageLedger.record(mut ledger, UsageRecord {
+        session_id: req.session_id.clone(),
+        user_tag: req.user_tag.clone(),
+        provider: openvein.core.provider_name(res.provider),
+        model: res.model.clone(),
+        input_tokens: res.usage.input_tokens,
+        output_tokens: res.usage.output_tokens,
+        cached_tokens: res.usage.cached_tokens,
+        cost_usd_micros: res.usage.cost_usd_micros,
+        latency_ms: res.latency_ms,
+        ttft_ms: res.ttft_ms,
+        status: res.raw_status,
+        fallback_used: res.fallback_used,
+        ts_ms: router_wall_ms(),
+    })?
+}

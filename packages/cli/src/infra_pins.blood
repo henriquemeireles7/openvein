@@ -1,0 +1,11 @@
+namespace openvein.cli
+
+/// Linked bloodkit/clot deps as `name@rev12`, sorted; a test holds this equal to package.lock.
+priv const INFRA_PINS: str = "bloodkit.http@4321c17593df bloodkit.mcp@4321c17593df bloodkit.otel_sink@4321c17593df bloodkit.proc@ac4aa1082b2e bloodkit.resilience@4321c17593df bloodkit.sqlite@4321c17593df bloodkit.vault@4321c17593df clot.lib@3f3bc989e930"
+
+/// Workspace packages, then every pinned infra dep with its locked git rev.
+priv fn infra_packages() -> Vec<str> {
+    let out: Vec<str> = [openvein.core.package_name(), openvein.router.package_name(), openvein.pi.package_name()]
+    for pin in INFRA_PINS.split(" ") { out.push(pin.clone()) }
+    out
+}

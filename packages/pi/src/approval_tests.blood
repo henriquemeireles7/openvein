@@ -1,0 +1,48 @@
+namespace openvein.pi
+
+priv fn appr_cfg() -> PiAgentConfig {
+    PiAgentConfig {
+        workspace_root: "/tmp/ov-unused",
+        session_id: "appr-1",
+        model: "mock-main",
+        custom_tools: [openvein.core.ToolDef {
+            name: "send_invoice", description: "Test-only invoice callback", requires_approval: true,
+        }],
+    }
+}
+
+test "money gate detects escaped arguments and preserves tool identity" {
+    let cfg = appr_cfg()
+    cfg.custom_tools[0u64].requires_approval = false
+    cfg.enforce_money_gate = true
+    let calls = [openvein.core.ToolCall { id: "one", name: "send_invoice", arguments_json: "{}" }]
+    assert approval_required(cfg, calls[0u64], cfg.custom_tools[0u64])
+    let other = openvein.core.ToolCall { id: "two", name: "run", arguments_json: "{\"op\":\"mon\\u0065y_gate\"}" }
+    assert approval_money_action(other)
+    let ctx = tool_context(cfg, 1u32, other)
+    assert ctx.session_id == cfg.session_id && ctx.tool_call_id == "two"
+    assert ctx.idempotency_key.len() == 64u64 && ctx.idempotency_key != tool_context(cfg, 2u32, other).idempotency_key
+}
+
+test "parallel read batches preserve result order and reject write or duplicate before dispatch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-batch-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let ws = td.path().clone()
+        let cfg = PiAgentConfig { workspace_root: ws.clone() }
+        st_write(ws, "test.txt", "hello")
+        let calls = [
+            openvein.core.ToolCall { id: "one", name: "read", arguments_json: "{\"path\":\"test.txt\"}" },
+            openvein.core.ToolCall { id: "two", name: "glob", arguments_json: "{\"pattern\":\"*\"}" },
+        ]
+        let .Ok(results) = run_read_only_batch(cfg, calls) else { assert false
+            return }
+        assert results.len() == 2u64 && results[0u64].ok && results[0u64].output.contains("hello")
+        assert results[1u64].tool_call_id == "two" && results[1u64].ok
+        calls[1u64].id = "one"
+        assert run_read_only_batch(cfg, calls) is .Err(_)
+        calls[1u64].id = "two"
+        calls[1u64].name = "write"
+        assert run_read_only_batch(cfg, calls) is .Err(_)
+    }
+}

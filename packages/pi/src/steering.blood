@@ -1,0 +1,44 @@
+namespace openvein.pi
+
+/// One UTF-8 message per line in a trusted, host-owned append-only inbox.
+/// Set cursor to the number already acknowledged when resuming.
+@derive(std.Json, Eq, Show)
+pub struct SteeringInbox {
+    pub path: str = ""
+    pub cursor: u64 = 0u64
+}
+
+pub fn poll_steering(mut inbox: SteeringInbox) -> Result<Vec<openvein.core.Message>, str> needs { std.sys.Fs } {
+    let out: Vec<openvein.core.Message> = []
+    if inbox.path.is_empty() { return .Ok(out) }
+    let bytes = try std.sys.Fs.read_regular_bounded_nofollow(inbox.path, 65536u64)
+    let .Ok(buf) = bytes else { return .Err("steering inbox unreadable") }
+    let text = buf.to_str() catch { std.Malformed { .. } => return .Err("invalid steering message") }
+    let rows = text.lines()
+    if rows.len() < inbox.cursor { return .Err("steering inbox truncated") }
+    let final = if text.ends_with("\n") || rows.is_empty() { rows.len() } else { rows.len() - 1u64 }
+    while inbox.cursor < final {
+        let line = rows[inbox.cursor].trim()
+        if !line.is_empty() { out.push(openvein.core.msg_user(openvein.router.redact_text(line))) }
+        inbox.cursor += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn agent_start_messages(system: str, history: [openvein.core.Message], prompt: str) -> Vec<openvein.core.Message> {
+    let out = Vec.with_capacity<openvein.core.Message>(history.len + 2u64)
+    out.push(openvein.core.msg_system(system))
+    for m in history {
+        if m.role == .User || m.role == .Assistant { out.push(m.clone()) }
+    }
+    out.push(openvein.core.msg_user(prompt))
+    out
+}
+
+
+priv fn agent_steer(mut st: AgentLoopState) -> Result<(), str> needs { std.sys.Fs } {
+    if st.steps == 0u32 || st.steering.path.is_empty() { return .Ok(()) }
+    let msgs = poll_steering(mut st.steering)?
+    for msg in msgs { st.messages.push(msg.clone()) }
+    .Ok(())
+}

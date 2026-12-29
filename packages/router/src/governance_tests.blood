@@ -1,0 +1,345 @@
+namespace openvein.router
+
+test "virtual keys: reject tampering, scope mismatch, overcommit and replay" {
+    provide { std.sys.Host } {
+        let l = UsageLedger.open_memory()?
+        defer UsageLedger.close(move l)
+        let .Ok(token) = UsageLedger.create_key(mut l,KeyPolicy { label:"trial", allowed_models:"mini,small", max_budget_micros:10i64, max_parallel:2i64 }) else { assert false; return }
+        let now = 3100000000i64
+        assert UsageLedger.reserve(mut l,"${token}x","mini",1i64,1i64,now) is .Err(_)
+        assert UsageLedger.reserve(mut l,token,"min",1i64,1i64,now) is .Err(_)
+        let .Ok(h) = UsageLedger.reserve(mut l,token,"mini",5i64,8i64,now) else { assert false; return }
+        assert UsageLedger.reserve(mut l,token,"small",1i64,3i64,now) is .Err(_)
+        let rec = UsageRecord { session_id:"one", provider:"mock", model:"mini", cost_usd_micros:5u64 }
+        assert UsageLedger.settle(mut l,h,rec)
+        assert !UsageLedger.settle(mut l,h,rec)
+        assert UsageLedger.window_spend_micros(mut l,h.key_id,0i64)? == 5i64
+        assert UsageLedger.reserve(mut l,token,"mini",1i64,6i64,now) is .Err(_)
+        let .Ok(new_hold) = UsageLedger.reserve(mut l,token,"mini",1i64,6i64,now + 86400001i64) else { assert false; return }
+        assert UsageLedger.revoke_key(mut l,new_hold.key_id)?
+        assert UsageLedger.reserve(mut l,token,"mini",1i64,0i64,now) is .Err(_)
+    }
+}
+
+test "virtual keys: RPM, TPM and parallel limits across the one-minute boundary" {
+    provide { std.sys.Host } {
+        let l = UsageLedger.open_memory()?
+        defer UsageLedger.close(move l)
+        let .Ok(token) = UsageLedger.create_key(mut l, KeyPolicy { label:"offline",allowed_models:"mock",rpm_limit:2i64,tpm_limit:20i64 }) else { assert false; return }
+        let now = 3100000000i64
+        let rec = UsageRecord { session_id:"one",provider:"mock",model:"mock",input_tokens:5u64 }
+        let .Ok(first) = UsageLedger.reserve(mut l,token,"mock",8i64,0i64,now) else { assert false; return }
+        assert UsageLedger.reserve(mut l,token,"mock",5i64,0i64,now) is .Err(_)
+        assert UsageLedger.settle(mut l,first,rec)
+        assert UsageLedger.reserve(mut l,token,"mock",16i64,0i64,now) is .Err(_)
+        let .Ok(second) = UsageLedger.reserve(mut l,token,"mock",5i64,0i64,now) else { assert false; return }
+        assert UsageLedger.settle(mut l,second,rec)
+        assert UsageLedger.reserve(mut l,token,"mock",1i64,0i64,now + 59999i64) is .Err(_)
+        assert UsageLedger.reserve(mut l,token,"mock",5i64,0i64,now + 60000i64) is .Ok(_)
+        assert UsageLedger.usage_by_model(mut l)?[0u64].calls == 2i64
+    }
+}
+
+test "gateway refuses unpaid cloud work before dispatch and protects cached data" {
+    provide { std.sys.Host } {
+        let c = ResponseCache.open(ResponseCacheConfig {})?
+        defer ResponseCache.close(move c)
+        let l = UsageLedger.open_memory()?
+        defer UsageLedger.close(move l)
+        let .Ok(key) = UsageLedger.create_key(mut l,KeyPolicy {label:"zero",allowed_models:"gpt-4o,mock"}) else { assert false; return }
+        let r = Router.new(RouterConfig {targets:[openvein.core.RouteTarget {provider:.OpenAI,model:"gpt-4o"}]})
+        let req = bloodkit.http.HttpRequest {
+            auth_header:"Bearer ${key}", method:"POST", path:"/v1/chat/completions",
+            body:"{\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}",
+        }
+        let deny = gov_handle(mut l,mut c,mut r,req,"one")
+        assert deny.status == 429u16 && deny.body.contains("budget_exceeded")
+        assert r.total_requests == 0u64 && c.stats.misses == 0u64
+        req.path = "/v1/embeddings"
+        assert gov_handle(mut l,mut c,mut r,req,"two").status == 403u16
+        req.auth_header = ""
+        assert gov_handle(mut l,mut c,mut r,req,"three").status == 401u16
+    }
+}
+
+priv fn assert_spend_parity(mut l: UsageLedger, kids: [str], sinces: [i64]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for s in sinces {
+        for kid in kids {
+            let p: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(kid), bloodkit.sqlite.sql_int(s)]
+            let rs = l.db.query_params("SELECT COALESCE(SUM(cost_usd_micros),0) FROM usage_events WHERE key_id=?1 AND ts_ms>=?2", p.view_of())?
+            let want = bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64)
+            let got = UsageLedger.window_spend_micros(mut l, kid, s)?
+            assert got == want
+        }
+    }
+}
+
+priv fn seed_pre_v18_ledger(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = bloodkit.sqlite.open_wal_db(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE usage_events (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, user_tag TEXT NOT NULL DEFAULT '', provider TEXT NOT NULL, model TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cached_tokens INTEGER NOT NULL DEFAULT 0, cost_usd_micros INTEGER NOT NULL DEFAULT 0, latency_ms INTEGER NOT NULL DEFAULT 0, ttft_ms INTEGER NOT NULL DEFAULT 0, status INTEGER NOT NULL DEFAULT 200, fallback_used INTEGER NOT NULL DEFAULT 0, ts_ms INTEGER NOT NULL DEFAULT 0, key_id TEXT NOT NULL DEFAULT '', inference_id TEXT NOT NULL DEFAULT '', function_name TEXT NOT NULL DEFAULT '', variant_name TEXT NOT NULL DEFAULT '')")?
+    let _ = db.exec("CREATE TABLE virtual_keys (key_id TEXT PRIMARY KEY,label TEXT NOT NULL,key_hash TEXT UNIQUE NOT NULL,allowed_models TEXT NOT NULL,max_budget_micros INTEGER NOT NULL,budget_window TEXT NOT NULL,rpm_limit INTEGER NOT NULL,tpm_limit INTEGER NOT NULL,max_parallel INTEGER NOT NULL,revoked INTEGER NOT NULL DEFAULT 0)")?
+    let _ = db.exec("CREATE TABLE reservations (request_id TEXT PRIMARY KEY,key_id TEXT NOT NULL,ts_ms INTEGER NOT NULL,tokens INTEGER NOT NULL,cost INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE feedback_events (inference_id TEXT PRIMARY KEY,score REAL NOT NULL CHECK(score>=0 AND score<=1))")?
+    let _ = db.exec("CREATE TABLE trace_spans (trace_id TEXT NOT NULL, span_id TEXT NOT NULL, parent_id TEXT NOT NULL, name TEXT NOT NULL, started_us INTEGER NOT NULL, duration_us INTEGER NOT NULL, cost INTEGER NOT NULL, ok INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(trace_id, span_id))")?
+    let _ = db.exec("PRAGMA user_version = 17")?
+    let _ = db.exec("INSERT INTO usage_events(session_id,provider,model,cost_usd_micros,ts_ms,key_id) VALUES ('s','p','m',11,-3600001,'ka'),('s','p','m',13,-3600000,'ka'),('s','p','m',17,-60001,'ka'),('s','p','m',19,-60000,'ka'),('s','p','m',23,-1,'ka'),('s','p','m',29,0,'ka'),('s','p','m',31,1,'ka'),('s','p','m',37,59999,'ka'),('s','p','m',41,60000,'ka'),('s','p','m',43,3599999,'ka'),('s','p','m',47,3600000,'ka'),('s','p','m',53,3600001,'ka'),('s','p','m',59,100,'')")?
+}
+
+test "key_spend rollups: exact parity across boundaries, negative ts, legacy backfill, deletes and updates" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-gov-ks-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "ledger.db")
+        seed_pre_v18_ledger(path.clone())?
+
+        let l = UsageLedger.open(path.clone())?
+        defer UsageLedger.close(move l)
+
+        let kids: Vec<str> = ["ka", "kb", "none", ""]
+        let sinces: Vec<i64> = [
+            -4_000_000i64, -3_600_001i64, -3_600_000i64, -60_001i64, -60_000i64,
+            -59_999i64, -5i64, -1i64, 0i64, 1i64, 59_999i64, 60_000i64,
+            60_001i64, 3_599_999i64, 3_600_000i64, 3_600_001i64, 7_200_000i64,
+        ]
+        // 1. Backfilled legacy rows (including negative/zero/boundary ts_ms and empty key_id)
+        assert_spend_parity(mut l, kids.view_of(), sinces.view_of())?
+
+        // 2. Live trigger inserts across negative, zero, minute/hour boundaries and zero-cost rows
+        let batch: Vec<UsageRecord> = [
+            UsageRecord { key_id: "ka", session_id: "s", provider: "p", model: "m", cost_usd_micros: 0u64, ts_ms: 60_000i64 },
+            UsageRecord { key_id: "ka", session_id: "s", provider: "p", model: "m", cost_usd_micros: 7u64, ts_ms: -60_000i64 },
+            UsageRecord { key_id: "ka", session_id: "s", provider: "p", model: "m", cost_usd_micros: 101u64, ts_ms: 3_660_000i64 },
+            UsageRecord { key_id: "kb", session_id: "s", provider: "p", model: "m", cost_usd_micros: 202u64, ts_ms: -1i64 },
+            UsageRecord { key_id: "kb", session_id: "s", provider: "p", model: "m", cost_usd_micros: 303u64, ts_ms: 0i64 },
+        ]
+        let _ = UsageLedger.record_batch(mut l, batch.view_of())?
+        assert_spend_parity(mut l, kids.view_of(), sinces.view_of())?
+
+        // 3. DELETE and UPDATE triggers (cost change, bucket move, key move, blank key transitions)
+        let _ = l.db.exec("DELETE FROM usage_events WHERE key_id='ka' AND ts_ms=-1")?
+        let _ = l.db.exec("UPDATE usage_events SET cost_usd_micros=500 WHERE key_id='ka' AND ts_ms=60000")?
+        let _ = l.db.exec("UPDATE usage_events SET ts_ms=3600005 WHERE key_id='ka' AND ts_ms=59999")?
+        let _ = l.db.exec("UPDATE usage_events SET key_id='kb' WHERE key_id='ka' AND ts_ms=3600000")?
+        let _ = l.db.exec("UPDATE usage_events SET key_id='' WHERE key_id='kb' AND ts_ms=-1")?
+        let _ = l.db.exec("UPDATE usage_events SET key_id='kb' WHERE key_id='' AND ts_ms=100")?
+        assert_spend_parity(mut l, kids.view_of(), sinces.view_of())?
+    }
+}
+
+priv fn make_boundary_batch(count: u64, base_ts: i64, prefix: str) -> Vec<UsageRecord> {
+    let out = Vec.with_capacity<UsageRecord>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let kid = if i % 7u64 == 0u64 {
+            ""
+        } else if i % 3u64 == 0u64 {
+            "k:special|1'2\"${prefix}"
+        } else if i % 2u64 == 0u64 {
+            "ka"
+        } else {
+            "kb"
+        }
+        let cost = if i % 5u64 == 0u64 { 0u64 } else { (i + 1u64) * 13u64 }
+        let ts = if i % 4u64 == 0u64 {
+            -base_ts - (i.to_i64() * 30_000i64) - 1i64
+        } else {
+            base_ts + ((count - i).to_i64() * 60_000i64) - 1i64
+        }
+        out.push(UsageRecord {
+            key_id: kid,
+            session_id: "s-batch",
+            provider: "mock",
+            model: "m",
+            cost_usd_micros: cost,
+            ts_ms: ts,
+        })
+        i += 1u64
+    }
+    out
+}
+
+test "key_spend coalesced record_batch: boundary sizes, negative ts, accumulation, rollback and external WAL writer" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-gov-batch-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "ledger.db")
+        let l = UsageLedger.open(path.clone())?
+        defer UsageLedger.close(move l)
+
+        let special = "k:special|1'2\"a"
+        let kids: Vec<str> = ["ka", "kb", special.clone(), "", "missing"]
+        let sinces: Vec<i64> = [
+            -10_000_000i64, -3_600_001i64, -3_600_000i64, -60_001i64, -60_000i64,
+            -1i64, 0i64, 1i64, 59_999i64, 60_000i64, 3_599_999i64, 3_600_000i64,
+            3_600_001i64, 20_000_000i64,
+        ]
+
+        // 1. Straddle coalesce threshold (4) and 32-row chunk boundary (0,1,3,4,31,32,33,65)
+        let sizes: Vec<u64> = [0u64, 1u64, 3u64, 4u64, 31u64, 32u64, 33u64, 65u64]
+        for sz in sizes {
+            let batch = make_boundary_batch(sz, 60_000i64, "a")
+            assert UsageLedger.record_batch(mut l, batch.view_of())? == sz
+            assert_spend_parity(mut l, kids.view_of(), sinces.view_of())?
+        }
+
+        // 2. Second pass accumulates onto existing buckets (ON CONFLICT adds rather than overwrites)
+        let again = make_boundary_batch(70u64, 60_000i64, "a")
+        assert UsageLedger.record_batch(mut l, again.view_of())? == 70u64
+        assert_spend_parity(mut l, kids.view_of(), sinces.view_of())?
+
+        // 3. Mid-batch constraint failure rolls back rows, key_spend, and restores trg_key_spend_ins
+        UsageLedger.record(mut l, UsageRecord {
+            key_id: "ka",
+            session_id: "s-dup",
+            provider: "mock",
+            model: "m",
+            cost_usd_micros: 42u64,
+            ts_ms: 120_000i64,
+            inference_id: "inf-dup-1",
+        })?
+        let before_count_rs = l.db.query("SELECT COUNT(*) FROM usage_events")?
+        let before_count = bloodkit.sqlite.row_i64(before_count_rs.rows[0u64], 0u64)
+        let bad = make_boundary_batch(40u64, 0i64, "a")
+        bad[35u64].inference_id = "inf-dup-1"
+        let bad_res = try UsageLedger.record_batch(mut l, bad.view_of())
+        assert bad_res is .Err(.Constraint)
+        let after_count_rs = l.db.query("SELECT COUNT(*) FROM usage_events")?
+        assert bloodkit.sqlite.row_i64(after_count_rs.rows[0u64], 0u64) == before_count
+        let trig_rs = l.db.query("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name='trg_key_spend_ins'")?
+        assert bloodkit.sqlite.row_i64(trig_rs.rows[0u64], 0u64) == 1i64
+        assert_spend_parity(mut l, kids.view_of(), sinces.view_of())?
+
+        // 4. External WAL connection with pre-prepared statements + raw INSERT/UPDATE/DELETE
+        let ext = bloodkit.sqlite.open_wal_db(path.clone())?
+        defer bsqlite.Database.close(move ext)
+        let ext_sel = ext.prepare("SELECT COUNT(*) FROM usage_events")?
+        defer bloodkit.sqlite.finish_statement_quiet(move ext_sel, mut ext)
+        let ext_ins = ext.prepare("INSERT INTO usage_events(session_id,provider,model,cost_usd_micros,ts_ms,key_id) VALUES ('ext','mock','m',777,-60001,'ka')")?
+        defer bloodkit.sqlite.finish_statement_quiet(move ext_ins, mut ext)
+        while ext_sel.step(mut ext)? is .Row { () }
+
+        let big = make_boundary_batch(64u64, 3_600_000i64, "a")
+        assert UsageLedger.record_batch(mut l, big.view_of())? == 64u64
+
+        ext_sel.reset(mut ext)?
+        while ext_sel.step(mut ext)? is .Row { () }
+        ext_ins.reset(mut ext)?
+        while ext_ins.step(mut ext)? is .Row { () }
+        let _ = ext.exec("UPDATE usage_events SET cost_usd_micros=999, ts_ms=3600001 WHERE session_id='ext'")?
+        let _ = ext.exec("DELETE FROM usage_events WHERE key_id='kb' AND ts_ms<0")?
+        assert_spend_parity(mut l, kids.view_of(), sinces.view_of())?
+
+        // 5. Verify all 17 columns round-trip identically on chunked (idx 0) and remainder (idx 32) rows
+        let rt_batch = Vec.with_capacity<UsageRecord>(33u64)
+        let ri: u64 = 0u64
+        while ri < 33u64 {
+            rt_batch.push(UsageRecord {
+                inference_id: "rt-${ri}",
+                function_name: "fn-${ri}",
+                variant_name: "var-${ri}",
+                key_id: "ka",
+                session_id: "rt-sess",
+                user_tag: "tag-${ri}",
+                provider: "mock",
+                model: "m-rt",
+                input_tokens: 10u64 + ri,
+                output_tokens: 20u64 + ri,
+                cached_tokens: 3u64,
+                cost_usd_micros: 50u64,
+                latency_ms: 70u64 + ri,
+                ttft_ms: 15u64,
+                status: 201u16,
+                fallback_used: ri % 2u64 == 1u64,
+                ts_ms: 120_000i64 + ri.to_i64(),
+            })
+            ri += 1u64
+        }
+        assert UsageLedger.record_batch(mut l, rt_batch.view_of())? == 33u64
+        let rt_tot = UsageLedger.session_totals(mut l, "rt-sess")?
+        assert rt_tot.calls == 33u64 && rt_tot.cost_usd_micros == 1650u64 && rt_tot.fallback_calls == 16u64
+        let rt_rs = l.db.query("SELECT user_tag, latency_ms, ttft_ms, status, function_name, variant_name FROM usage_events WHERE inference_id='rt-32'")?
+        assert rt_rs.rows.len() == 1u64
+        assert bloodkit.sqlite.row_str(rt_rs.rows[0u64], 0u64) == "tag-32"
+        assert bloodkit.sqlite.row_i64(rt_rs.rows[0u64], 1u64) == 102i64
+        assert bloodkit.sqlite.row_i64(rt_rs.rows[0u64], 2u64) == 15i64
+        assert bloodkit.sqlite.row_i64(rt_rs.rows[0u64], 3u64) == 201i64
+        assert bloodkit.sqlite.row_str(rt_rs.rows[0u64], 4u64) == "fn-32"
+        assert bloodkit.sqlite.row_str(rt_rs.rows[0u64], 5u64) == "var-32"
+        assert_spend_parity(mut l, kids.view_of(), sinces.view_of())?
+    }
+}
+
+test "governance reserve and settle retry through concurrent WAL writer lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ov-gov-lock-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "ledger.db")
+        let l = UsageLedger.open(path.clone())?
+        defer UsageLedger.close(move l)
+        let .Ok(token) = UsageLedger.create_key(mut l, KeyPolicy {
+            label: "contend",
+            allowed_models: "mini",
+            max_budget_micros: 1_000i64,
+            max_parallel: 4i64,
+        }) else { assert false; return }
+        // Force immediate Busy so only begin_immediate_retry backoff can ride out the 100ms lock.
+        l.db.set_busy_timeout(std.time.millis(1i64))
+        let now = 3_100_000_000i64
+        // Signal via TempDir sentinel right after BEGIN IMMEDIATE so reserve/settle always hit Busy.
+        let ready1 = std.path.join(dir.path(), "lock1.ready")
+        let ready1_child = ready1.clone()
+        let hold_path_1 = path.clone()
+        let hold_res: Result<Reservation, str> = .Err("unset")
+        scope {
+            let holder = fork {
+                let ldb = bloodkit.sqlite.open_wal_db(hold_path_1)?
+                defer bsqlite.Database.close(move ldb)
+                let _ = ldb.exec("BEGIN IMMEDIATE")?
+                let _ = try std.sys.Fs.write(ready1_child, [49u8])
+                std.time.sleep(std.time.millis(100i64))
+                let _ = ldb.exec("COMMIT")?
+            }
+            let wait1: u64 = 0u64
+            while wait1 < 2_000u64 && !(std.sys.Fs.exists(ready1) ?? false) {
+                std.time.sleep(std.time.millis(1i64))
+                wait1 += 1u64
+            }
+            hold_res = UsageLedger.reserve(mut l, token.clone(), "mini", 10i64, 50i64, now)
+            let _ = std.tasks.Task.join(move holder)
+        }
+        let .Ok(h) = hold_res else { assert false; return }
+        let retries_after_reserve = l.stats.retries
+        assert retries_after_reserve > 0u64
+
+        let ready2 = std.path.join(dir.path(), "lock2.ready")
+        let ready2_child = ready2.clone()
+        let hold_path_2 = path.clone()
+        let settled = false
+        scope {
+            let holder = fork {
+                let ldb = bloodkit.sqlite.open_wal_db(hold_path_2)?
+                defer bsqlite.Database.close(move ldb)
+                let _ = ldb.exec("BEGIN IMMEDIATE")?
+                let _ = try std.sys.Fs.write(ready2_child, [49u8])
+                std.time.sleep(std.time.millis(100i64))
+                let _ = ldb.exec("COMMIT")?
+            }
+            let wait2: u64 = 0u64
+            while wait2 < 2_000u64 && !(std.sys.Fs.exists(ready2) ?? false) {
+                std.time.sleep(std.time.millis(1i64))
+                wait2 += 1u64
+            }
+            settled = UsageLedger.settle(mut l, h.clone(), UsageRecord {
+                session_id: "lock-s",
+                provider: "mock",
+                model: "mini",
+                cost_usd_micros: 45u64,
+            })
+            let _ = std.tasks.Task.join(move holder)
+        }
+        assert settled
+        assert l.stats.retries > retries_after_reserve
+        assert UsageLedger.window_spend_micros(mut l, h.key_id, 0i64)? == 45i64
+    }
+}

@@ -1,0 +1,74 @@
+namespace openvein.cli
+
+priv const ROUTE_TEST_CATALOG: str = "{\"models\":[{\"provider\":\"mock\",\"model_prefix\":\"mock-pricey\",\"input_per_1m_micros\":9000000,\"output_per_1m_micros\":30000000},{\"provider\":\"mock\",\"model_prefix\":\"mock-cheap\",\"input_per_1m_micros\":100000,\"output_per_1m_micros\":400000},{\"provider\":\"mock\",\"model_prefix\":\"mock-mid\",\"input_per_1m_micros\":1000000,\"output_per_1m_micros\":2000000}]}"
+
+priv fn route_cli(args: Vec<str>) -> (i32, str)
+    needs { std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+{
+    run_cli(args.view_of())
+}
+
+test "cli route: :floor plans cheapest catalog target and --run meters it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("openvein-route-cli")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "catalog.json")
+        std.sys.write_text(path, ROUTE_TEST_CATALOG)?
+        let base: Vec<str> = ["route", "--catalog", path, "--model", "auto:floor",
+            "--target", "mock:mock-pricey", "--target", "mock:mock-cheap", "--target", "mock:mock-mid"]
+        let (code, out) = route_cli(base.clone())
+        assert code == 0i32
+        assert out.contains("\"sort\":\"floor\"")
+        assert out.contains("\"order\":[\"mock:mock-cheap\",\"mock:mock-mid\",\"mock:mock-pricey\"]")
+        assert out.contains("\"catalog_overrides\":3")
+
+        let run_args = base.clone()
+        run_args.push("--run")
+        let (rc, rout) = route_cli(run_args)
+        assert rc == 0i32
+        assert rout.contains("\"served_by\":\"mock:mock-cheap\"")
+
+        let capped = base.clone()
+        capped.push("--max-input")
+        capped.push("50000")
+        let (cc, cout) = route_cli(capped)
+        assert cc == 3i32
+        assert cout.contains("no_eligible_targets")
+    }
+}
+
+test "cli route: zdr filters cloud targets, --run refuses cloud, bad input fails closed" {
+    provide { std.sys.Host } {
+        let zdr: Vec<str> = ["route", "--zdr", "--target", "openai:gpt-4o-mini", "--target", "ollama:llama3.2:3b"]
+        let (code, out) = route_cli(zdr)
+        assert code == 0i32
+        assert out.contains("\"order\":[\"ollama:llama3.2:3b\"]")
+        assert out.contains("\"policy_skipped\":1")
+
+        let cloud: Vec<str> = ["route", "--run", "--target", "openai:gpt-4o-mini"]
+        let (cc, cout) = route_cli(cloud)
+        assert cc == 2i32
+        assert cout.contains("$0 policy")
+
+        let none: Vec<str> = ["route"]
+        assert route_cli(none).0 == 2i32
+        let bad_target: Vec<str> = ["route", "--target", "nocolon"]
+        assert route_cli(bad_target).0 == 2i32
+        let missing: Vec<str> = ["route", "--catalog", "/nonexistent/openvein-catalog.json", "--target", "mock:m"]
+        let (mc, mout) = route_cli(missing)
+        assert mc == 2i32
+        assert mout.contains("invalid_catalog")
+    }
+}
+
+test "cli route: --synthetic 16 ranks with bench timing" {
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["route", "--synthetic", "16", "--model", "auto:floor", "--bench-iters", "50"]
+        let (code, out) = route_cli(args)
+        assert code == 0i32
+        assert out.contains("\"targets\":16")
+        assert out.contains("\"rank_iters\":50")
+        let too_many: Vec<str> = ["route", "--synthetic", "65"]
+        assert route_cli(too_many).0 == 2i32
+    }
+}

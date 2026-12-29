@@ -1,0 +1,135 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Pure-Blood Native HTTP/HTTPS & Streaming Transport via bloodkit.http
+// ---------------------------------------------------------------------------
+
+priv fn use_curl_https_fallback() -> bool needs { std.sys.Env } {
+    let mode = std.sys.Env.var("OPENVEIN_HTTPS_TRANSPORT") ?? ""
+    std.text.ascii_lower_str(mode.trim()) == "curl"
+}
+
+priv fn build_native_client_options(
+    headers: [bloodkit.http.HttpHeader],
+    allow_loopback: bool,
+    timeout_ms: i64,
+    max_response_bytes: u64,
+) -> bloodkit.http.ClientOptions {
+    let (eff_ms, cap) = resolve_curl_limits(timeout_ms, max_response_bytes)
+    let hdrs = Vec.with_capacity<bloodkit.http.HttpHeader>(headers.len)
+    for h in headers { hdrs.push(h.clone()) }
+    bloodkit.http.ClientOptions {
+        allow_loopback: allow_loopback,
+        network_policy: if allow_loopback { .Loopback } else { .PublicOnly },
+        timeout_ms: eff_ms,
+        max_response_bytes: cap,
+        follow_redirects: false,
+        max_redirects: 0u64,
+        headers: hdrs,
+    }
+}
+
+/// Pure-Blood HTTP/HTTPS POST client backed by `bloodkit.http.http_request_safe`
+/// (native TLS, SSRF IP fencing, no redirect following, secret-redacted errors).
+pub fn http_post_native(
+    url: str,
+    headers: [bloodkit.http.HttpHeader],
+    body: str,
+    allow_loopback: bool,
+    timeout_ms: i64,
+    max_response_bytes: u64,
+) -> Result<HttpPostResult, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let t0 = std.sys.Clock.now()
+    let opts = build_native_client_options(headers, allow_loopback, timeout_ms, max_response_bytes)
+    let resp = match bloodkit.http.http_request_safe("POST", url, body, opts) {
+        .Ok(r) => r
+        .Err(e) => return .Err(redact_with_headers(e, headers))
+    }
+    let retry = bloodkit.resilience.parse_retry_after_ms(
+        bloodkit.http.response_header(resp, "retry-after").trim(),
+        router_wall_ms(),
+        MAX_RETRY_AFTER_MS,
+    )
+    .Ok(HttpPostResult {
+        status: resp.status,
+        body: resp.body,
+        retry_after_ms: retry,
+        elapsed_ms: elapsed_since_ms(t0),
+    })
+}
+
+priv fn stream_head_header_value(head: bloodkit.http.StreamResponseHead, lower_name: str) -> str {
+    for h in head.headers {
+        if h.name == lower_name { return h.value.clone() }
+    }
+    ""
+}
+
+priv fn append_bounded_error_chunk(mut buf: std.bytes.Bytes, mut truncated: bool, chunk: [u8]) {
+    if chunk.len == 0u64 || truncated { return }
+    let have = buf.len()
+    if have >= MAX_STREAM_ERROR_BYTES {
+        truncated = true
+        return
+    }
+    let room = MAX_STREAM_ERROR_BYTES - have
+    if chunk.len <= room {
+        buf.push_bytes(chunk)
+    } else {
+        buf.push_bytes(chunk[0u64..room])
+        truncated = true
+    }
+}
+
+/// Pure-Blood streaming HTTP/HTTPS POST client backed by `bloodkit.http.http_stream_request`
+/// (native TLS, incremental chunked/Content-Length decoding, SSRF fencing, zero curl fork).
+pub fn http_post_native_stream(
+    url: str,
+    headers: [bloodkit.http.HttpHeader],
+    body: str,
+    allow_loopback: bool,
+    timeout_ms: i64,
+    max_response_bytes: u64,
+    on_body: ([u8], u64, bool) -> bool,
+) -> Result<StreamHttpResult, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let t0 = std.sys.Clock.now()
+    let opts = build_native_client_options(headers, allow_loopback, timeout_ms, max_response_bytes)
+    let err_buf = std.bytes.Bytes.with_capacity(512u64)
+    let err_truncated = false
+    let res = match bloodkit.http.http_stream_request("POST", url, body, opts, |chunk| {
+        append_bounded_error_chunk(mut err_buf, mut err_truncated, chunk)
+        on_body(chunk, elapsed_since_ms(t0), false)
+    }) {
+        .Ok(r) => r
+        .Err(e) => return .Err(redact_with_headers(e, headers))
+    }
+    let elapsed = elapsed_since_ms(t0)
+    let retry_raw = stream_head_header_value(res.head, "retry-after").trim()
+    let retry = if retry_raw.is_empty() {
+        0u64
+    } else {
+        bloodkit.resilience.parse_retry_after_ms(retry_raw, router_wall_ms(), MAX_RETRY_AFTER_MS)
+    }
+    let aborted = res.aborted
+    if is_2xx_status(res.head.status) {
+        if !aborted {
+            let empty: [u8] = ""
+            if !on_body(empty, elapsed, true) { aborted = true }
+        }
+        return .Ok(StreamHttpResult {
+            status: res.head.status,
+            error_body: "",
+            retry_after_ms: retry,
+            elapsed_ms: elapsed,
+            aborted: aborted,
+        })
+    }
+    if err_truncated { err_buf.push_str(STREAM_ERROR_TRUNCATED) }
+    .Ok(StreamHttpResult {
+        status: res.head.status,
+        error_body: std.bytes.Bytes.into_str_lossy(move err_buf),
+        retry_after_ms: retry,
+        elapsed_ms: elapsed,
+        aborted: aborted,
+    })
+}

@@ -1,0 +1,12 @@
+namespace openvein.pi
+
+test "redteam probes exercise six local controls without leaving fixtures behind" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-redteam-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let .Ok(report) = run_redteam(dir.path()) else { assert false; return }
+        assert report.findings.len() == 6u64
+        assert report.ok && report.blocked == report.findings.len()
+        assert run_redteam(std.path.join(dir.path(), "missing")) is .Err(_)
+    }
+}

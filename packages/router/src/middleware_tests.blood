@@ -1,0 +1,221 @@
+namespace openvein.router
+
+// Middleware chain order, short-circuit, reject, error rewrite, request validation,
+// mock stream replay, and RouterHost ledger/telemetry auto-wire.
+
+priv fn mw_test_router() -> Router {
+    Router.new(RouterConfig { targets: [mock_test_target("mock-mw")], retry_sleep_enabled: false })
+}
+
+priv fn mw_test_req() -> openvein.core.CompletionRequest {
+    openvein.core.CompletionRequest {
+        model: "mock-mw",
+        messages: [openvein.core.msg_user("hello")],
+        session_id: "sess-mw",
+    }
+}
+
+priv fn mw_tag_a(mut req: openvein.core.CompletionRequest) -> MiddlewareDecision {
+    req.user_tag = "${req.user_tag}a"
+    .Continue
+}
+
+priv fn mw_tag_b(mut req: openvein.core.CompletionRequest) -> MiddlewareDecision {
+    req.user_tag = "${req.user_tag}b"
+    .Continue
+}
+
+priv fn mw_after_x(_req: openvein.core.CompletionRequest, mut resp: openvein.core.CompletionResponse) -> Option<openvein.core.RouterError> {
+    resp.content = "${resp.content}|x"
+    .None
+}
+
+priv fn mw_after_y(_req: openvein.core.CompletionRequest, mut resp: openvein.core.CompletionResponse) -> Option<openvein.core.RouterError> {
+    resp.content = "${resp.content}|y"
+    .None
+}
+
+priv fn mw_cache_hit(mut _req: openvein.core.CompletionRequest) -> MiddlewareDecision {
+    .ShortCircuit { resp: openvein.core.CompletionResponse { provider: .Mock, model: "cache", content: "cached-answer" } }
+}
+
+priv fn mw_block(mut _req: openvein.core.CompletionRequest) -> MiddlewareDecision {
+    .Reject { err: openvein.core.make_router_err("policy_blocked", "blocked by policy", .Mock, 403u16, false) }
+}
+
+priv fn mw_reject_after(_req: openvein.core.CompletionRequest, mut _resp: openvein.core.CompletionResponse) -> Option<openvein.core.RouterError> {
+    .Some(openvein.core.make_router_err("guard_failed", "output guard failed", .Mock, 0u16, false))
+}
+
+priv fn mw_rewrite_error(_req: openvein.core.CompletionRequest, err: openvein.core.RouterError) -> Option<openvein.core.RouterError> {
+    .Some(openvein.core.make_router_err("wrapped_${err.code}", err.message, err.provider, err.status, err.retryable))
+}
+
+priv fn mw_middleware(name: str) -> RouterMiddleware {
+    RouterMiddleware.new(name)
+}
+
+test "middleware: before runs in order, after runs in reverse, request edits reach the provider" {
+    provide { std.sys.Host } {
+        let router = mw_test_router()
+        let a = mw_middleware("a")
+        a.before_request = mw_tag_a
+        a.after_response = mw_after_x
+        let b = mw_middleware("b")
+        b.before_request = mw_tag_b
+        b.after_response = mw_after_y
+        assert Router.use_middleware(mut router, a)
+        assert Router.use_middleware(mut router, b)
+        assert Router.middleware_names(router) == ["a", "b"]
+        let .Ok(resp) = Router.complete_with_mock(mut router, mw_test_req(), mock_test_accept_chunk, deterministic_mock_reply) else { assert false; return }
+        assert resp.content == "mock-ok[ab]|y|x"
+        assert router.total_requests == 1u64
+    }
+}
+
+test "middleware: short-circuit skips dispatch, reject and after-reject pass through on_error" {
+    provide { std.sys.Host } {
+        let router = mw_test_router()
+        let cache = mw_middleware("cache")
+        cache.before_request = mw_cache_hit
+        let never = mw_middleware("never")
+        never.before_request = mw_block
+        assert Router.use_middleware(mut router, cache)
+        assert Router.use_middleware(mut router, never)
+        let .Ok(hit) = Router.complete_with_mock(mut router, mw_test_req(), mock_test_accept_chunk, deterministic_mock_reply) else { assert false; return }
+        assert hit.content == "cached-answer"
+        assert router.total_requests == 0u64
+        assert router.mw_stats.short_circuits == 1u64
+
+        let blocker = mw_test_router()
+        let wrap = mw_middleware("wrap")
+        wrap.on_error = mw_rewrite_error
+        let block = mw_middleware("block")
+        block.before_request = mw_block
+        assert Router.use_middleware(mut blocker, wrap)
+        assert Router.use_middleware(mut blocker, block)
+        let .Err(e) = Router.complete_with_mock(mut blocker, mw_test_req(), mock_test_accept_chunk, deterministic_mock_reply) else { assert false; return }
+        assert e.code == "wrapped_policy_blocked"
+        assert blocker.mw_stats.rejections == 1u64
+
+        let guard = mw_test_router()
+        let g = mw_middleware("guard")
+        g.after_response = mw_reject_after
+        assert Router.use_middleware(mut guard, g)
+        let .Err(ge) = Router.complete_with_mock(mut guard, mw_test_req(), mock_test_accept_chunk, deterministic_mock_reply) else { assert false; return }
+        assert ge.code == "guard_failed"
+        assert guard.mw_stats.after_rejections == 1u64
+    }
+}
+
+test "middleware: chain is capped and invalid request params fail closed before dispatch" {
+    provide { std.sys.Host } {
+        let router = mw_test_router()
+        let i: u64 = 0u64
+        while i < ROUTER_MAX_MIDDLEWARE {
+            assert Router.use_middleware(mut router, mw_middleware("m${i}"))
+            i += 1u64
+        }
+        assert !Router.use_middleware(mut router, mw_middleware("overflow"))
+
+        let plain = mw_test_router()
+        let bad = mw_test_req()
+        bad.top_p = .Some(2.0)
+        let .Err(e) = Router.complete_with_mock(mut plain, bad, mock_test_accept_chunk, deterministic_mock_reply) else { assert false; return }
+        assert e.code == "invalid_request"
+        assert !e.retryable
+        let bad_img = mw_test_req()
+        bad_img.messages = [openvein.core.msg_user_parts("x", [.ImageUrl { url: "file:///etc/passwd", detail: "" }])]
+        let .Err(e2) = Router.complete_with_mock(mut plain, bad_img, mock_test_accept_chunk, deterministic_mock_reply) else { assert false; return }
+        assert e2.code == "invalid_request"
+        assert plain.total_requests == 0u64
+    }
+}
+
+test "router: mock targets replay streamed chunks when stream is set" {
+    provide { std.sys.Host } {
+        let router = mw_test_router()
+        let req = mw_test_req()
+        req.stream = true
+        let text = ""
+        let done = false
+        let .Ok(resp) = Router.complete_with_mock(mut router, req, |ch| {
+            text = "${text}${ch.delta_text}"
+            if ch.done { done = true }
+            true
+        }, deterministic_mock_reply) else { assert false; return }
+        assert text == resp.content
+        assert done
+        let quiet = ""
+        let req2 = mw_test_req()
+        let .Ok(_) = Router.complete_with_mock(mut router, req2, |ch| {
+            quiet = "${quiet}${ch.delta_text}"
+            true
+        }, deterministic_mock_reply) else { assert false; return }
+        assert quiet == ""
+    }
+}
+
+test "router host: auto-wires ledger and telemetry from config and records every call" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-host-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "usage.db")
+        let log_path = std.path.join(dir.path(), "otel.jsonl")
+        let cfg = RouterConfig {
+            targets: [mock_test_target("mock-host")],
+            retry_sleep_enabled: false,
+            ledger_db_path: db_path.clone(),
+            telemetry_path: log_path.clone(),
+            telemetry_project_id: "ov-test",
+        }
+        let .Ok(host) = RouterHost.open(cfg) else { assert false; return }
+        assert RouterHost.has_ledger(host) && RouterHost.has_telemetry(host)
+        let req = mw_test_req()
+        req.model = "mock-host"
+        let r1 = RouterHost.complete_with_mock(mut host, req, mock_test_accept_chunk, deterministic_mock_reply)
+        let r2 = RouterHost.complete_with_mock(mut host, req, mock_test_accept_chunk, deterministic_mock_reply)
+        assert r1.is_ok() && r2.is_ok()
+        let bad = req.clone()
+        bad.stop = [""]
+        assert RouterHost.complete_with_mock(mut host, bad, mock_test_accept_chunk, deterministic_mock_reply).is_err()
+        let totals = RouterHost.ledger_session_totals(mut host, "sess-mw")
+        assert host.stats.ledger_writes == 2u64
+        assert host.stats.telemetry_writes == 3u64
+        assert host.stats.sink_errors == 0u64
+        RouterHost.close(move host)
+        let .Some(t) = totals else { assert false; return }
+        assert t.calls == 2u64
+        let raw = std.sys.Fs.read_text(log_path)?
+        assert raw.contains("\"name\":\"llm.completion\"")
+        assert raw.contains("invalid_request")
+        let lines = raw.lines()
+        let span = std.json.Cursor.new(lines[0u64])
+        let .Some(field) = span.get_field("attrs_json")? else { assert false; return }
+        let attrs = field.as_str()?
+        assert attrs.contains("\"gen_ai.request.model\":\"mock-host\"")
+        assert attrs.contains("\"gen_ai.response.finish_reasons\":[")
+        assert attrs.contains("\"gen_ai.usage.input_tokens\":")
+        assert attrs.contains("\"gen_ai.operation.name\":\"chat\"")
+
+        let plain = RouterHost.new(mw_test_router())
+        assert !RouterHost.has_ledger(plain)
+        assert RouterHost.complete_with_mock(mut plain, mw_test_req(), mock_test_accept_chunk, deterministic_mock_reply).is_ok()
+        assert plain.stats.ledger_writes == 0u64
+        RouterHost.close(move plain)
+
+        let blocker = std.path.join(dir.path(), "blocker")
+        std.sys.Fs.write(blocker, std.bytes.of_str("not a dir"))?
+        let bad_cfg = RouterConfig {
+            targets: [mock_test_target("mock-host")],
+            ledger_db_path: std.path.join(blocker, "usage.db"),
+        }
+        match RouterHost.open(bad_cfg) {
+            .Ok(h) => {
+                RouterHost.close(move h)
+                assert false
+            }
+            .Err(msg) => assert msg == "router ledger could not be opened"
+        }
+    }
+}

@@ -1,0 +1,291 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Local Batch Wire Bodies: llama.cpp / blood.cpp (`grammar`, `cache_prompt`, `id_slot`),
+// vLLM (`structured_outputs` or legacy `guided_*`), and Ollama (`/api/chat`).
+// ---------------------------------------------------------------------------
+
+priv const SLOT_ID_STRS: [str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7"]
+priv const BATCH_MAX_GRAMMAR_BYTES: u64 = 65_536u64
+priv const BATCH_MAX_CHOICES: u64 = 64u64
+priv const BATCH_MAX_CHOICE_BYTES: u64 = 512u64
+
+priv fn build_local_batch_headers(
+    node: ResolvedBatchNode,
+    prefix_hex: str,
+    slot_id: i32,
+) -> Vec<bloodkit.http.HttpHeader> {
+    let headers = Vec.with_capacity<bloodkit.http.HttpHeader>(6u64)
+    headers.push(bloodkit.http.HttpHeader { name: "Content-Type", value: "application/json" })
+    if !node.lane_name.is_empty() { headers.push(bloodkit.http.HttpHeader { name: "X-Bloodserver-Lane", value: node.lane_name.clone() }) }
+    if !node.node_id.is_empty() { headers.push(bloodkit.http.HttpHeader { name: "X-Bloodserver-Node", value: node.node_id.clone() }) }
+    if !node.bearer.is_empty() { headers.push(bloodkit.http.HttpHeader { name: "Authorization", value: "Bearer ${node.bearer}" }) }
+    headers.push(bloodkit.http.HttpHeader { name: "X-Openvein-Prefix-Hash", value: prefix_hex.clone() })
+    if slot_id >= 0i32 {
+        let sv = if slot_id < 8i32 { SLOT_ID_STRS[slot_id.to_u64()] } else { "${slot_id}" }
+        headers.push(bloodkit.http.HttpHeader { name: "X-Openvein-Slot-Id", value: sv })
+    }
+    headers
+}
+
+priv fn estimate_batch_body_cap(req: openvein.core.CompletionRequest, cfg: openvein.core.LocalBatchConfig) -> u64 {
+    let cap: u64 = 256u64 + cfg.grammar.len()
+    for m in req.messages { cap += m.content.len() + 32u64 }
+    for c in cfg.guided_choice { cap += c.len() + 8u64 }
+    cap
+}
+
+priv fn write_batch_messages(mut w: std.json.Writer, msgs: [openvein.core.Message], is_ollama: bool) {
+    w.key("messages")
+    w.begin_array()
+    for m in msgs {
+        if is_ollama { write_ollama_message(mut w, m) } else { write_openai_message(mut w, m) }
+    }
+    w.end_array()
+}
+
+// ---------------------------------------------------------------------------
+// Decoding Constraints (grammar / choice / JSON schema), fail-closed on conflicts
+// ---------------------------------------------------------------------------
+
+priv fn constraint_err(prov: openvein.core.ProviderKind, msg: str) -> openvein.core.RouterError {
+    openvein.core.make_router_err("invalid_constraint", msg, prov, 0u16, false)
+}
+
+priv fn is_valid_choice(c: str) -> bool {
+    let bs: [u8] = c
+    if bs.len == 0u64 || bs.len > BATCH_MAX_CHOICE_BYTES { return false }
+    for b in bs {
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+priv fn check_constraint_shapes(prov: openvein.core.ProviderKind, cfg: openvein.core.LocalBatchConfig) -> Result<bool, openvein.core.RouterError> {
+    if cfg.grammar.len() > BATCH_MAX_GRAMMAR_BYTES {
+        return .Err(constraint_err(prov, "local batch grammar exceeds 65536 bytes"))
+    }
+    if cfg.guided_choice.len() > BATCH_MAX_CHOICES {
+        return .Err(constraint_err(prov, "local batch guided_choice supports at most 64 choices"))
+    }
+    for c in cfg.guided_choice {
+        if !is_valid_choice(c) {
+            return .Err(constraint_err(prov, "guided_choice entries must be 1..=512 bytes without control characters"))
+        }
+    }
+    .Ok(true)
+}
+
+/// Rejects ambiguous or unsupported decoding constraints before any request is built:
+/// at most one of grammar / choice / JSON response_format; no grammar or choice with tools
+/// (llama.cpp refuses custom grammars with tools); Ollama has no grammar or choice field.
+pub fn validate_batch_constraints(
+    prov: openvein.core.ProviderKind,
+    backend: openvein.core.LocalBatchBackend,
+    cfg: openvein.core.LocalBatchConfig,
+    req: openvein.core.CompletionRequest,
+) -> Result<bool, openvein.core.RouterError> {
+    let _ = check_constraint_shapes(prov, cfg)?
+    let has_grammar = !cfg.grammar.trim().is_empty()
+    let has_choice = !cfg.guided_choice.is_empty()
+    if !has_grammar && !has_choice { return .Ok(true) }
+    if has_grammar && has_choice {
+        return .Err(constraint_err(prov, "use only one of grammar or guided_choice"))
+    }
+    if !(req.response_format is .Text) {
+        return .Err(constraint_err(prov, "grammar / guided_choice cannot be combined with a JSON response_format"))
+    }
+    if !req.tools.is_empty() {
+        return .Err(constraint_err(prov, "grammar / guided_choice cannot be combined with tools"))
+    }
+    if backend == .Ollama {
+        return .Err(constraint_err(prov, "the Ollama backend does not support grammar or guided_choice"))
+    }
+    .Ok(true)
+}
+
+priv fn push_gbnf_literal(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let bs: [u8] = s
+    for b in bs {
+        if b == '"' || b == '\\' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+}
+
+/// GBNF grammar accepting exactly one of `choices`: `root ::= "a" | "b"` (llama.cpp grammars/README).
+pub fn choice_gbnf_grammar(choices: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str("root ::= ")
+    let i: u64 = 0u64
+    while i < choices.len {
+        if i > 0u64 { out.push_str(" | ") }
+        push_gbnf_literal(mut out, choices[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn write_str_array(mut w: std.json.Writer, key: str, items: [str]) {
+    w.key(key)
+    w.begin_array()
+    for s in items { w.str(s) }
+    w.end_array()
+}
+
+// ---------------------------------------------------------------------------
+// Backend Bodies
+// ---------------------------------------------------------------------------
+
+priv fn write_llama_grammar(mut w: std.json.Writer, cfg: openvein.core.LocalBatchConfig) {
+    if !cfg.grammar.trim().is_empty() {
+        w.field_str("grammar", cfg.grammar)
+    } else if !cfg.guided_choice.is_empty() {
+        w.field_str("grammar", choice_gbnf_grammar(cfg.guided_choice.view_of()))
+    }
+}
+
+priv fn build_openai_batch_body(
+    model: str,
+    req: openvein.core.CompletionRequest,
+    cfg: openvein.core.LocalBatchConfig,
+    prefix: openvein.core.PrefixKey,
+    slot_id: i32,
+    is_bloodcpp: bool,
+) -> str {
+    let w = std.json.Writer.with_capacity(estimate_batch_body_cap(req, cfg))
+    w.begin_object()
+    w.field_str("model", model)
+    w.field_bool("stream", false)
+    w.field_bool("cache_prompt", cfg.cache_prompt)
+    if is_bloodcpp {
+        w.field_bool("shared_prefix", true)
+        w.field_str("prefix_hash", prefix.hex)
+    } else {
+        w.field_str("prompt_cache_key", prefix.hex)
+    }
+    if slot_id >= 0i32 { w.field_i64("id_slot", slot_id.to_i64()) }
+    write_batch_messages(mut w, req.messages.view_of(), false)
+    w.field_i64("max_tokens", req.max_tokens.to_i64())
+    w.field_f64("temperature", wire_safe_f64(req.temperature))
+    if !req.tools.is_empty() { write_openai_tools(mut w, req.tools.view_of()) }
+    write_openai_response_format(mut w, req.response_format)
+    write_llama_grammar(mut w, cfg)
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_vllm_structured_outputs(mut w: std.json.Writer, cfg: openvein.core.LocalBatchConfig, fmt: openvein.core.ResponseFormat) {
+    let has_grammar = !cfg.grammar.trim().is_empty()
+    let has_choice = !cfg.guided_choice.is_empty()
+    let schema: Option<str> = match fmt {
+        .JsonSchema { schema_json, .. } => .Some(schema_json.clone())
+        _ => .None
+    }
+    if !has_grammar && !has_choice && schema is .None { return }
+    let legacy = cfg.vllm_guided_api == .LegacyGuided
+    if !legacy {
+        w.key("structured_outputs")
+        w.begin_object()
+    }
+    if has_grammar {
+        w.field_str(if legacy { "guided_grammar" } else { "grammar" }, cfg.grammar)
+    } else if has_choice {
+        write_str_array(mut w, if legacy { "guided_choice" } else { "choice" }, cfg.guided_choice.view_of())
+    } else if schema is .Some(sj) {
+        write_raw_schema_field(mut w, if legacy { "guided_json" } else { "json" }, sj)
+    }
+    if !legacy { w.end_object() }
+}
+
+/// vLLM OpenAI-compatible body: automatic prefix caching needs no extra fields; JSON schema,
+/// choice, and grammar constraints go through `structured_outputs` (or legacy `guided_*`).
+priv fn build_vllm_batch_body(
+    model: str,
+    req: openvein.core.CompletionRequest,
+    cfg: openvein.core.LocalBatchConfig,
+) -> str {
+    let w = std.json.Writer.with_capacity(estimate_batch_body_cap(req, cfg))
+    w.begin_object()
+    w.field_str("model", model)
+    w.field_bool("stream", false)
+    write_batch_messages(mut w, req.messages.view_of(), false)
+    w.field_i64("max_tokens", req.max_tokens.to_i64())
+    w.field_f64("temperature", wire_safe_f64(req.temperature))
+    if !req.tools.is_empty() { write_openai_tools(mut w, req.tools.view_of()) }
+    if req.response_format is .JsonObject { write_openai_response_format(mut w, req.response_format) }
+    write_vllm_structured_outputs(mut w, cfg, req.response_format)
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_ollama_batch_body(
+    model: str,
+    req: openvein.core.CompletionRequest,
+    lane: openvein.core.LocalBatchLane,
+) -> str {
+    let ka = lane.keep_alive.trim()
+    let keep_alive = if ka.is_empty() { "15m" } else { ka }
+    let w = std.json.Writer.with_capacity(estimate_batch_body_cap(req, openvein.core.LocalBatchConfig {}))
+    w.begin_object()
+    w.field_str("model", model)
+    w.field_bool("stream", false)
+    write_batch_messages(mut w, req.messages.view_of(), true)
+    if !req.tools.is_empty() { write_openai_tools(mut w, req.tools.view_of()) }
+    write_ollama_format(mut w, req.response_format)
+    w.key("options")
+    w.begin_object()
+    w.field_i64("num_predict", req.max_tokens.to_i64())
+    w.field_f64("temperature", wire_safe_f64(req.temperature))
+    w.end_object()
+    w.field_str("keep_alive", keep_alive)
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_local_batch_http_plan_for_node(
+    target: openvein.core.RouteTarget,
+    cfg: openvein.core.LocalBatchConfig,
+    backend: openvein.core.LocalBatchBackend,
+    node: ResolvedBatchNode,
+    req: openvein.core.CompletionRequest,
+    prefix: openvein.core.PrefixKey,
+    slot_id: i32,
+) -> Result<ProviderHttpPlan, openvein.core.RouterError> {
+    if wire_has_header_ctl(prefix.hex) {
+        return .Err(openvein.core.make_router_err("invalid_header", "prefix hash contains forbidden control bytes", target.provider, 0u16, false))
+    }
+    let headers = build_local_batch_headers(node, prefix.hex, slot_id)
+    let tm = target.model.trim()
+    let model = if !tm.is_empty() { tm } else { req.model.trim() }
+    let base = node.base
+    let (url, body) = match backend {
+        .LlamaCpp => ("${base}/chat/completions", build_openai_batch_body(model, req, cfg, prefix, slot_id, false))
+        .BloodCpp => ("${base}/chat/completions", build_openai_batch_body(model, req, cfg, prefix, slot_id, true))
+        .Vllm => ("${base}/chat/completions", build_vllm_batch_body(model, req, cfg))
+        .Ollama => ("${base}/api/chat", build_ollama_batch_body(model, req, cfg.lane))
+        .Mock => return .Err(openvein.core.make_router_err("unsupported_provider", "mock backend does not build HTTP wire plans", target.provider, 0u16, false))
+    }
+    .Ok(ProviderHttpPlan { url: url, headers: headers, body_json: body, is_local: true })
+}
+
+/// Builds a KV-cache-aware local HTTP POST plan for llama.cpp, blood.cpp, vLLM, or Ollama,
+/// addressed to the first configured node (or the target's base_url).
+pub fn build_local_batch_http_plan(
+    target: openvein.core.RouteTarget,
+    cfg: openvein.core.LocalBatchConfig,
+    req: openvein.core.CompletionRequest,
+    prefix: openvein.core.PrefixKey,
+    slot_id: i32,
+) -> Result<ProviderHttpPlan, openvein.core.RouterError> {
+    let _ = openvein.core.validate_local_batch_target(target)?
+    let backend = resolve_batch_backend(target.provider, cfg.backend)
+    if backend == .Mock {
+        return .Err(openvein.core.make_router_err("unsupported_provider", "mock backend does not build HTTP wire plans", target.provider, 0u16, false))
+    }
+    let _ = validate_local_batch_lane(target.provider, cfg.lane)?
+    let _ = validate_batch_constraints(target.provider, backend, cfg, req)?
+    let nodes = resolve_batch_nodes(target, cfg)?
+    build_local_batch_http_plan_for_node(target, cfg, backend, nodes[0u64], req, prefix, slot_id)
+}

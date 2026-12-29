@@ -1,0 +1,161 @@
+namespace openvein.pi
+
+// ---------------------------------------------------------------------------
+// Permission Rules, Pre/PostToolUse Hooks & Budget-Bounded Subagents
+// ---------------------------------------------------------------------------
+
+priv fn hk_call(id: str, name: str, args: str) -> openvein.core.ToolCall {
+    openvein.core.ToolCall { id: id.clone(), name: name.clone(), arguments_json: args.clone() }
+}
+
+priv fn hk_rule(tool: str, action: ToolPermission, args_contains: str) -> ToolPermissionRule {
+    ToolPermissionRule { tool: tool.clone(), action: action, args_contains: args_contains.clone() }
+}
+
+test "hooks: permission precedence Deny > Ask > Allow with prefix and args filters" {
+    let rules: Vec<ToolPermissionRule> = [
+        hk_rule("*", .Allow, ""),
+        hk_rule("g*", .Ask, ""),
+        hk_rule("grep", .Deny, "password"),
+    ]
+    assert evaluate_tool_permission(rules.view_of(), hk_call("a", "read", "{}")) == .Allow
+    assert evaluate_tool_permission(rules.view_of(), hk_call("b", "glob", "{}")) == .Ask
+    assert evaluate_tool_permission(rules.view_of(), hk_call("c", "grep", "{\"pattern\":\"x\"}")) == .Ask
+    assert evaluate_tool_permission(rules.view_of(), hk_call("d", "grep", "{\"pattern\":\"password\"}")) == .Deny
+    // Regression: JSON escapes cannot dodge an args_contains Deny rule
+    let ex: Vec<ToolPermissionRule> = [hk_rule("exec", .Deny, "rm -rf")]
+    assert evaluate_tool_permission(ex.view_of(), hk_call("f", "exec", "{\"command\":\"\\u0072m -rf /\"}")) == .Deny
+    assert evaluate_tool_permission(ex.view_of(), hk_call("g", "exec", "{\"command\":\"r\\u006D\\u0020-rf x\"}")) == .Deny
+    assert evaluate_tool_permission(ex.view_of(), hk_call("h", "exec", "{\"command\":\"ls -la\"}")) == .Allow
+    assert evaluate_tool_permission(ex.view_of(), hk_call("i", "exec", "{\"command\":\"bad \\u00zz\"}")) == .Allow
+    let empty: Vec<ToolPermissionRule> = []
+    assert evaluate_tool_permission(empty.view_of(), hk_call("e", "exec", "{}")) == .Allow
+}
+
+test "hooks: Deny rule and Ask-without-approval block with zero execution" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-hooks-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let ws = td.path().clone()
+        let cfg = PiAgentConfig {
+            workspace_root: ws.clone(),
+            tool_access: .ReadWrite,
+            permission_rules: [hk_rule("write", .Deny, ""), hk_rule("edit", .Ask, "")],
+        }
+        let w = dispatch_tool_call(cfg, hk_call("w1", "write", "{\"path\":\"x.txt\",\"content\":\"hi\"}"), default_noop_host_tool)
+        assert !w.ok && w.blocked_reason.contains("denied by permission rule")
+        assert !std.sys.Fs.exists(std.path.join(ws, "x.txt"))?
+
+        std.sys.Fs.write(std.path.join(ws, "y.txt"), std.bytes.of_str("old"))?
+        let ask_call = hk_call("e1", "edit", "{\"path\":\"y.txt\",\"old_text\":\"old\",\"new_text\":\"new\"}")
+        let e = dispatch_tool_call(cfg, ask_call, default_noop_host_tool)
+        assert !e.ok && e.blocked_reason.contains("requires approval")
+        assert std.sys.Fs.read_text(std.path.join(ws, "y.txt"))? == "old"
+
+        // A PreToolUse hook approving the Ask executes it exactly once; it can never lift a Deny
+        let pre_seen: u32 = 0u32
+        let approved = dispatch_tool_call_hooked(cfg, ask_call, default_noop_host_tool, |ev| {
+            if ev.phase == .PreToolUse {
+                pre_seen += 1u32
+                assert ev.permission == .Ask
+            }
+            .Allow
+        })
+        assert approved.ok && pre_seen == 1u32
+        assert std.sys.Fs.read_text(std.path.join(ws, "y.txt"))? == "new"
+        let still_denied = dispatch_tool_call_hooked(cfg, hk_call("w2", "write", "{\"path\":\"x.txt\",\"content\":\"hi\"}"), default_noop_host_tool, |_ev| .Allow)
+        assert !still_denied.ok && !std.sys.Fs.exists(std.path.join(ws, "x.txt"))?
+    }
+}
+
+test "hooks: PreToolUse deny reason is redacted and PostToolUse can withhold output" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-hooks2-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let ws = td.path().clone()
+        std.sys.Fs.write(std.path.join(ws, "notes.txt"), std.bytes.of_str("classified payload"))?
+        let cfg = PiAgentConfig { workspace_root: ws.clone(), tool_access: .ReadOnly }
+        let p_a = "Bea"
+        let p_b = "rer "
+        let tok = "demo_secret_token_990011"
+        let pre = dispatch_tool_call_hooked(cfg, hk_call("r1", "read", "{\"path\":\"notes.txt\"}"), default_noop_host_tool, |ev| {
+            if ev.phase == .PreToolUse { return .Deny { reason: "policy says no (Authorization: ${p_a}${p_b}${tok})" } }
+            .Continue
+        })
+        assert !pre.ok && pre.blocked_reason.contains("blocked by PreToolUse hook: policy says no")
+        assert !pre.output.contains(tok)
+
+        let post_out = ""
+        let post = dispatch_tool_call_hooked(cfg, hk_call("r2", "read", "{\"path\":\"notes.txt\"}"), default_noop_host_tool, |ev| {
+            if ev.phase == .PostToolUse {
+                post_out = ev.output.clone()
+                if ev.output.contains("classified") { return .Deny { reason: "classified content" } }
+            }
+            .Continue
+        })
+        assert post_out == "classified payload"
+        assert !post.ok && !post.output.contains("payload") && post.output.contains("withheld by PostToolUse hook")
+    }
+}
+
+priv fn hk_sub_router() -> openvein.router.Router {
+    openvein.router.Router.new(openvein.router.RouterConfig {
+        targets: [openvein.core.RouteTarget { provider: .Mock, model: "mock-main", max_retries: 0u32 }],
+        retry_sleep_enabled: false,
+    })
+}
+
+test "subagent: isolated read-only context, cheaper model, usage deducted from parent budget" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ov-pi-sub-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let ws = td.path().clone()
+        std.sys.Fs.write(std.path.join(ws, "a.txt"), std.bytes.of_str("needle"))?
+        let router = hk_sub_router()
+        let parent = PiAgentConfig {
+            workspace_root: ws.clone(),
+            model: "mock-main",
+            session_id: "s1",
+            tool_access: .FullWithExec,
+            max_total_tokens: 1000u64,
+            max_cost_usd_micros: 500u64,
+        }
+        let spec = SubagentSpec { model: "mock-cheap", tool_access: .FullWithExec }
+        let child = derive_subagent_config(parent, SubagentSpec {}, openvein.core.Usage {})
+        assert child.tool_access == .ReadOnly && child.model == "mock-main" && child.session_id == "s1:sub"
+        let ro_parent = PiAgentConfig { workspace_root: ws.clone(), tool_access: .ReadOnly }
+        assert derive_subagent_config(ro_parent, spec, openvein.core.Usage {}).tool_access == .ReadOnly
+
+        let parent_usage = openvein.core.Usage { input_tokens: 700u64, output_tokens: 200u64, cost_usd_micros: 100u64 }
+        let turn: u32 = 0u32
+        let res = run_subagent_with_mock(mut router, parent, spec, "find needle", mut parent_usage, default_noop_host_tool, |_t, req| {
+            turn += 1u32
+            assert req.model == "mock-cheap"
+            // Isolated context: only the subagent system prompt + its task on turn 1
+            if turn == 1u32 { assert req.messages.len() == 2u64 && req.messages[1u64].content == "find needle" }
+            .Ok(openvein.core.CompletionResponse {
+                provider: .Mock,
+                model: "mock-cheap",
+                finish_reason: .ToolCalls,
+                tool_calls: [openvein.core.ToolCall { id: "s${turn}", name: "grep", arguments_json: "{\"pattern\":\"needle\"}" }],
+                usage: openvein.core.Usage { input_tokens: 40u64, output_tokens: 20u64, cost_usd_micros: 10u64 },
+            })
+        })
+        // Child budget = parent remaining (100 tokens): stops on step 2 at 120 tokens
+        assert res.stop_reason == .TokenBudgetExceeded
+        assert turn == 2u32
+        assert res.total_usage.input_tokens == 80u64
+        assert parent_usage.input_tokens == 780u64 && parent_usage.output_tokens == 240u64
+        // Router re-prices cost from its table; whatever the child spent lands in the parent total
+        assert parent_usage.cost_usd_micros == 100u64 + res.total_usage.cost_usd_micros
+
+        // Exhausted parent budget: subagent never calls the provider
+        let calls: u32 = 0u32
+        let none = run_subagent_with_mock(mut router, parent, spec, "again", mut parent_usage, default_noop_host_tool, |_t, _req| {
+            calls += 1u32
+            .Ok(openvein.core.CompletionResponse { provider: .Mock, model: "mock-cheap", content: "x", finish_reason: .Stop })
+        })
+        assert none.stop_reason == .TokenBudgetExceeded && calls == 0u32
+        assert parent_usage.input_tokens == 780u64
+    }
+}

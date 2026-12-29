@@ -1,0 +1,378 @@
+namespace openvein.core
+
+priv fn make_test_req(model: str, sys: str, user_text: str) -> CompletionRequest {
+    let msgs: Vec<Message> = [msg_system(sys), msg_user(user_text)]
+    CompletionRequest { model: model.clone(), messages: msgs }
+}
+
+test "16-prompt burst sharing one system prompt produces single group and exact savings" {
+    let shared_sys = "You are a concise Apple Silicon local engineering assistant. Always answer in bullet points with concrete metrics."
+    let reqs: Vec<CompletionRequest> = []
+    let i: u64 = 0u64
+    while i < 16u64 {
+        reqs.push(make_test_req("qwen2.5-coder-7b", shared_sys, "Task item ${i}"))
+        i += 1u64
+    }
+
+    let cfg_default = LocalBatchConfig {}
+    let .Ok(plan8) = plan_shared_prefix_batch(reqs.view_of(), cfg_default) else {
+        assert false
+        return
+    }
+    assert plan8.total_items == 16u64
+    assert plan8.groups.len() == 1u64
+    assert plan8.effective_concurrency == 8u32
+    let g0 = plan8.groups[0u64]
+    let expected_sys_tokens = estimate_tokens(shared_sys)
+    assert g0.key.system_tokens == expected_sys_tokens
+    assert g0.key.hex.len() == 16u64
+    assert g0.key.hex == format_hex_u64(g0.key.hash_u64)
+    assert g0.item_indices.len() == 16u64
+    assert g0.item_indices[0u64] == 0u64
+    assert g0.item_indices[15u64] == 15u64
+    assert g0.estimated_saved_prefill_tokens == 15u64 * expected_sys_tokens
+    assert plan8.total_estimated_saved_prefill_tokens == 15u64 * expected_sys_tokens
+
+    let cfg_16 = LocalBatchConfig { max_concurrency: 16u32 }
+    let .Ok(plan16) = plan_shared_prefix_batch(reqs.view_of(), cfg_16) else {
+        assert false
+        return
+    }
+    assert plan16.effective_concurrency == 16u32
+    assert plan16.groups[0u64].key.hex == g0.key.hex
+}
+
+test "mixed burst with two interleaved system prompts preserves first-seen order and item indices" {
+    let sys_a = "System prompt A: summarize logs into JSON."
+    let sys_b = "System prompt B: classify support tickets by severity."
+    let reqs: Vec<CompletionRequest> = []
+    let i: u64 = 0u64
+    while i < 10u64 {
+        if i % 2u64 == 0u64 {
+            reqs.push(make_test_req("llama3.2-3b", sys_a, "log ${i}"))
+        } else {
+            reqs.push(make_test_req("llama3.2-3b", sys_b, "ticket ${i}"))
+        }
+        i += 1u64
+    }
+
+    let .Ok(plan) = plan_shared_prefix_batch(reqs.view_of(), LocalBatchConfig {}) else {
+        assert false
+        return
+    }
+    assert plan.total_items == 10u64
+    assert plan.groups.len() == 2u64
+    assert plan.effective_concurrency == 8u32
+
+    let ga = plan.groups[0u64]
+    let gb = plan.groups[1u64]
+    assert ga.shared_system_prompt == sys_a
+    assert gb.shared_system_prompt == sys_b
+    assert ga.item_indices == [0u64, 2u64, 4u64, 6u64, 8u64]
+    assert gb.item_indices == [1u64, 3u64, 5u64, 7u64, 9u64]
+    assert ga.estimated_saved_prefill_tokens == 4u64 * estimate_tokens(sys_a)
+    assert gb.estimated_saved_prefill_tokens == 4u64 * estimate_tokens(sys_b)
+    assert plan.total_estimated_saved_prefill_tokens == ga.estimated_saved_prefill_tokens + gb.estimated_saved_prefill_tokens
+}
+
+test "prefix key boundary separation across model, system, tools, and response format" {
+    let msgs_a: Vec<Message> = [msg_system("Be terse."), msg_user("Q1")]
+    let msgs_b: Vec<Message> = [msg_system("  Be terse.  "), msg_user("Q2")]
+    let empty_tools: Vec<ToolDef> = []
+
+    // Trimmed identical system + model produce identical deterministic PrefixKey
+    let k1 = compute_prefix_key("qwen3-8b", msgs_a.view_of(), empty_tools.view_of(), .Text)
+    let k2 = compute_prefix_key("  qwen3-8b ", msgs_b.view_of(), empty_tools.view_of(), .Text)
+    assert k1.hash_u64 == k2.hash_u64
+    assert k1.hex == k2.hex
+    assert k1.hex.len() == 16u64
+
+    // Different model yields different key
+    let k_model = compute_prefix_key("llama3.2-8b", msgs_a.view_of(), empty_tools.view_of(), .Text)
+    assert k_model.hash_u64 != k1.hash_u64
+
+    // Boundary separation between model and system prompt ("ab"|"c" vs "a"|"bc")
+    let m_ab_c: Vec<Message> = [msg_system("c")]
+    let m_a_bc: Vec<Message> = [msg_system("bc")]
+    let kb1 = compute_prefix_key("ab", m_ab_c.view_of(), empty_tools.view_of(), .Text)
+    let kb2 = compute_prefix_key("a", m_a_bc.view_of(), empty_tools.view_of(), .Text)
+    assert kb1.hash_u64 != kb2.hash_u64
+
+    // Different tool schema yields different key and increases system_tokens
+    let tools_v1: Vec<ToolDef> = [ToolDef {
+        name: "lookup",
+        description: "Look up record",
+        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}",
+    }]
+    let tools_v2: Vec<ToolDef> = [ToolDef {
+        name: "lookup",
+        description: "Look up record",
+        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}}}",
+    }]
+    let kt1 = compute_prefix_key("qwen3-8b", msgs_a.view_of(), tools_v1.view_of(), .Text)
+    let kt2 = compute_prefix_key("qwen3-8b", msgs_a.view_of(), tools_v2.view_of(), .Text)
+    assert kt1.hash_u64 != k1.hash_u64
+    assert kt1.hash_u64 != kt2.hash_u64
+    assert kt1.system_tokens > k1.system_tokens
+
+    // Different response format yields different key
+    let kf_obj = compute_prefix_key("qwen3-8b", msgs_a.view_of(), empty_tools.view_of(), .JsonObject)
+    let kf_schema = compute_prefix_key(
+        "qwen3-8b",
+        msgs_a.view_of(),
+        empty_tools.view_of(),
+        .JsonSchema { name: "out", schema_json: "{\"type\":\"object\"}", strict: true },
+    )
+    assert kf_obj.hash_u64 != k1.hash_u64
+    assert kf_schema.hash_u64 != kf_obj.hash_u64
+    assert kf_schema.hash_u64 != k1.hash_u64
+}
+
+test "validate_local_batch_target allows local providers and rejects all 5 paid cloud providers" {
+    assert validate_local_batch_target(RouteTarget { provider: .LlamaCpp, model: "local" }).is_ok()
+    assert validate_local_batch_target(RouteTarget { provider: .Ollama, model: "local" }).is_ok()
+    assert validate_local_batch_target(RouteTarget { provider: .Mock, model: "mock" }).is_ok()
+
+    let cloud_providers: Vec<ProviderKind> = [.OpenAI, .Anthropic, .Gemini, .OpenRouter, .DeepSeek]
+    for p in cloud_providers {
+        let res = validate_local_batch_target(RouteTarget { provider: p, model: "cloud-model" })
+        match res {
+            .Ok(_) => assert false
+            .Err(err) => {
+                assert err.code == "batch_cloud_forbidden"
+                assert err.provider == p
+                assert err.status == 0u16
+                assert !err.retryable
+            }
+        }
+    }
+}
+
+test "edge cases: empty batch, oversized batch, concurrency clamping, slot policies, enums, and helpers" {
+    // Empty batch rejected
+    let empty_reqs: Vec<CompletionRequest> = []
+    match plan_shared_prefix_batch(empty_reqs.view_of(), LocalBatchConfig {}) {
+        .Ok(_) => assert false
+        .Err(err) => assert err.code == "empty_batch"
+    }
+
+    // Oversized batch rejected
+    let tiny_cfg = LocalBatchConfig { max_batch_size: 2u64 }
+    let three_reqs: Vec<CompletionRequest> = [
+        make_test_req("m", "sys", "1"),
+        make_test_req("m", "sys", "2"),
+        make_test_req("m", "sys", "3"),
+    ]
+    match plan_shared_prefix_batch(three_reqs.view_of(), tiny_cfg) {
+        .Ok(_) => assert false
+        .Err(err) => assert err.code == "batch_too_large"
+    }
+
+    // Effective concurrency caps to batch size when smaller than requested concurrency
+    let two_reqs: Vec<CompletionRequest> = [
+        make_test_req("m", "sys", "1"),
+        make_test_req("m", "sys", "2"),
+    ]
+    let .Ok(small_plan) = plan_shared_prefix_batch(two_reqs.view_of(), LocalBatchConfig { max_concurrency: 16u32 }) else {
+        assert false
+        return
+    }
+    assert small_plan.effective_concurrency == 2u32
+
+    // Concurrency clamping
+    assert clamp_batch_concurrency(0u32) == 8u32
+    assert clamp_batch_concurrency(1u32) == 1u32
+    assert clamp_batch_concurrency(12u32) == 12u32
+    assert clamp_batch_concurrency(16u32) == 16u32
+    assert clamp_batch_concurrency(32u32) == 16u32
+
+    // Slot policies
+    assert compute_slot_id(.AutoSlot, 0u64, 8u32) == -1i32
+    assert compute_slot_id(.AutoSlot, 7u64, 8u32) == -1i32
+    assert compute_slot_id(.SharedSlotZero, 0u64, 8u32) == 0i32
+    assert compute_slot_id(.SharedSlotZero, 9u64, 8u32) == 0i32
+    assert compute_slot_id(.PinnedRoundRobin, 0u64, 4u32) == 0i32
+    assert compute_slot_id(.PinnedRoundRobin, 3u64, 4u32) == 3i32
+    assert compute_slot_id(.PinnedRoundRobin, 4u64, 4u32) == 0i32
+    assert compute_slot_id(.PinnedRoundRobin, 9u64, 4u32) == 1i32
+    // Zero concurrency falls back safely to default (8) without division by zero
+    assert compute_slot_id(.PinnedRoundRobin, 10u64, 0u32) == 2i32
+
+    // Canonical system prefix joins multiple system messages and skips non-system / blank ones
+    let multi_sys: Vec<Message> = [
+        msg_system("  First rule.  "),
+        msg_user("ignored"),
+        msg_system("   "),
+        msg_system("Second rule."),
+    ]
+    assert canonical_system_prefix(multi_sys.view_of()) == "First rule.\n\nSecond rule."
+
+    // FNV-1a 64-bit known test vectors ("", "a", "foobar") & hex formatting
+    let empty_bytes: [u8] = ""
+    let a_bytes: [u8] = "a"
+    let foobar_bytes: [u8] = "foobar"
+    assert fnv1a_64(empty_bytes) == 0xcbf2_9ce4_8422_2325u64
+    assert fnv1a_64(a_bytes) == 0xaf63_dc4c_8601_ec8cu64
+    assert fnv1a_64(foobar_bytes) == 0x8594_4171_f739_67e8u64
+    assert format_hex_u64(0u64) == "0000000000000000"
+    assert format_hex_u64(0x0123_4567_89ab_cdefu64) == "0123456789abcdef"
+
+    // Enum name & parse helpers
+    assert local_batch_backend_name(.LlamaCpp) == "llamacpp"
+    assert local_batch_backend_name(.BloodCpp) == "bloodcpp"
+    assert local_batch_backend_name(.Ollama) == "ollama"
+    assert local_batch_backend_name(.Mock) == "mock"
+    assert parse_local_batch_backend("llama.cpp") == .Some(.LlamaCpp)
+    assert parse_local_batch_backend("llama-cpp") == .Some(.LlamaCpp)
+    assert parse_local_batch_backend("blood.cpp") == .Some(.BloodCpp)
+    assert parse_local_batch_backend("omega.blood") == .Some(.BloodCpp)
+    assert parse_local_batch_backend("OLLAMA") == .Some(.Ollama)
+    assert parse_local_batch_backend("offline") == .Some(.Mock)
+    assert parse_local_batch_backend("unknown") == .None
+
+    assert prefix_warmup_mode_name(.Auto) == "auto"
+    assert prefix_warmup_mode_name(.FirstPrompt) == "first_prompt"
+    assert prefix_warmup_mode_name(.PrimeMinimal) == "prime_minimal"
+    assert prefix_warmup_mode_name(.None) == "none"
+    assert parse_prefix_warmup_mode("auto") == .Some(.Auto)
+    assert parse_prefix_warmup_mode("first_prompt") == .Some(.FirstPrompt)
+    assert parse_prefix_warmup_mode("prime_minimal") == .Some(.PrimeMinimal)
+    assert parse_prefix_warmup_mode("none") == .Some(.None)
+    assert parse_prefix_warmup_mode("bogus") == .None
+
+    // BatchItemResult.is_ok helper
+    let ok_item = BatchItemResult {
+        index: 0u64,
+        prefix_hash: "0000000000000000",
+        slot_id: 0i32,
+        cache_warm: true,
+        response: .Some(CompletionResponse { provider: .Mock, model: "m", content: "ok" }),
+    }
+    let err_item = BatchItemResult {
+        index: 1u64,
+        prefix_hash: "0000000000000000",
+        slot_id: 1i32,
+        cache_warm: false,
+        error: .Some(make_router_err("timeout", "timed out", .Mock, 0u16, true)),
+    }
+    assert BatchItemResult.is_ok(ok_item)
+    assert !BatchItemResult.is_ok(err_item)
+}
+
+test "hard 256-item batch DoS ceiling rejects 257 requests even when max_batch_size is 1000" {
+    assert LOCAL_BATCH_HARD_MAX_ITEMS == 256u64
+    let hostile_cfg = LocalBatchConfig { max_batch_size: 1000u64 }
+
+    let at_cap: Vec<CompletionRequest> = []
+    let i: u64 = 0u64
+    while i < 256u64 {
+        at_cap.push(make_test_req("qwen2.5-coder-7b", "Shared system prompt", "item ${i}"))
+        i += 1u64
+    }
+    let .Ok(ok_plan) = plan_shared_prefix_batch(at_cap.view_of(), hostile_cfg) else {
+        assert false
+        return
+    }
+    assert ok_plan.total_items == 256u64
+    assert ok_plan.groups.len() == 1u64
+    assert ok_plan.groups[0u64].item_indices.len() == 256u64
+
+    at_cap.push(make_test_req("qwen2.5-coder-7b", "Shared system prompt", "item 256"))
+    assert at_cap.len() == 257u64
+    match plan_shared_prefix_batch(at_cap.view_of(), hostile_cfg) {
+        .Ok(_) => assert false
+        .Err(err) => {
+            assert err.code == "batch_too_large"
+            assert !err.retryable
+        }
+    }
+}
+
+test "fast-path batch planning matches canonical keys across bursts, mixed prefixes, tools, and JsonSchema" {
+    let sys_a = "Rule A: respond concisely."
+    let sys_b = "Rule B: return bullet points."
+    let empty_tools: Vec<ToolDef> = []
+
+    // 1. 16-prompt burst with leading/trailing whitespace variations on model & system
+    let burst: Vec<CompletionRequest> = []
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let m = if i % 3u64 == 0u64 { "  qwen3-8b  " } else { "qwen3-8b" }
+        let s = if i % 2u64 == 0u64 { "  ${sys_a}  " } else { sys_a }
+        burst.push(make_test_req(m, s, "burst-${i}"))
+        i += 1u64
+    }
+    let .Ok(burst_plan) = plan_shared_prefix_batch(burst.view_of(), LocalBatchConfig {}) else {
+        assert false
+        return
+    }
+    let expected_burst_key = compute_prefix_key("qwen3-8b", burst[0u64].messages.view_of(), empty_tools.view_of(), .Text)
+    assert burst_plan.groups.len() == 1u64
+    assert burst_plan.groups[0u64].key == expected_burst_key
+    assert burst_plan.groups[0u64].shared_system_prompt == sys_a
+    assert burst_plan.groups[0u64].item_indices.len() == 16u64
+    assert burst_plan.total_estimated_saved_prefill_tokens == 15u64 * expected_burst_key.system_tokens
+
+    // 2. Mixed-prefix burst including empty-system, multi-system joined match, and non-matching multi-system
+    let multi_eq_msgs: Vec<Message> = [msg_system("Rule A: respond concisely."), msg_system("Extra rule.")]
+    let single_joined_msgs: Vec<Message> = [msg_system("Rule A: respond concisely.\n\nExtra rule."), msg_user("u")]
+    let empty_sys_msgs_1: Vec<Message> = [msg_user("plain user 1")]
+    let empty_sys_msgs_2: Vec<Message> = [msg_system("   "), msg_user("plain user 2")]
+    let mixed: Vec<CompletionRequest> = [
+        make_test_req("qwen3-8b", sys_a, "0"),
+        CompletionRequest { model: "qwen3-8b", messages: multi_eq_msgs },
+        CompletionRequest { model: "qwen3-8b", messages: empty_sys_msgs_1 },
+        make_test_req("qwen3-8b", sys_b, "3"),
+        CompletionRequest { model: "qwen3-8b", messages: single_joined_msgs },
+        CompletionRequest { model: "qwen3-8b", messages: empty_sys_msgs_2 },
+        make_test_req("qwen3-8b", sys_a, "6"),
+    ]
+    let .Ok(mixed_plan) = plan_shared_prefix_batch(mixed.view_of(), LocalBatchConfig {}) else {
+        assert false
+        return
+    }
+    assert mixed_plan.groups.len() == 4u64
+    assert mixed_plan.groups[0u64].item_indices == [0u64, 6u64]
+    assert mixed_plan.groups[1u64].item_indices == [1u64, 4u64]
+    assert mixed_plan.groups[1u64].shared_system_prompt == "Rule A: respond concisely.\n\nExtra rule."
+    assert mixed_plan.groups[2u64].item_indices == [2u64, 5u64]
+    assert mixed_plan.groups[2u64].shared_system_prompt == ""
+    assert mixed_plan.groups[3u64].item_indices == [3u64]
+    assert mixed_plan.groups[1u64].key == compute_prefix_key("qwen3-8b", mixed[1u64].messages.view_of(), empty_tools.view_of(), .Text)
+
+    // 3. Tools and JsonSchema must never merge with plain Text requests even with identical model & system
+    let tool_list: Vec<ToolDef> = [ToolDef {
+        name: "search",
+        description: "Search docs",
+        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}",
+    }]
+    let schema_a = ResponseFormat.JsonSchema { name: "res_a", schema_json: "{\"type\":\"object\"}", strict: true }
+    let schema_b = ResponseFormat.JsonSchema { name: "res_b", schema_json: "{\"type\":\"object\"}", strict: true }
+    let rich_reqs: Vec<CompletionRequest> = [
+        make_test_req("qwen3-8b", sys_a, "plain-0"),
+        CompletionRequest { model: "qwen3-8b", messages: [msg_system(sys_a), msg_user("tool-1")], tools: tool_list.clone() },
+        CompletionRequest { model: "qwen3-8b", messages: [msg_system(sys_a), msg_user("schema-a-2")], response_format: schema_a.clone() },
+        make_test_req("qwen3-8b", sys_a, "plain-3"),
+        CompletionRequest { model: "qwen3-8b", messages: [msg_system(sys_a), msg_user("tool-4")], tools: tool_list.clone() },
+        CompletionRequest { model: "qwen3-8b", messages: [msg_system(sys_a), msg_user("schema-a-5")], response_format: schema_a.clone() },
+        CompletionRequest { model: "qwen3-8b", messages: [msg_system(sys_a), msg_user("schema-b-6")], response_format: schema_b.clone() },
+    ]
+    let .Ok(rich_plan) = plan_shared_prefix_batch(rich_reqs.view_of(), LocalBatchConfig {}) else {
+        assert false
+        return
+    }
+    assert rich_plan.groups.len() == 4u64
+    assert rich_plan.groups[0u64].item_indices == [0u64, 3u64]
+    assert rich_plan.groups[1u64].item_indices == [1u64, 4u64]
+    assert rich_plan.groups[2u64].item_indices == [2u64, 5u64]
+    assert rich_plan.groups[3u64].item_indices == [6u64]
+
+    let expected_tool_key = compute_prefix_key("qwen3-8b", rich_reqs[1u64].messages.view_of(), tool_list.view_of(), .Text)
+    let expected_schema_a_key = compute_prefix_key("qwen3-8b", rich_reqs[2u64].messages.view_of(), empty_tools.view_of(), schema_a)
+    let expected_schema_b_key = compute_prefix_key("qwen3-8b", rich_reqs[6u64].messages.view_of(), empty_tools.view_of(), schema_b)
+    assert rich_plan.groups[0u64].key == expected_burst_key
+    assert rich_plan.groups[1u64].key == expected_tool_key
+    assert rich_plan.groups[2u64].key == expected_schema_a_key
+    assert rich_plan.groups[3u64].key == expected_schema_b_key
+    assert rich_plan.total_estimated_saved_prefill_tokens == expected_burst_key.system_tokens + expected_tool_key.system_tokens + expected_schema_a_key.system_tokens
+}

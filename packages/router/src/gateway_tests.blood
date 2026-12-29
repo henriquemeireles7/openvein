@@ -1,0 +1,94 @@
+namespace openvein.router
+
+test "response cache expires and evicts oldest even with a tiny cap" {
+    provide { std.sys.Host } {
+        let c = ResponseCache.open(ResponseCacheConfig { max_bytes: 8u64 })?
+        defer ResponseCache.close(move c)
+        assert ResponseCache.store_raw(mut c,"a","m","{}",1000i64,1i64)
+        assert ResponseCache.store_raw(mut c,"b","m","{}",1000i64,2i64)
+        assert ResponseCache.store_raw(mut c,"c","m","{}",1000i64,3i64)
+        assert ResponseCache.entry_count(mut c) == 2u64
+        assert ResponseCache.lookup_raw(mut c,"a",9i64) is .None
+        assert ResponseCache.lookup_raw(mut c,"b",1001i64) is .Some(_)
+        assert ResponseCache.lookup_raw(mut c,"b",1002i64) is .None
+        assert !ResponseCache.store_raw(mut c,"x","m","too large",1000i64,5i64)
+        assert !ResponseCache.store_raw(mut c,"x","m","{}",1000i64,9223372036854775807i64)
+    }
+}
+
+test "gateway rejects unauthorized traffic before cache and scopes cache hits" {
+    provide { std.sys.Host } {
+        let c = ResponseCache.open(ResponseCacheConfig {})?
+        defer ResponseCache.close(move c)
+        let r = Router.new(RouterConfig { targets:[openvein.core.RouteTarget { provider:.Mock, model:"mock" }] })
+        let req = bloodkit.http.HttpRequest {
+            method:"POST", path:"/v1/chat/completions",
+            body:"{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}",
+        }
+        assert gw_handle(mut c,mut r,req,"test","a").status == 401u16
+        req.auth_header = "Bearer test"
+        assert gw_handle(mut c,mut r,req,"test","b").status == 200u16
+        assert gw_handle(mut c,mut r,req,"test","c").status == 200u16
+        assert c.stats.hits == 1u64 && c.stats.misses == 1u64
+        req.headers.push(wire_header("x-openvein-user","next"))
+        assert gw_handle(mut c,mut r,req,"test","d").status == 200u16
+        assert c.stats.misses == 2u64
+        req.body = "{\"temperature\":0.5,\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}"
+        assert gw_handle(mut c,mut r,req,"test","e").status == 200u16
+        assert c.stats.bypasses == 1u64
+        req.body = "{\"messages\":[]}"
+        assert gw_handle(mut c,mut r,req,"test","f").status == 400u16
+    }
+}
+
+test "embedding wire readers extract the first vector" {
+    assert embedding_values(.OpenAI,"{\"data\":[{\"embedding\":[1]}]}") is .Some(_)
+    assert embedding_values(.Ollama,"{\"embeddings\":[[1]]}") is .Some(_)
+    assert embedding_values(.Gemini,"{\"embedding\":{\"values\":[1]}}") is .Some(_)
+    assert embedding_values(.Gemini,"{}") is .None
+}
+
+test "gateway rejects truncated, trailing-garbage and non-object JSON bodies with a clear 400" {
+    let ok_body = "{\"model\":\"mock\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    let req = bloodkit.http.HttpRequest { method:"POST", path:"/v1/chat/completions", body:" ${ok_body}\n" }
+    assert gw_request(req,"mock") is .Ok(_)
+    let bad: Vec<str> = [
+        "", "hello", "[1,2]", "{\"model\":",
+        "{\"model\":\"mock\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]",
+        "${ok_body} GARBAGE", "${ok_body}{}",
+    ]
+    for b in bad {
+        req.body = b.clone()
+        assert gw_request(req,"mock") == .Err("invalid JSON body")
+    }
+    provide { std.sys.Host } {
+        let c = ResponseCache.open(ResponseCacheConfig {})?
+        defer ResponseCache.close(move c)
+        let r = Router.new(RouterConfig { targets:[openvein.core.RouteTarget { provider:.Mock, model:"mock" }] })
+        req.body = "${ok_body} GARBAGE"
+        let res = gw_handle(mut c,mut r,req,"","g")
+        assert res.status == 400u16 && res.body.contains("invalid JSON body")
+    }
+}
+
+test "gateway keys reject extra JSON before reservation and meter only the valid request" {
+    provide { std.sys.Host } {
+        let c = ResponseCache.open(ResponseCacheConfig {})?
+        defer ResponseCache.close(move c)
+        let l = UsageLedger.open_memory()?
+        defer UsageLedger.close(move l)
+        let .Ok(key) = UsageLedger.create_key(mut l,KeyPolicy {label:"local",allowed_models:"mock",rpm_limit:1i64}) else { assert false; return }
+        let r = Router.new(RouterConfig {targets:[openvein.core.RouteTarget {provider:.Mock,model:"mock"}]})
+        let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}"
+        let req = bloodkit.http.HttpRequest {
+            auth_header:"Bearer ${key}", method:"POST", path:"/v1/messages", body:"${body}{}",
+        }
+        assert gov_handle(mut l,mut c,mut r,req,"bad").status == 400u16
+        assert r.total_requests == 0u64 && c.stats.misses == 0u64
+        assert UsageLedger.usage_by_model(mut l)?.is_empty()
+        req.body = "\t${body}\r\n"
+        assert gov_handle(mut l,mut c,mut r,req,"ok").status == 200u16
+        assert gov_handle(mut l,mut c,mut r,req,"limit").status == 429u16
+        assert UsageLedger.usage_by_model(mut l)?[0u64].calls == 1i64
+    }
+}

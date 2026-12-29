@@ -1,0 +1,58 @@
+namespace openvein.router
+
+priv fn rp_cases() -> Vec<(str, Vec<str>)> {
+    let sk = "sk"
+    let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let vk = "ovk_${hex}"
+    [
+        ("Authorization: Bearer abcdEFGH1234tok", ["abcdEFGH1234tok"]),
+        ("x-api-key: hdrSECRETvalue77", ["hdrSECRETvalue77"]),
+        ("X-Goog-Api-Key: AIzaFAKEfake0123456789", ["AIzaFAKEfake0123456789"]),
+        ("{\"api-key\":\"jsonSecret9988\"}", ["jsonSecret9988"]),
+        ("api-key: plainhdr123456", ["plainhdr123456"]),
+        ("GET /v1/models?key=querySecret42&alt=sse", ["querySecret42"]),
+        ("err ${sk}-proj-abcdefghijklmnop12345 end", ["abcdefghijklmnop12345"]),
+        ("err ${sk}-or-v1-abcdef0123456789abcdef end", ["abcdef0123456789abcdef"]),
+        ("err ${sk}-ant-api03-ABCDEFGHIJKLMNOP end", ["ABCDEFGHIJKLMNOP"]),
+        ("deepseek ${sk}-0123456789abcdef0123 end", ["0123456789abcdef0123"]),
+        ("vk ${vk} tail", [hex.clone()]),
+        ("glued abc${vk}${vk} next", [hex.clone()]),
+        ("mixed Bearer zzTOKENzz9999 and x-api-key: mixHDR55555 and ${sk}-proj-mixmixmixmix1234 and ${vk}", ["zzTOKENzz9999", "mixHDR55555", "mixmixmixmix1234", hex.clone()]),
+        ("mail someone@example.com card 4111 1111 1111 1111", ["someone@example.com", "4111 1111 1111 1111"]),
+    ]
+}
+
+priv fn rp_clean() -> Vec<str> {
+    [
+        "",
+        "upstream returned 429 Too Many Requests for model gpt-4o-mini after 3 attempts",
+        "short ovk_example and ovk_${"z".repeat(64u64)}",
+        "task-runner skipped the keyboard step; monkey=banana",
+        "the [REDACTED] marker stays as is",
+        "x-api-key header was missing",
+    ]
+}
+
+test "redact: shared path hides every secret and stays idempotent" {
+    for (input, secrets) in rp_cases() {
+        let scrubbed = redact_text(input)
+        for s in secrets {
+            assert !scrubbed.contains(s)
+        }
+        assert !scrubbed.contains("]]")
+        assert redact_text(scrubbed) == scrubbed
+    }
+}
+
+test "redact: clean text is untouched" {
+    for input in rp_clean() {
+        assert redact_text(input) == input
+    }
+}
+
+test "redact: a redacted header value no longer gains a stray bracket" {
+    let out = redact_text("upstream 401 x-api-key: leak_hdr_77777 and api-key: other_hdr_8888")
+    assert !out.contains("]]")
+    assert !out.contains("leak_hdr_77777") && !out.contains("other_hdr_8888")
+    assert out.contains(REDACTED_MARKER)
+}

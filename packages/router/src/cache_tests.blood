@@ -1,0 +1,145 @@
+namespace openvein.router
+
+priv fn assert_rc_meta_matches_sum(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = bloodkit.sqlite.open_wal_db(path)?
+    defer bsqlite.Database.close(move db)
+    let sum_rs = db.query("SELECT COALESCE(SUM(size_bytes), 0) FROM response_cache")?
+    let meta_rs = db.query("SELECT total_bytes FROM response_cache_meta WHERE id = 1")?
+    assert !sum_rs.rows.is_empty() && !meta_rs.rows.is_empty()
+    let real_sum = bloodkit.sqlite.row_i64(sum_rs.rows[0u64], 0u64)
+    let meta_sum = bloodkit.sqlite.row_i64(meta_rs.rows[0u64], 0u64)
+    assert meta_sum == real_sum
+}
+
+test "response cache migration v3 upgrades v2 db and initializes meta total" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-rc-v3-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "rc.db")
+        {
+            let db = bloodkit.sqlite.open_wal_db(path.clone())?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE response_cache (key TEXT PRIMARY KEY, model TEXT NOT NULL, body TEXT NOT NULL, size_bytes INTEGER NOT NULL, created_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL)")?
+            let _ = db.exec("CREATE INDEX idx_response_cache_created ON response_cache(created_ms)")?
+            let _ = db.exec("INSERT INTO response_cache VALUES ('k1', 'm', 'aaaa', 6, 100, 999999)")?
+            let _ = db.exec("INSERT INTO response_cache VALUES ('k2', 'm', 'bbbbbb', 8, 200, 999999)")?
+            let _ = db.exec("PRAGMA user_version = 2")?
+        }
+        let c = ResponseCache.open(ResponseCacheConfig { path: path.clone(), max_bytes: 1024u64 })?
+        defer ResponseCache.close(move c)
+        assert c.stats.bytes == 14u64
+        assert ResponseCache.entry_count(mut c) == 2u64
+        assert_rc_meta_matches_sum(path.clone())?
+        let ver_db = bloodkit.sqlite.open_wal_db(path.clone())?
+        defer bsqlite.Database.close(move ver_db)
+        assert bloodkit.sqlite.current_user_version(mut ver_db)? == 3i64
+    }
+}
+
+test "response cache meta triggers stay exact across insert replace update delete and cross-connection writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-rc-trig-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "rc.db")
+        let c1 = ResponseCache.open(ResponseCacheConfig { path: path.clone(), max_bytes: 4096u64 })?
+        defer ResponseCache.close(move c1)
+        let c2 = ResponseCache.open(ResponseCacheConfig { path: path.clone(), max_bytes: 4096u64 })?
+        defer ResponseCache.close(move c2)
+
+        assert ResponseCache.store_raw(mut c1, "k1", "m", "hello", 5000i64, 1000i64)
+        assert_rc_meta_matches_sum(path.clone())?
+        assert ResponseCache.store_raw(mut c1, "k1", "m", "hello world longer", 5000i64, 1001i64)
+        assert_rc_meta_matches_sum(path.clone())?
+        assert ResponseCache.store_raw(mut c1, "k1", "m", "hi", 5000i64, 1002i64)
+        assert_rc_meta_matches_sum(path.clone())?
+        assert ResponseCache.store_raw(mut c2, "k2", "m", "from-conn-2", 1000i64, 1003i64)
+        assert_rc_meta_matches_sum(path.clone())?
+        assert ResponseCache.lookup_raw(mut c1, "k2", 2500i64) is .None
+        assert_rc_meta_matches_sum(path.clone())?
+
+        let raw_db = bloodkit.sqlite.open_wal_db(path.clone())?
+        defer bsqlite.Database.close(move raw_db)
+        let _ = raw_db.exec("UPDATE response_cache SET size_bytes = 99 WHERE key = 'k1'")?
+        assert_rc_meta_matches_sum(path.clone())?
+        let _ = raw_db.exec("DELETE FROM response_cache WHERE key = 'k1'")?
+        assert_rc_meta_matches_sum(path.clone())?
+    }
+}
+
+test "response cache evicts exact created_ms then rowid order on timestamp ties and multi-batch caps" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-rc-ties-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "rc.db")
+        // 6 entries all sharing created_ms=1000 with decreasing sizes so (created_ms, size_bytes) differs from (created_ms, rowid)
+        let c = ResponseCache.open(ResponseCacheConfig { path: path.clone(), max_bytes: 120u64, max_entry_bytes: 120u64 })?
+        defer ResponseCache.close(move c)
+        assert ResponseCache.store_raw(mut c, "k1", "m", "a".repeat(27u64), 5000i64, 1000i64) // size 30
+        assert ResponseCache.store_raw(mut c, "k2", "m", "b".repeat(22u64), 5000i64, 1000i64) // size 25
+        assert ResponseCache.store_raw(mut c, "k3", "m", "c".repeat(17u64), 5000i64, 1000i64) // size 20
+        assert ResponseCache.store_raw(mut c, "k4", "m", "d".repeat(12u64), 5000i64, 1000i64) // size 15
+        assert ResponseCache.store_raw(mut c, "k5", "m", "e".repeat(7u64), 5000i64, 1000i64)  // size 10
+        assert ResponseCache.store_raw(mut c, "k6", "m", "f".repeat(7u64), 5000i64, 1000i64)  // size 10 (total 110)
+        // Store 40 bytes -> total 150 > 120 -> need 30 bytes -> MUST evict k1 (rowid 1, size 30), keeping k2..k6!
+        assert ResponseCache.store_raw(mut c, "k7", "m", "g".repeat(37u64), 5000i64, 2000i64)
+        assert ResponseCache.lookup_raw(mut c, "k1", 2001i64) is .None
+        assert ResponseCache.lookup_raw(mut c, "k2", 2001i64) is .Some(_)
+        assert ResponseCache.lookup_raw(mut c, "k5", 2001i64) is .Some(_)
+        assert ResponseCache.lookup_raw(mut c, "k7", 2001i64) is .Some(_)
+        assert_rc_meta_matches_sum(path.clone())?
+
+        // Expired rows evicted before oldest unexpired rows
+        let c_exp = ResponseCache.open(ResponseCacheConfig { path: ":memory:", max_bytes: 60u64, max_entry_bytes: 60u64 })?
+        defer ResponseCache.close(move c_exp)
+        assert ResponseCache.store_raw(mut c_exp, "old_alive", "m", "a".repeat(20u64), 90_000i64, 100i64) // size 30
+        assert ResponseCache.store_raw(mut c_exp, "new_dead", "m", "b".repeat(21u64), 1000i64, 200i64)   // size 30, expires 1200
+        assert ResponseCache.store_raw(mut c_exp, "fresh", "m", "c".repeat(24u64), 90_000i64, 2000i64)   // size 30 -> evicts new_dead only
+        assert ResponseCache.lookup_raw(mut c_exp, "old_alive", 2001i64) is .Some(_)
+        assert ResponseCache.lookup_raw(mut c_exp, "new_dead", 2001i64) is .None
+        assert ResponseCache.lookup_raw(mut c_exp, "fresh", 2001i64) is .Some(_)
+
+        // Multi-batch eviction (>16 rows evicted in one store)
+        let c_mb = ResponseCache.open(ResponseCacheConfig { path: ":memory:", max_bytes: 400u64, max_entry_bytes: 400u64 })?
+        defer ResponseCache.close(move c_mb)
+        let i: u64 = 0u64
+        while i < 40u64 {
+            let k = "r${std.text.show(100u64 + i)}"
+            assert ResponseCache.store_raw(mut c_mb, k, "m", "12345", 60_000i64, 1000i64 + i.to_i64()) // size 10
+            i += 1u64
+        }
+        assert ResponseCache.entry_count(mut c_mb) == 40u64
+        // Store 250-byte entry -> evicts exact 25 oldest rows (r100..r124), keeps r125..r139 + big
+        assert ResponseCache.store_raw(mut c_mb, "big", "m", "z".repeat(246u64), 60_000i64, 5000i64)
+        assert ResponseCache.entry_count(mut c_mb) == 16u64
+        assert ResponseCache.lookup_raw(mut c_mb, "r124", 5001i64) is .None
+        assert ResponseCache.lookup_raw(mut c_mb, "r125", 5001i64) is .Some(_)
+        assert ResponseCache.lookup_raw(mut c_mb, "big", 5001i64) is .Some(_)
+    }
+}
+
+test "response cache store_raw retries through concurrent WAL writer lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ov-rc-lock-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "rc.db")
+        let c = ResponseCache.open(ResponseCacheConfig { path: path.clone(), max_bytes: 2048u64 })?
+        defer ResponseCache.close(move c)
+        assert ResponseCache.store_raw(mut c, "init", "m", "seed", 60_000i64, 1000i64)
+        let lock_path = path.clone()
+        scope {
+            let holder = fork {
+                let ldb = bloodkit.sqlite.open_wal_db(lock_path)?
+                defer bsqlite.Database.close(move ldb)
+                let _ = ldb.exec("BEGIN IMMEDIATE")?
+                std.time.sleep(std.time.millis(100i64))
+                let _ = ldb.exec("COMMIT")?
+            }
+            std.time.sleep(std.time.millis(20i64))
+            assert ResponseCache.store_raw(mut c, "after_lock", "m", "payload", 60_000i64, 2000i64)
+            let _ = std.tasks.Task.join(move holder)
+        }
+        assert c.stats.errors == 0u64
+        assert ResponseCache.lookup_raw(mut c, "after_lock", 2001i64) is .Some(_)
+        assert_rc_meta_matches_sum(path.clone())?
+    }
+}

@@ -1,0 +1,153 @@
+namespace openvein.router
+
+priv fn gw_text(msg: std.json.Cursor) -> Result<str, str> {
+    let .Some(raw) = cursor_field_opt(msg, "content") else { return .Err("missing content") }
+    if (try raw.as_str()) is .Ok(s) { return .Ok(s) }
+    let parts = raw
+    let out = std.bytes.Bytes.new()
+    loop {
+        let .Ok(next) = try parts.next_elem() else { return .Err("expected content blocks") }
+        let .Some(block) = next else { break }
+        if cursor_str_or(block, "type", "") != "text" { return .Err("unsupported content block") }
+        out.push_str(cursor_str_or(block, "text", ""))
+    }
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn gw_messages(root: std.json.Cursor) -> Result<Vec<openvein.core.Message>, str> {
+    let .Some(arr) = cursor_field_opt(root, "messages") else { return .Err("messages required") }
+    let msgs: Vec<openvein.core.Message> = []
+    let system = cursor_str_or(root, "system", "")
+    if !system.is_empty() { msgs.push(openvein.core.msg_system(system)) }
+    let count = 0u64
+    loop {
+        let .Ok(next) = try arr.next_elem() else { return .Err("expected messages array") }
+        let .Some(item) = next else { break }
+        count += 1u64
+        if count > 512u64 { return .Err("too many messages") }
+        let content = gw_text(item)?
+        let msg = match cursor_str_or(item, "role", "") {
+            "assistant" => openvein.core.msg_assistant_tools(content, parse_openai_tool_calls(item))
+            "system" => openvein.core.msg_system(content)
+            "user" => openvein.core.msg_user(content)
+            "tool" => openvein.core.msg_tool(cursor_str_or(item, "tool_call_id", ""), cursor_str_or(item, "name", ""), content)
+            _ => return .Err("invalid message role")
+        }
+        msgs.push(move msg)
+    }
+    if count == 0u64 { return .Err("empty messages") }
+    .Ok(move msgs)
+}
+
+// Field lookups alone can stop before the closing brace. Validate one
+// complete document, then reuse the bounded cursor for all lookups.
+priv fn gw_request(req: bloodkit.http.HttpRequest, default_model: str) -> Result<openvein.core.CompletionRequest, str> {
+    let docs = std.json.Cursor.new(req.body)
+    let .Ok(.Some(root)) = try docs.next_doc() else { return .Err("invalid JSON body") }
+    let .Ok(.Object) = try root.kind() else { return .Err("invalid JSON body") }
+    let parsed = gw_parse_fields(req, default_model, root)
+    if !docs.at_end() { return .Err("invalid JSON body") }
+    parsed
+}
+
+priv fn gw_parse_fields(req: bloodkit.http.HttpRequest, default_model: str, root: std.json.Cursor) -> Result<openvein.core.CompletionRequest, str> {
+    let model = cursor_str_or(root, "model", default_model)
+    if model.trim().is_empty() || model.len() > 256u64 { return .Err("invalid model") }
+    let .Ok(temp) = try root.f64_or("temperature", 0.0) else { return .Err("invalid temperature") }
+    let max_t = cursor_u64_or(root, "max_tokens", 1024u64)
+    if max_t == 0u64 || max_t > 1048576u64 { return .Err("invalid token limit") }
+    let messages = gw_messages(root)?
+    let q = openvein.core.CompletionRequest {
+        model: model, messages: move messages, temperature: temp, max_tokens: max_t.to_u32(),
+        session_id: bloodkit.http.get_header(req, "x-openvein-session"),
+        user_tag: bloodkit.http.get_header(req, "x-openvein-user"),
+        stream: cursor_bool_or(root, "stream", false),
+    }
+    if cursor_field_opt(root, "response_format") is .Some(fmt) {
+        q.response_format = gw_format(fmt)?
+    }
+    if cursor_field_opt(root, "tools") is .Some(tools) { q.tools = gw_tools(tools)? }
+    if openvein.core.validate_request_params(q) is .Err(_) { return .Err("invalid parameters") }
+    .Ok(move q)
+}
+
+priv fn gw_tools(arr: std.json.Cursor) -> Result<Vec<openvein.core.ToolDef>, str> {
+    let out: Vec<openvein.core.ToolDef> = []
+    let entries = arr
+    loop {
+        let .Ok(next) = try entries.next_elem() else { return .Err("invalid tools") }
+        let .Some(t) = next else { break }
+        let obj = cursor_field_opt(t, "function") ?? t
+        let name = cursor_str_or(obj, "name", "")
+        if name.is_empty() || out.len() >= 128u64 { return .Err("invalid tool definition") }
+        let raw = cursor_field_opt(obj, "parameters") ?? (cursor_field_opt(obj, "input_schema") ?? obj)
+        out.push(openvein.core.ToolDef { name: name, description: cursor_str_or(obj, "description", ""), parameters_schema_json: cursor_raw_or(raw,"{}") })
+    }
+    .Ok(move out)
+}
+
+priv fn gw_format(fmt: std.json.Cursor) -> Result<openvein.core.ResponseFormat, str> {
+    match cursor_str_or(fmt, "type", "") {
+        "text" => .Ok(.Text)
+        "json_object" => .Ok(.JsonObject)
+        "json_schema" => {
+            let .Some(obj) = cursor_field_opt(fmt, "json_schema") else { return .Err("missing json_schema") }
+            let .Some(schema) = cursor_field_opt(obj, "schema") else { return .Err("missing schema") }
+            .Ok(.JsonSchema { name: cursor_str_or(obj, "name", "result"), schema_json: cursor_raw_or(schema,"{}"), strict: cursor_bool_or(obj,"strict",true) })
+        }
+        _ => .Err("unknown response format")
+    }
+}
+
+priv fn gw_stream(resp: openvein.core.CompletionResponse, common: str, parts: [str]) -> bloodkit.http.HttpResponse {
+    let prefix = "data: {${common},\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":"
+    let frames = std.bytes.Bytes.with_capacity(resp.content.len()+512u64)
+    frames.push_str("${prefix}{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n")
+    let len = 0u64
+    for part in parts { len += part.len() }
+    if len != resp.content.len() {
+        frames.push_str("${prefix}{\"content\":${std.json.encode(resp.content)}},\"finish_reason\":null}]}\n\n")
+    } else {
+        for part in parts { frames.push_str("${prefix}{\"content\":${std.json.encode(part)}},\"finish_reason\":null}]}\n\n") }
+    }
+    if !resp.tool_calls.is_empty() {
+        let w = std.json.Writer.with_capacity(256u64)
+        w.begin_object()
+        write_openai_tool_calls(mut w,resp.tool_calls.view_of())
+        w.end_object()
+        frames.push_str("${prefix}${w.finish()},\"finish_reason\":null}]}\n\n")
+    }
+    let reason = openvein.core.finish_reason_name(resp.finish_reason)
+    frames.push_str("${prefix}{},\"finish_reason\":\"${reason}\"}]}\n\ndata: [DONE]\n\n")
+    bloodkit.http.HttpResponse { is_sse:true, body:std.bytes.Bytes.into_str_lossy(move frames), content_type:"text/event-stream" }
+}
+
+priv fn gw_response(resp: openvein.core.CompletionResponse, id: str, anthropic: bool, stream: bool, parts: [str]) -> bloodkit.http.HttpResponse {
+    let inp = resp.usage.input_tokens
+    let out = resp.usage.output_tokens
+    if anthropic {
+        let stop = match resp.finish_reason { .Length => "max_tokens", .ToolCalls => "tool_use", _ => "end_turn" }
+        let block = std.json.Writer.with_capacity(resp.content.len()+256u64)
+        block.begin_object()
+        block.field_str("id",id)
+        block.field_str("model",resp.model)
+        block.field_str("type","message")
+        block.field_str("role","assistant")
+        write_anthropic_assistant_blocks(mut block,openvein.core.msg_assistant_tools(resp.content,resp.tool_calls))
+        block.field_str("stop_reason",stop)
+        block.key("usage")
+        block.begin_object()
+        block.field_u64("input_tokens",inp)
+        block.field_u64("output_tokens",out)
+        block.end_object()
+        block.end_object()
+        return bloodkit.http.json_response(200u16,block.finish())
+    }
+    let common = "\"id\":${std.json.encode(id)},\"model\":${std.json.encode(resp.model)}"
+    if stream { return gw_stream(resp,common,parts) }
+    let reason = openvein.core.finish_reason_name(resp.finish_reason)
+    let w = std.json.Writer.with_capacity(resp.content.len() + 128u64)
+    write_openai_message(mut w, openvein.core.msg_assistant_tools(resp.content, resp.tool_calls))
+    let body = "{${common},\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":${w.finish()},\"finish_reason\":\"${reason}\"}],\"usage\":{\"prompt_tokens\":${inp},\"completion_tokens\":${out},\"total_tokens\":${inp + out}}}"
+    bloodkit.http.json_response(200u16, body)
+}

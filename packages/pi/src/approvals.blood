@@ -1,0 +1,45 @@
+namespace openvein.pi
+
+@derive(Eq, Show)
+pub struct ToolContext {
+    pub session_id: str
+    pub user_tag: str
+    pub step: u32
+    pub tool_call_id: str
+    pub idempotency_key: str
+    pub workspace_root: str
+    pub metadata: Vec<openvein.core.MetaEntry> = []
+}
+
+pub fn tool_idempotency_key(session: str, step: u32, id: str) -> str {
+    let encoded = "${session.len()}:${session}:${step}:${id.len()}:${id}"
+    std.enc.hex_32(std.crypto.sha256(encoded))
+}
+
+pub fn tool_context(cfg: PiAgentConfig, step: u32, call: openvein.core.ToolCall) -> ToolContext {
+    ToolContext {
+        session_id: cfg.session_id.clone(),
+        user_tag: cfg.user_tag.clone(),
+        step: step,
+        tool_call_id: call.id.clone(),
+        idempotency_key: tool_idempotency_key(cfg.session_id, step, call.id),
+        workspace_root: cfg.workspace_root.clone(),
+        metadata: cfg.metadata.clone(),
+    }
+}
+
+priv fn approval_money_action(call: openvein.core.ToolCall) -> bool {
+    let text = std.text.ascii_lower_str("${call.name} ${hook_unescape_json(call.arguments_json)}")
+    for word in ["money_gate", "money gate", "four_stops", "four-stops", "four stops",
+                 "invoice", "purchase", "checkout", "payment", "pay_", "refund", "charge",
+                 "payout", "transfer", "spend", "subscription", "billing", "price", "ad_limit"] {
+        if text.contains(word) { return true }
+    }
+    false
+}
+
+priv fn approval_required(cfg: PiAgentConfig, call: openvein.core.ToolCall, def: openvein.core.ToolDef) -> bool {
+    let permission = evaluate_tool_permission(cfg.permission_rules.view_of(), call)
+    if permission == .Deny { return false }
+    permission == .Ask || def.requires_approval || (cfg.enforce_money_gate && approval_money_action(call))
+}

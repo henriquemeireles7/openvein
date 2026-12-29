@@ -1,0 +1,108 @@
+namespace openvein.core
+
+// ---------------------------------------------------------------------------
+// Tests for ModelSpec cost math, RoutePolicy and route suffix parsing
+// ---------------------------------------------------------------------------
+
+test "catalog: route suffix parser strips known suffixes and keeps ollama tags" {
+    let floor = parse_route_suffix("gpt-4o:floor")
+    assert floor.base_model == "gpt-4o"
+    assert floor.has_sort && floor.sort == .CostFloor
+    assert !floor.local_only
+
+    let nitro = parse_route_suffix(" openrouter/auto:nitro ")
+    assert nitro.base_model == "openrouter/auto"
+    assert nitro.sort == .ThroughputNitro
+
+    let tagged = parse_route_suffix("llama3.2:3b:local")
+    assert tagged.base_model == "llama3.2:3b"
+    assert tagged.local_only && !tagged.has_sort
+
+    // Last sort suffix wins; :local stacks with it.
+    let stacked = parse_route_suffix("auto:nitro:local:fast")
+    assert stacked.base_model == "auto"
+    assert stacked.sort == .LatencyFast && stacked.local_only
+
+    let plain = parse_route_suffix("qwen2.5:7b")
+    assert plain.base_model == "qwen2.5:7b" && !plain.has_sort && !plain.local_only
+    assert !has_route_suffix("qwen2.5:7b")
+    assert has_route_suffix("auto:fast")
+    assert !has_route_suffix("auto:FAST")
+    assert parse_route_suffix("auto:FAST").base_model == "auto:FAST"
+
+    // Bounded: at most ROUTE_SUFFIX_MAX suffixes are stripped.
+    let many = parse_route_suffix("m:local:local:local:local:local")
+    assert many.base_model == "m:local"
+    assert parse_route_suffix(":floor").base_model == ""
+}
+
+test "catalog: suffix applies on top of policy and default policy is inactive" {
+    let base = RoutePolicy {}
+    assert !route_policy_is_active(base)
+    assert route_policy_is_active(RoutePolicy { zdr_only: true })
+    assert route_policy_is_active(RoutePolicy { max_input_micros: 1u64 })
+    assert route_policy_is_active(RoutePolicy { allow_fallbacks: false })
+    assert route_policy_is_active(RoutePolicy { ignore_providers: [.OpenAI] })
+
+    let p = apply_route_suffix(RoutePolicy { zdr_only: true, sort: .LatencyFast }, parse_route_suffix("x:floor:local"))
+    assert p.sort == .CostFloor && p.local_only && p.zdr_only
+    let keep = apply_route_suffix(RoutePolicy { sort: .LatencyFast }, parse_route_suffix("x"))
+    assert keep.sort == .LatencyFast
+    assert route_sort_name(.ThroughputNitro) == "nitro"
+}
+
+test "catalog: anthropic cache_creation and cache_read cost is exact" {
+    let sonnet = ModelSpec {
+        provider: .Anthropic,
+        model_prefix: "claude-sonnet-4",
+        input_per_1m_micros: 3_000_000u64,
+        output_per_1m_micros: 15_000_000u64,
+        cache_read_per_1m_micros: 300_000u64,
+        cache_write_per_1m_micros: 3_750_000u64,
+    }
+    // Anthropic input_tokens already excludes cache reads and writes.
+    let u = Usage {
+        input_tokens: 1_000_000u64,
+        output_tokens: 500_000u64,
+        cached_tokens: 2_000_000u64,
+        cache_write_tokens: 4_000_000u64,
+    }
+    // 3_000_000 + 600_000 + 15_000_000 + 7_500_000
+    assert compute_spec_cost_micros(u, sonnet) == 26_100_000u64
+
+    // Small counts floor per component exactly like the legacy formula.
+    let small = Usage { input_tokens: 10u64, output_tokens: 3u64, cached_tokens: 7u64, cache_write_tokens: 1u64 }
+    assert compute_spec_cost_micros(small, sonnet) == 30u64 + 45u64 + 2u64 + 3u64
+}
+
+test "catalog: openai-style input includes cache and matches legacy compute_cost_micros" {
+    let spec = ModelSpec {
+        provider: .OpenAI,
+        model_prefix: "gpt-4o-mini",
+        input_per_1m_micros: 150_000u64,
+        output_per_1m_micros: 600_000u64,
+        cache_read_per_1m_micros: 75_000u64,
+    }
+    let u = Usage { input_tokens: 1_000_000u64, output_tokens: 500_000u64, cached_tokens: 200_000u64 }
+    assert compute_spec_cost_micros(u, spec) == 435_000u64
+    assert compute_spec_cost_micros(u, spec) == compute_cost_micros(u, model_spec_price(spec))
+    assert uncached_input_tokens(.OpenAI, Usage { input_tokens: 5u64, cached_tokens: 9u64 }) == 0u64
+}
+
+test "catalog: hostile token counts saturate instead of trapping" {
+    let spec = ModelSpec {
+        provider: .Anthropic,
+        model_prefix: "x",
+        input_per_1m_micros: 15_000_000u64,
+        output_per_1m_micros: 75_000_000u64,
+        cache_read_per_1m_micros: 1_500_000u64,
+        cache_write_per_1m_micros: std.u64.MAX,
+    }
+    let max = std.u64.MAX
+    let u = Usage { input_tokens: max, output_tokens: max, cached_tokens: max, cache_write_tokens: max }
+    assert compute_spec_cost_micros(u, spec) == max
+    assert per_million_cost(max, 1u64) == max / 1_000_000u64
+    assert per_million_cost(1_999_999u64, 3u64) == 5u64
+    assert per_million_cost(500_000u64, max) == max / 2u64
+    assert per_million_cost(0u64, max) == 0u64
+}

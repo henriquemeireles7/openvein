@@ -1,0 +1,39 @@
+namespace openvein.cli
+
+@derive(std.Json)
+priv struct GuardJson {
+    ok: bool
+    blocked: bool
+    events: u64
+    mean_us: f64
+}
+
+priv fn cmd_guard(args: [str]) -> (i32, str) needs { std.sys.Clock } {
+    if args.len < 2u64 || args[0u64] != "--prompt" {
+        return cli_err(2i32, "invalid_args", "expected --prompt <text> [--iters N]")
+    }
+    let iters = if args.len == 2u64 { 1u64 } else {
+        match parse_bench_iters(args[2u64..]) {
+            .Ok(n) => n
+            .Err(msg) => return cli_err(2i32, "invalid_args", msg)
+        }
+    }
+    let policy = openvein.router.default_guardrails()
+    let start = std.sys.Clock.now()
+    let i = 0u64
+    let blocked = false
+    let events = 0u64
+    while i < iters {
+        let d = openvein.router.check_guardrails(args[1u64], policy.before.view_of(), .Request)
+        blocked = d.blocked
+        events = d.events.len()
+        i += 1u64
+    }
+    let out = GuardJson {
+        ok: !blocked,
+        blocked: blocked,
+        events: events,
+        mean_us: mean_us(elapsed_us_since(start), iters),
+    }
+    (if blocked { 1i32 } else { 0i32 }, std.json.encode(out))
+}

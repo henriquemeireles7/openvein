@@ -1,0 +1,53 @@
+namespace openvein.cli
+
+priv fn gw_opts(args: [str]) -> Result<openvein.router.GatewayConfig, str> needs { std.sys.Env, std.sys.Fs } {
+    let target = openvein.core.RouteTarget { provider: .Mock, model: "", max_retries: 0u32 }
+    let cfg = openvein.router.GatewayConfig { router: openvein.router.RouterConfig { targets: [] } }
+    let i = 0u64
+    while i < args.len {
+        let flag = args[i]
+        let value = next_flag_val(args, i, flag)?
+        match flag {
+            "--port" => {
+                let port = parse_u64_strict(value) ?? 0u64
+                if port == 0u64 || port > 65535u64 { return .Err("invalid port") }
+                cfg.port = port.to_u16()
+            }
+            "--provider" => {
+                let .Some(kind) = openvein.core.parse_provider_kind(value) else { return .Err("unknown provider") }
+                target.provider = kind
+            }
+            "--model" => target.model = value.clone()
+            "--base-url" => target.base_url = value.clone()
+            "--host" => cfg.bind_host = value.clone()
+            "--cache-db" => cfg.cache_path = value.clone()
+            "--keys-db" => cfg.keys_path = value.clone()
+            "--config" => cfg.experiments = read_experiments(value)?
+            "--experiments-db" => cfg.experiment_db = value.clone()
+            "--key-label" => target.vault_key_label = value.clone()
+            "--vault" => cfg.router.vault_path = value.clone()
+            _ => return .Err("unknown serve flag")
+        }
+        i += 2u64
+    }
+    if !cfg.experiments.providers.is_empty() && cfg.experiment_db.is_empty() { cfg.experiment_db = "experiments.db" }
+    if cfg.experiments.providers.is_empty() && !cfg.experiment_db.is_empty() { return .Err("experiments require --config") }
+    cfg.token = std.sys.Env.var("OPENVEIN_SERVE_TOKEN") ?? ""
+    cfg.router.vault_passphrase = std.sys.Env.var("OPENVEIN_VAULT_PASSPHRASE") ?? ""
+    if target.provider == .Mock && target.model.is_empty() { target.model = "mock" }
+    cfg.router.targets.push(move target)
+    .Ok(move cfg)
+}
+
+priv fn cmd_serve(args: [str]) -> (i32, str)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+{
+    let cfg = match gw_opts(args) {
+        .Ok(v) => v
+        .Err(reason) => return cli_err(2i32, "invalid_args", reason)
+    }
+    match openvein.router.serve_gateway(cfg) {
+        .Ok(n) => (0i32, "served ${n} requests")
+        .Err(reason) => cli_err(1i32, "serve_error", reason)
+    }
+}

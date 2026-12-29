@@ -1,0 +1,80 @@
+namespace openvein.router
+
+priv fn exp_select(conf: openvein.core.OpenVeinConfig, name: str, session: str) -> Option<openvein.core.WeightedVariant> {
+    for f in conf.functions {
+        if f.name == name { return select_variant(f,session) }
+    }
+    .None
+}
+
+priv fn exp_call(mut l: UsageLedger, mut cache: ResponseCache, cfg: GatewayConfig, req: bloodkit.http.HttpRequest)
+    -> bloodkit.http.HttpResponse needs { std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+{
+    let .Ok(q) = gw_request(req,"auto") else { return bloodkit.http.error_response(400u16,"invalid request") }
+    let call = FunctionCallRequest { function_name:req.path[14u64..].clone(), session_id:q.session_id.clone(), request:move q }
+    dispatch_function(mut l,mut cache,cfg,move call)
+}
+
+priv fn dispatch_function(mut l: UsageLedger, mut cache: ResponseCache, cfg: GatewayConfig, move call: FunctionCallRequest)
+    -> bloodkit.http.HttpResponse needs { std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+{
+    let name = call.function_name
+    let session = call.session_id
+    let q = call.request
+    if session.trim().is_empty() || gov_tag(session) != session { return bloodkit.http.error_response(400u16,"session required") }
+    let .Some(v) = exp_select(cfg.experiments,name,session) else { return bloodkit.http.error_response(404u16,"unknown function") }
+    let .Some(t) = openvein.core.config_target(cfg.experiments,v.target) else { return bloodkit.http.error_response(503u16,"target unavailable") }
+    if (q.model != "auto" && q.model != t.model) || q.stream || !q.tools.is_empty() { return bloodkit.http.error_response(400u16,"function controls model and returns unary output") }
+    q.model = t.model.clone()
+    let .Ok(random) = gov_id() else { return bloodkit.http.error_response(503u16,"inference unavailable") }
+    let id = "inf_${random}"
+    let r = Router.new(RouterConfig {targets:[t.clone()], vault_path:cfg.router.vault_path.clone(),vault_passphrase:cfg.router.vault_passphrase.clone()})
+    let scope = CacheScope {scope_id:"fn:${name}:${v.name}",ttl_ms:cfg.experiments.cache_ttl_s * 1000i64}
+    if scope.ttl_ms == 0i64 { scope.mode = .Bypass }
+    let start = std.sys.Clock.now()
+    let result = ResponseCache.complete_with_mock(mut cache,mut r,q,scope,|_ch| true,deterministic_mock_reply)
+    let .Ok(resp) = result.result else { return bloodkit.http.error_response(502u16,"provider error") }
+    let elapsed = (std.sys.Clock.now() - start) / 1000000u64
+    let rec = UsageRecord {
+        inference_id:id.clone(), function_name:name.clone(), variant_name:v.name.clone(),
+        session_id:gov_hash(session), provider:openvein.core.provider_name(resp.provider), model:t.model,
+        input_tokens:resp.usage.input_tokens, output_tokens:resp.usage.output_tokens, cached_tokens:resp.usage.cached_tokens,
+        cost_usd_micros:resp.usage.cost_usd_micros, latency_ms:elapsed, ts_ms:cache_wall_ms(),
+    }
+    if (try UsageLedger.record(mut l,rec)) is .Err(_) { return bloodkit.http.error_response(503u16,"record failed") }
+    let res = bloodkit.http.json_response(200u16,"{\"inference_id\":\"${id}\",\"variant\":${std.json.encode(v.name)},\"output\":${std.json.encode(resp.content)}}")
+    gw_reply(mut res,result.status,openvein.core.provider_name(resp.provider),resp.usage.cost_usd_micros,start,id)
+    res
+}
+
+priv fn exp_handle(mut l: UsageLedger, mut cache: ResponseCache, mut r: Router, cfg: GatewayConfig, req: bloodkit.http.HttpRequest, id: str)
+    -> bloodkit.http.HttpResponse needs { std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+{
+    if !cfg.token.is_empty() && !bloodkit.http.constant_time_eq(req.auth_header,"Bearer ${cfg.token}") { return bloodkit.http.error_response(401u16,"unauthorized") }
+    if req.body.len() > cfg.experiments.max_input_bytes.to_u64() { return bloodkit.http.error_response(413u16,"input too large") }
+    if req.method == "POST" && req.path == "/v1/feedback" {
+        let .Ok(event) = try std.json.decode<FeedbackEvent>(req.body) else { return bloodkit.http.error_response(400u16,"invalid feedback") }
+        if !Router.record_feedback(r,mut l,event) { return bloodkit.http.error_response(400u16,"unknown inference, duplicate or invalid score") }
+        return bloodkit.http.json_response(200u16,"{\"ok\":true}")
+    }
+    if req.method == "POST" && req.path.starts_with("/v1/functions/") { return exp_call(mut l,mut cache,cfg,req) }
+    gw_handle(mut cache,mut r,req,cfg.token,id)
+}
+
+priv fn exp_serve(listener: std.os.Fd, server: bloodkit.http.ServerConfig, cfg: GatewayConfig, mut cache: ResponseCache, mut r: Router)
+    -> Result<u64,str> needs { std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+{
+    if !cfg.keys_path.is_empty() || cfg.experiment_db == cfg.cache_path { return .Err("experiments require separate ledger and single-token auth") }
+    if cfg.experiments.local_only && !target_is_loopback(cfg.router.targets[0u64]) { return .Err("local providers only") }
+    let .Ok(l) = try UsageLedger.open(cfg.experiment_db) else { return .Err("cannot open experiments ledger") }
+    defer UsageLedger.close(move l)
+    let seq = 0u64
+    let boot = std.sys.Clock.now()
+    let n = provide { std.sys.Poll.Live } {
+        bloodkit.http.serve_loop(listener,server,cfg.max_requests,|req| {
+            seq += 1u64
+            exp_handle(mut l,mut cache,mut r,cfg,req,"ov-${boot}-${seq}")
+        })
+    }
+    .Ok(n)
+}

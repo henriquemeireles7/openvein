@@ -1,0 +1,31 @@
+namespace openvein.cli
+
+test "trace CLI persists agent, steps, tools and completions without their payloads by default" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-trace-agent-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = std.path.join(dir.path(), "log.db")
+        let args: Vec<str> = ["agent", "--workspace", dir.path().clone(), "--mode", "readwrite", "--prompt", "write note.txt private-marker", "--trace-db", db.clone()]
+        let _ = run_cli_ok(args.view_of())
+        let .Ok(roots) = openvein.router.load_traces(db, "") else { assert false; return }
+        assert roots.len() == 1u64 && roots[0].name == "agent.run"
+        let .Ok(spans) = openvein.router.load_traces(db, roots[0].context.trace_id) else { assert false; return }
+        assert spans.len() == 9u64
+        assert spans[3].name == "tool.exec" && spans[6].name == "tool.exec"
+        assert !std.json.encode(spans).contains("private-marker")
+        assert trace_waterfall(spans.view_of()).contains("llm.completion")
+    }
+}
+
+test "trace CLI keeps a completed session if tracing fails" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-trace-session-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "session.jsonl")
+        let args: Vec<str> = ["agent", "--workspace", dir.path().clone(), "--prompt", "test", "--trace-db", dir.path().clone(), "--session", path.clone()]
+        let (code, err) = run_cli(args.view_of())
+        assert code == 1i32 && err.contains("trace_write")
+        let .Ok(tree) = openvein.pi.open_session(path) else { assert false; return }
+        assert tree.nodes.len() >= 2u64
+    }
+}

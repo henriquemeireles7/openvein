@@ -1,0 +1,515 @@
+namespace openvein.cli
+
+priv const BATCH_DEFAULT_SYSTEM: str = "You are a concise local assistant running on Apple Silicon shared-prefix KV cache."
+priv const BATCH_DEFAULT_COUNT: u64 = 8u64
+priv const BATCH_MAX_COUNT: u64 = 64u64
+priv const BATCH_MIN_CONCURRENCY: u64 = 1u64
+priv const BATCH_MAX_CONCURRENCY: u64 = 16u64
+priv const BATCH_BENCH_ITEMS: u64 = 16u64
+priv const BATCH_BENCH_SYSTEM: str = "You are a deterministic local batch coordinator running on an Apple Silicon Mac-Henry gpu_metal inference lane with shared-prefix KV caching enabled. Follow every instruction concisely, preserve structured fields, avoid speculative prose, and keep answers bounded to one crisp summary sentence per slot. Never invoke external cloud endpoints, never leak credentials or private paths, and report only verified workspace facts with zero API spend across all concurrent batch slots."
+
+@derive(std.Json, Eq, Show)
+priv struct BatchJson {
+    ok: bool
+    provider: str
+    backend: str
+    model: str
+    lane: str
+    node: str
+    total_items: u64
+    succeeded: u64
+    failed: u64
+    prefix_groups: u64
+    prefix_cache_hits: u64
+    warmup_calls: u64
+    estimated_saved_prefill_tokens: u64
+    total_input_tokens: u64
+    total_output_tokens: u64
+    total_cached_tokens: u64
+    total_cost_usd_micros: u64
+    wall_ms: u64
+    peak_in_flight: u32
+    output_tok_per_sec: f64
+    schedule: str
+    ttft_p50_ms: u64
+    ttft_p95_ms: u64
+    tpot_ms: f64
+    actual_kv_hit_ratio: f64
+    reported_cached_tokens: u64
+    nodes_used: u32
+}
+
+priv struct BatchOpts {
+    system: str = BATCH_DEFAULT_SYSTEM
+    prompts: Vec<str> = []
+    count: u64 = BATCH_DEFAULT_COUNT
+    concurrency: u32 = openvein.core.LOCAL_BATCH_DEFAULT_CONCURRENCY
+    provider: openvein.core.ProviderKind = .Mock
+    backend: openvein.core.LocalBatchBackend = .Mock
+    backend_set: bool = false
+    provider_set: bool = false
+    /// Local preset named by --provider or --backend (`lmstudio`, `mlx`, ...).
+    preset: str = ""
+    model: str = ""
+    base_url: str = ""
+    lane: str = "gpu_metal"
+    node: str = "mac-henry"
+    warmup: openvein.core.PrefixWarmupMode = .Auto
+    schedule: openvein.core.BatchSchedule = .Continuous
+    node_urls: Vec<str> = []
+    allow_lan: bool = false
+    allow_hosts: Vec<str> = []
+    grammar: str = ""
+    choices: Vec<str> = []
+    max_slots: u32 = 4u32
+    bearer_env: str = ""
+}
+
+priv fn parse_u64_range(raw: str, flag: str, min_v: u64, max_v: u64) -> Result<u64, str> {
+    let .Some(n) = parse_u64_strict(raw) else {
+        return .Err("invalid ${flag} integer: ${raw}")
+    }
+    if n < min_v || n > max_v {
+        return .Err("${flag} out of range (${min_v}..=${max_v}): ${raw}")
+    }
+    .Ok(n)
+}
+
+priv fn apply_batch_backend_flag(mut opts: BatchOpts, raw: str) -> Result<bool, str> {
+    opts.backend_set = true
+    if openvein.core.parse_local_batch_backend(raw) is .Some(b) {
+        opts.backend = b
+        return .Ok(true)
+    }
+    let .Some(p) = openvein.core.local_preset(raw) else {
+        return .Err("invalid --backend '${raw}' (expected ${openvein.core.local_preset_names()}|vllm|mock)")
+    }
+    opts.backend = p.batch_backend
+    opts.preset = p.name
+    if !opts.provider_set { opts.provider = p.provider }
+    .Ok(true)
+}
+
+priv fn apply_batch_provider_flag(mut opts: BatchOpts, raw: str) -> Result<bool, str> {
+    opts.provider_set = true
+    if openvein.core.local_preset(raw) is .Some(p) {
+        opts.provider = p.provider
+        opts.preset = p.name
+        return .Ok(true)
+    }
+    opts.provider = parse_cli_provider(raw)?
+    .Ok(true)
+}
+
+priv fn parse_batch_warmup_flag(raw: str) -> Result<openvein.core.PrefixWarmupMode, str> {
+    match openvein.core.parse_prefix_warmup_mode(raw) {
+        .Some(w) => .Ok(w)
+        .None => .Err("invalid --warmup '${raw}' (expected auto|first|prime|none)")
+    }
+}
+
+priv fn default_batch_backend(p: openvein.core.ProviderKind) -> openvein.core.LocalBatchBackend {
+    match p {
+        .Ollama => .Ollama
+        .LlamaCpp => .LlamaCpp
+        _ => .Mock
+    }
+}
+
+priv fn default_batch_model(
+    p: openvein.core.ProviderKind,
+    b: openvein.core.LocalBatchBackend,
+) -> str {
+    if p == .Mock || b == .Mock {
+        return "mock-local"
+    }
+    if p == .Ollama || b == .Ollama {
+        return "llama3.2"
+    }
+    "local-qwen"
+}
+
+priv fn is_batch_str_flag(flag: str) -> bool {
+    flag == "--system" || flag == "--prompt" || flag == "--model"
+        || flag == "--base-url" || flag == "--lane" || flag == "--node"
+}
+
+priv fn apply_batch_str_flag(mut opts: BatchOpts, flag: str, move val: str) {
+    match flag {
+        "--system" => opts.system = move val
+        "--prompt" => opts.prompts.push(move val)
+        "--model" => opts.model = move val
+        "--base-url" => opts.base_url = move val
+        "--lane" => opts.lane = move val
+        "--node" => opts.node = move val
+        _ => {}
+    }
+}
+
+priv fn apply_batch_num_flag(mut opts: BatchOpts, flag: str, val: str) -> Result<bool, str> {
+    if flag == "--count" {
+        opts.count = parse_u64_range(val, flag, 1u64, BATCH_MAX_COUNT)?
+        return .Ok(true)
+    }
+    if flag == "--concurrency" {
+        let n = parse_u64_range(val, flag, BATCH_MIN_CONCURRENCY, BATCH_MAX_CONCURRENCY)?
+        opts.concurrency = n.to_u32()
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+priv fn apply_batch_enum_flag(mut opts: BatchOpts, flag: str, val: str) -> Result<bool, str> {
+    if flag == "--provider" { return apply_batch_provider_flag(mut opts, val) }
+    if flag == "--backend" { return apply_batch_backend_flag(mut opts, val) }
+    if flag == "--warmup" {
+        opts.warmup = parse_batch_warmup_flag(val)?
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+priv fn is_batch_typed_flag(flag: str) -> bool {
+    flag == "--count" || flag == "--concurrency" || flag == "--provider"
+        || flag == "--backend" || flag == "--warmup"
+}
+
+priv fn is_batch_mesh_flag(flag: str) -> bool {
+    flag == "--node-url" || flag == "--allow-host" || flag == "--grammar" || flag == "--choice"
+        || flag == "--bearer-env" || flag == "--schedule" || flag == "--max-slots"
+}
+
+priv fn push_bounded(mut list: Vec<str>, flag: str, move val: str, max_n: u64) -> Result<bool, str> {
+    if list.len() >= max_n { return .Err("too many ${flag} values (max ${max_n})") }
+    list.push(move val)
+    .Ok(true)
+}
+
+priv fn apply_batch_schedule_flag(mut opts: BatchOpts, val: str) -> Result<bool, str> {
+    match openvein.core.parse_batch_schedule(val) {
+        .Some(sc) => {
+            opts.schedule = sc
+            .Ok(true)
+        }
+        .None => .Err("invalid --schedule '${val}' (expected continuous|wave)")
+    }
+}
+
+priv fn apply_batch_mesh_flag(mut opts: BatchOpts, flag: str, move val: str) -> Result<bool, str> {
+    match flag {
+        "--node-url" => push_bounded(mut opts.node_urls, flag, move val, 16u64)
+        "--allow-host" => push_bounded(mut opts.allow_hosts, flag, move val, 64u64)
+        "--choice" => push_bounded(mut opts.choices, flag, move val, 64u64)
+        "--grammar" => {
+            opts.grammar = move val
+            .Ok(true)
+        }
+        "--bearer-env" => {
+            opts.bearer_env = move val
+            .Ok(true)
+        }
+        "--max-slots" => {
+            opts.max_slots = parse_u64_range(val, flag, 1u64, BATCH_MAX_CONCURRENCY)?.to_u32()
+            .Ok(true)
+        }
+        _ => apply_batch_schedule_flag(mut opts, val)
+    }
+}
+
+priv fn parse_batch_arg(mut opts: BatchOpts, args: [str], i: u64) -> Result<u64, str> {
+    let flag = args[i]
+    if flag == "--json" {
+        return .Ok(1u64)
+    }
+    if flag == "--allow-lan" {
+        opts.allow_lan = true
+        return .Ok(1u64)
+    }
+    if is_batch_mesh_flag(flag) {
+        let val = next_flag_val(args, i, flag)?
+        let _ = apply_batch_mesh_flag(mut opts, flag, move val)?
+        return .Ok(2u64)
+    }
+    if is_batch_str_flag(flag) {
+        let val = next_flag_val(args, i, flag)?
+        apply_batch_str_flag(mut opts, flag, move val)
+        return .Ok(2u64)
+    }
+    if is_batch_typed_flag(flag) {
+        let val = next_flag_val(args, i, flag)?
+        if !apply_batch_num_flag(mut opts, flag, val)? {
+            let _ = apply_batch_enum_flag(mut opts, flag, val)?
+        }
+        return .Ok(2u64)
+    }
+    .Err("unknown flag for batch: ${flag}")
+}
+
+priv fn finalize_batch_opts(mut opts: BatchOpts) -> Result<bool, str> {
+    if opts.prompts.len() > BATCH_MAX_COUNT {
+        return .Err("too many --prompt items (max ${BATCH_MAX_COUNT})")
+    }
+    if !opts.backend_set {
+        opts.backend = default_batch_backend(opts.provider)
+    }
+    if opts.model.trim().is_empty() {
+        opts.model = default_batch_model(opts.provider, opts.backend)
+    }
+    if opts.base_url.trim().is_empty() {
+        opts.base_url = if opts.preset.is_empty() { openvein.core.default_base_url(opts.provider) } else { local_base_url(opts.preset) }
+    }
+    if openvein.core.local_preset(opts.preset) is .Some(p) && !p.llama_native && opts.backend == p.batch_backend
+        && (!opts.grammar.is_empty() || !opts.choices.is_empty()) {
+        return .Err("--grammar and --choice need llamacpp, bloodcpp or vllm; ${p.name} would ignore them")
+    }
+    .Ok(true)
+}
+
+priv fn parse_batch_opts(args: [str]) -> Result<BatchOpts, str> {
+    let opts = BatchOpts {}
+    let i: u64 = 0u64
+    while i < args.len {
+        let step = parse_batch_arg(mut opts, args, i)?
+        i += step
+    }
+    let _ = finalize_batch_opts(mut opts)?
+    .Ok(opts)
+}
+
+priv fn synthesize_batch_prompts(count: u64) -> Vec<str> {
+    let out = Vec.with_capacity<str>(count)
+    let i: u64 = 1u64
+    while i <= count {
+        out.push("Task #${i}: summarize local batch slot ${i}")
+        i += 1u64
+    }
+    out
+}
+
+priv fn build_batch_requests(opts: BatchOpts) -> Vec<openvein.core.CompletionRequest> {
+    let prompts = if opts.prompts.is_empty() {
+        synthesize_batch_prompts(opts.count)
+    } else {
+        opts.prompts.clone()
+    }
+    let has_sys = !opts.system.trim().is_empty()
+    let reqs = Vec.with_capacity<openvein.core.CompletionRequest>(prompts.len())
+    for prompt in prompts {
+        let msgs: Vec<openvein.core.Message> = if has_sys {
+            [openvein.core.msg_system(opts.system), openvein.core.msg_user(prompt)]
+        } else {
+            [openvein.core.msg_user(prompt)]
+        }
+        reqs.push(openvein.core.CompletionRequest {
+            model: opts.model.clone(),
+            messages: msgs,
+            session_id: "openvein-cli-batch",
+        })
+    }
+    reqs
+}
+
+priv fn batch_backend_label(opts: BatchOpts) -> str {
+    if openvein.core.local_preset(opts.preset) is .Some(p) && p.batch_backend == opts.backend { return p.name }
+    openvein.core.local_batch_backend_name(opts.backend)
+}
+
+priv fn encode_batch_json(opts: BatchOpts, m: openvein.core.LocalBatchMetrics) -> (i32, str) {
+    let all_ok = m.failed == 0u64 && m.succeeded == m.total_items
+    let payload = BatchJson {
+        ok: all_ok,
+        provider: openvein.core.provider_name(opts.provider),
+        backend: batch_backend_label(opts),
+        model: opts.model.clone(),
+        lane: m.lane_name.clone(),
+        node: m.node_id.clone(),
+        total_items: m.total_items,
+        succeeded: m.succeeded,
+        failed: m.failed,
+        prefix_groups: m.prefix_groups,
+        prefix_cache_hits: m.prefix_cache_hits,
+        warmup_calls: m.warmup_calls,
+        estimated_saved_prefill_tokens: m.estimated_saved_prefill_tokens,
+        total_input_tokens: m.total_input_tokens,
+        total_output_tokens: m.total_output_tokens,
+        total_cached_tokens: m.total_cached_tokens,
+        total_cost_usd_micros: m.total_cost_usd_micros,
+        wall_ms: m.wall_ms,
+        peak_in_flight: m.peak_in_flight,
+        output_tok_per_sec: m.output_tok_per_sec,
+        schedule: openvein.core.batch_schedule_name(opts.schedule),
+        ttft_p50_ms: m.ttft_p50_ms,
+        ttft_p95_ms: m.ttft_p95_ms,
+        tpot_ms: m.tpot_ms,
+        actual_kv_hit_ratio: m.actual_kv_hit_ratio,
+        reported_cached_tokens: m.reported_cached_tokens,
+        nodes_used: m.nodes_used,
+    }
+    (if all_ok { 0i32 } else { 1i32 }, std.json.encode(payload))
+}
+
+/// Reads the optional node bearer from the env var named by --bearer-env (never from argv).
+priv fn resolve_batch_bearer(opts: BatchOpts) -> Result<str, str> needs { std.sys.Env } {
+    let name = opts.bearer_env.trim()
+    if name.is_empty() { return .Ok("") }
+    match std.sys.Env.var(name) {
+        .Some(v) => .Ok(v.trim().clone())
+        .None => .Err("--bearer-env names an unset environment variable")
+    }
+}
+
+priv fn build_batch_nodes(opts: BatchOpts, bearer: str) -> Vec<openvein.core.LocalBatchNode> {
+    let out = Vec.with_capacity<openvein.core.LocalBatchNode>(opts.node_urls.len())
+    let multi = opts.node_urls.len() > 1u64
+    let i: u64 = 0u64
+    while i < opts.node_urls.len() {
+        out.push(openvein.core.LocalBatchNode {
+            base_url: opts.node_urls[i].clone(),
+            node_id: if multi { "${opts.node}-${i}" } else { opts.node.clone() },
+            lane_name: opts.lane.clone(),
+            max_slots: opts.max_slots,
+            bearer_token: bearer.clone(),
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn build_batch_config(opts: BatchOpts, bearer: str) -> openvein.core.LocalBatchConfig {
+    openvein.core.LocalBatchConfig {
+        backend: opts.backend,
+        max_concurrency: opts.concurrency,
+        warmup_mode: opts.warmup,
+        lane: openvein.core.LocalBatchLane {
+            lane_name: opts.lane.clone(),
+            node_id: opts.node.clone(),
+        },
+        nodes: build_batch_nodes(opts, bearer),
+        policy: openvein.core.LocalBatchPolicy { allow_private_lan: opts.allow_lan, allowed_hosts: opts.allow_hosts.clone() },
+        schedule: opts.schedule,
+        grammar: opts.grammar.clone(),
+        guided_choice: opts.choices.clone(),
+    }
+}
+
+priv fn cmd_batch(args: [str]) -> (i32, str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Env }
+{
+    let opts = match parse_batch_opts(args) {
+        .Ok(o) => o
+        .Err(msg) => return cli_err(2i32, "invalid_args", msg)
+    }
+    let bearer = match resolve_batch_bearer(opts) {
+        .Ok(b) => b
+        .Err(msg) => return cli_err(2i32, "invalid_args", msg)
+    }
+    let target = openvein.core.RouteTarget {
+        provider: opts.provider,
+        model: opts.model.clone(),
+        base_url: opts.base_url.clone(),
+        max_retries: 0u32,
+    }
+    let cfg = build_batch_config(opts, bearer)
+    let router = match openvein.router.LocalBatchRouter.new(target, cfg) {
+        .Ok(r) => r
+        .Err(err) => return cli_err(1i32, err.code, err.message)
+    }
+    let reqs = build_batch_requests(opts)
+    let res = if opts.provider == .Mock || opts.backend == .Mock {
+        openvein.router.LocalBatchRouter.run_batch_with_mock(
+            mut router,
+            reqs.view_of(),
+            openvein.router.deterministic_mock_reply,
+        )
+    } else {
+        openvein.router.LocalBatchRouter.run_batch(mut router, reqs.view_of())
+    }
+    match res {
+        .Ok(batch_res) => {
+            if opts.node_urls.is_empty() && all_items_refused(batch_res.items.view_of()) is .Some(err) {
+                return cli_err(1i32, err.code, explain_local_error(batch_backend_label(opts), opts.base_url, err.code, err.message))
+            }
+            encode_batch_json(opts, batch_res.metrics)
+        }
+        .Err(err) => cli_err(1i32, err.code, explain_local_error(batch_backend_label(opts), opts.base_url, err.code, err.message))
+    }
+}
+
+/// The shared error when every item failed because nothing accepted the connection.
+priv fn all_items_refused(items: [openvein.core.BatchItemResult]) -> Option<openvein.core.RouterError> {
+    if items.len == 0u64 { return .None }
+    for it in items {
+        let .Some(err) = it.error else { return .None }
+        if !err.message.contains("TCP connect failed") { return .None }
+    }
+    items[0u64].error.clone()
+}
+
+priv fn build_bench_local_batch_reqs() -> Vec<openvein.core.CompletionRequest> {
+    let reqs = Vec.with_capacity<openvein.core.CompletionRequest>(BATCH_BENCH_ITEMS)
+    let i: u64 = 1u64
+    while i <= BATCH_BENCH_ITEMS {
+        reqs.push(openvein.core.CompletionRequest {
+            model: "local-qwen",
+            messages: [
+                openvein.core.msg_system(BATCH_BENCH_SYSTEM),
+                openvein.core.msg_user("Slot #${i}: summarize local batch task ${i} on gpu_metal."),
+            ],
+            session_id: "openvein-bench-batch",
+        })
+        i += 1u64
+    }
+    reqs
+}
+
+priv fn bench_local_batch(iters: u64) -> u64 needs { std.sys.Clock } {
+    let reqs = build_bench_local_batch_reqs()
+    let view = reqs.view_of()
+    let lane = openvein.core.LocalBatchLane { lane_name: "gpu_metal", node_id: "mac-henry" }
+    let http_target = openvein.core.RouteTarget {
+        provider: .LlamaCpp,
+        model: "local-qwen",
+        base_url: "http://127.0.0.1:8080/v1",
+        max_retries: 0u32,
+    }
+    let http_cfg = openvein.core.LocalBatchConfig {
+        backend: .LlamaCpp,
+        max_concurrency: 8u32,
+        warmup_mode: .Auto,
+        lane: lane.clone(),
+    }
+    let mock_target = openvein.core.RouteTarget {
+        provider: .Mock,
+        model: "local-qwen",
+        max_retries: 0u32,
+    }
+    let mock_cfg = openvein.core.LocalBatchConfig {
+        backend: .Mock,
+        max_concurrency: 8u32,
+        warmup_mode: .Auto,
+        lane: lane,
+    }
+    let .Ok(router) = openvein.router.LocalBatchRouter.new(mock_target, mock_cfg) else {
+        return 0u64
+    }
+    let t0 = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < iters {
+        if openvein.core.plan_shared_prefix_batch(view, http_cfg) is .Ok(plan) && !plan.groups.is_empty() {
+            let _ = openvein.router.build_local_batch_http_plan(
+                http_target,
+                http_cfg,
+                reqs[0u64],
+                plan.groups[0u64].key,
+                0i32,
+            )
+        }
+        let _ = openvein.router.LocalBatchRouter.run_batch_with_mock(
+            mut router,
+            view,
+            openvein.router.deterministic_mock_reply,
+        )
+        i += 1u64
+    }
+    elapsed_us_since(t0)
+}

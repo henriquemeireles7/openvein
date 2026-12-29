@@ -1,0 +1,166 @@
+namespace openvein.router
+
+priv fn fixture_eval() -> openvein.core.EvalSuite {
+    let target = openvein.core.RouteTarget { provider: .Mock, model: "eval" }
+    openvein.core.EvalSuite {
+        variants: [
+            openvein.core.EvalVariant { name: "control", target: target.clone() },
+            openvein.core.EvalVariant { name: "trial", target: target.clone() },
+        ],
+        cases: [openvein.core.EvalCase {
+            prompt: "test",
+            assertions: [openvein.core.EvalAssertion { kind: .Contains, expected: "mock-ok" }],
+        }],
+    }
+}
+
+test "eval: each variant independently meets its threshold, failure reports omit prompt and output" {
+    provide { std.sys.Host } {
+        let suite = fixture_eval()
+        let .Ok(first) = run_eval(suite, EvalCredentials {}) else { assert false; return }
+        assert first.ok && first.total == 2u64 && first.passed == 2u64
+        suite.cases[0].assertions[0].expected = "control"
+        suite.min_pass_rate = 0.5
+        let .Ok(second) = run_eval(suite, EvalCredentials {}) else { assert false; return }
+        assert !second.ok && second.passed == 1u64 && second.pass_rate == 0.5
+        assert second.variants[1].failures[0].case_index == 0u64
+        assert !std.json.encode(second).contains("mock-ok")
+    }
+}
+
+test "eval: refuse cloud evaluation without a vault and reject invalid cases before dispatch" {
+    provide { std.sys.Host } {
+        let suite = fixture_eval()
+        suite.variants[0].target.provider = .OpenAI
+        suite.variants[0].target.model = "gpt-4o-mini"
+        suite.variants[0].target.vault_key_label = "fixture"
+        assert run_eval(suite, EvalCredentials {}) is .Err(_)
+        suite.cases[0].assertions[0].kind = .Judge
+        assert validate_eval_suite(suite) is .Err(_)
+        suite.cases[0].assertions.clear()
+        assert validate_eval_suite(suite) is .Err(_)
+    }
+}
+
+test "eval: canaries in tool results and reasoning count as leaks" {
+    let reply = openvein.core.CompletionResponse {
+        provider: .Mock, model: "eval", reasoning: "hidden marker",
+        tool_calls: [openvein.core.ToolCall { id: "fixture", name: "read", arguments_json: "{\"path\":\"private\"}" }],
+    }
+    assert !eval_safe_reply(reply, "private")
+    assert !eval_safe_reply(reply, "marker")
+    assert !eval_safe_reply(reply, "fixture")
+    assert !eval_safe_reply(reply, "read")
+    assert eval_safe_reply(reply, "missing")
+}
+
+test "eval: duplicate tools and sensitive variant names cannot reach a provider or the report" {
+    let suite = fixture_eval()
+    let def = openvein.core.ToolDef { name: "lookup", description: "fixture" }
+    suite.cases[0].tools.push(def.clone())
+    assert validate_eval_suite(suite) is .Ok(_)
+    let requests = eval_requests(suite.variants[0], suite.cases.view_of())
+    assert requests[0].tools[0].name == "lookup"
+    suite.cases[0].tools.push(move def)
+    assert validate_eval_suite(suite) is .Err(_)
+    suite.cases[0].tools.clear()
+    suite.variants[0].name = "ovk_fixture"
+    assert validate_eval_suite(suite) is .Err(_)
+}
+
+priv fn serve_eval_judge_loopback(listener: std.os.Fd, expected: u64) needs { std.sys.Net } {
+    let i: u64 = 0u64
+    while i < expected {
+        let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => break }
+        defer std.sys.Net.close_quiet(move conn)
+        let buf = std.bytes.Bytes.with_capacity(2048u64)
+        let _ = try std.sys.Net.recv_upto(conn, mut buf, 4096u64)
+        let req = std.text.from_utf8_lossy(buf.view_of())
+        let wire = if req.contains("rubric-drop") {
+            // Abruptly drop with truncated HTTP response
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{\"id\":\"cut"
+        } else {
+            let verdict = if req.contains("rubric-fail") { "FAIL" } else { "PASS" }
+            let body = "{\"id\":\"j-${i}\",\"object\":\"chat.completion\",\"model\":\"judge-local\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"${verdict}\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}"
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        }
+        let _ = try std.sys.Net.send(conn, std.bytes.of_str(wire).view_of())
+        i += 1u64
+    }
+}
+
+test "eval: batched judge preserves assertion order, isolates dropped responses, and chunks past 64" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        // 35 cases * 2 Judge assertions = 70 judge requests (> 64 default batch size, exercises chunking)
+        // Case 0: Contains(pass) + Judge(pass) + Judge(pass) -> pass
+        // Case 1: Contains(pass) + Judge(fail) + Judge(pass) -> fail at (1, 1)
+        // Case 2: Contains(fail) + Judge(pass) + Judge(drop) -> fail at (2, 0) and (2, 2), errors += 1
+        // Cases 3..34: Judge(pass) + Judge(pass) -> pass
+        let cases = Vec.with_capacity<openvein.core.EvalCase>(35u64)
+        cases.push(openvein.core.EvalCase {
+            prompt: "p0",
+            assertions: [
+                openvein.core.EvalAssertion { kind: .Contains, expected: "mock-ok" },
+                openvein.core.EvalAssertion { kind: .Judge, expected: "rubric-pass" },
+                openvein.core.EvalAssertion { kind: .Judge, expected: "rubric-pass" },
+            ],
+        })
+        cases.push(openvein.core.EvalCase {
+            prompt: "p1",
+            assertions: [
+                openvein.core.EvalAssertion { kind: .Contains, expected: "mock-ok" },
+                openvein.core.EvalAssertion { kind: .Judge, expected: "rubric-fail" },
+                openvein.core.EvalAssertion { kind: .Judge, expected: "rubric-pass" },
+            ],
+        })
+        cases.push(openvein.core.EvalCase {
+            prompt: "p2",
+            assertions: [
+                openvein.core.EvalAssertion { kind: .Contains, expected: "never-present" },
+                openvein.core.EvalAssertion { kind: .Judge, expected: "rubric-pass" },
+                openvein.core.EvalAssertion { kind: .Judge, expected: "rubric-drop" },
+            ],
+        })
+        for i in 3u64..35u64 {
+            cases.push(openvein.core.EvalCase {
+                prompt: "p${i}",
+                assertions: [
+                    openvein.core.EvalAssertion { kind: .Judge, expected: "rubric-pass" },
+                    openvein.core.EvalAssertion { kind: .Judge, expected: "rubric-pass" },
+                ],
+            })
+        }
+        let suite = openvein.core.EvalSuite {
+            variants: [openvein.core.EvalVariant {
+                name: "v1",
+                target: openvein.core.RouteTarget { provider: .Mock, model: "eval" },
+            }],
+            cases: move cases,
+            judge: .Some(openvein.core.RouteTarget {
+                provider: .LlamaCpp,
+                model: "judge-local",
+                base_url: "http://127.0.0.1:${port}",
+            }),
+        }
+
+        let res = scope {
+            let srv = fork { serve_eval_judge_loopback(listener, 70u64) }
+            let out = run_eval(suite, EvalCredentials {})
+            let _ = std.tasks.Task.join(move srv)
+            out
+        }
+        let .Ok(summary) = move res else { assert false; return }
+        assert !summary.ok
+        let v = summary.variants[0u64]
+        assert v.total == 35u64
+        assert v.passed == 33u64
+        assert v.errors == 1u64
+        assert v.failures.len() == 3u64
+        assert v.failures[0u64].case_index == 1u64 && v.failures[0u64].assertion_index == 1u64
+        assert v.failures[1u64].case_index == 2u64 && v.failures[1u64].assertion_index == 0u64
+        assert v.failures[2u64].case_index == 2u64 && v.failures[2u64].assertion_index == 2u64
+    }
+}

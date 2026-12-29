@@ -1,0 +1,113 @@
+namespace openvein.router
+
+/// Single-origin HTTP/1.1 pool for a trusted loopback service.
+/// Use one per worker and tenant. Never replay a POST on a stale connection.
+/// Only complete, length-framed responses qualify for keep-alive.
+pub struct ConnPool {
+    priv idle: Option<std.os.Fd> = .None
+    priv read_buf: std.bytes.Bytes
+    priv authority: str = ""
+    priv expires_ms: i64 = 0i64
+    pub connections: u64 = 0u64
+    pub reuses: u64 = 0u64
+}
+
+pub fn ConnPool.new() -> ConnPool {
+    ConnPool { read_buf: std.bytes.Bytes.with_capacity(STREAM_READ_BUF_BYTES) }
+}
+
+pub fn ConnPool.close(move pool: ConnPool) needs { std.sys.Net } {
+    let owned = move pool
+    let .Some(fd) = move owned.idle else { return }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn pool_socket(mut p: ConnPool, parsed: bloodkit.http.ParsedClientUrl, timeout_ms: i64)
+    -> Result<std.os.Fd, str> needs { std.sys.Net, std.sys.Clock }
+{
+    let idle = std.mem.replace(mut p.idle, .None)
+    match move idle {
+        .None => ()
+        .Some(fd) => {
+            if p.authority == parsed.host_header && now_ms() < p.expires_ms {
+                p.reuses += 1u64
+                return .Ok(move fd)
+            }
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+    let addr = std.sys.SocketAddr.V4 { ip: parsed.ip_v4, port: parsed.port }
+    let ts = std.os.Timespec { sec: timeout_ms / 1000i64, nsec: (timeout_ms % 1000i64) * 1_000_000i64 }
+    let opened = try std.sys.Net.connect(addr, .Some(ts))
+    let .Ok(fd) = move opened else { return .Err("loopback TCP connect failed: nothing accepted ${parsed.host}:${parsed.port}") }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("loopback socket setup failed")
+    }
+    p.connections += 1u64
+    p.authority = parsed.host_header.clone()
+    .Ok(move fd)
+}
+
+priv fn pool_exchange(fd: std.os.Fd, mut read_buf: std.bytes.Bytes, wire: str, t0: u64, deadline: i64, cap: u64, on_body: ([u8], u64, bool) -> bool)
+    -> Result<(StreamHttpResult, bool), str> needs { std.sys.Net, std.sys.Clock }
+{
+    if (try std.sys.Net.send(fd, wire)) is .Err(_) { return .Err("loopback TCP send failed") }
+    let st = new_stream_wire_state(cap, true)
+    loop {
+        read_buf.clear()
+        let n = recv_stream_with_deadline(fd, mut read_buf, STREAM_READ_BUF_BYTES, deadline)
+        if n < 0i64 { return .Err("loopback read timed out or connection reset") }
+        if n == 0i64 { break }
+        if !feed_wire_chunk(mut st, read_buf.view_of(), elapsed_since_ms(t0), on_body)? { break }
+    }
+    let _ = verify_stream_eof(st)?
+    let keep = st.reusable && st.body_done && st.has_content_length && !st.aborted
+    .Ok((finalize_stream_http_result(move st, t0, on_body), keep))
+}
+
+pub fn ConnPool.post_stream(mut p: ConnPool, url: str, headers: [bloodkit.http.HttpHeader], body: str,
+    timeout_ms: i64, max_bytes: u64, on_body: ([u8], u64, bool) -> bool
+) -> Result<StreamHttpResult, str> needs { std.sys.Net, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let parsed = bloodkit.http.validate_client_url(url, true)?
+    if parsed.scheme != "http" || !bloodkit.http.is_ipv4_loopback(parsed.ip_v4) {
+        return .Err("pooled transport requires HTTP loopback")
+    }
+    let wire = build_post_wire_mode(parsed, headers, body, true)?
+    let timeout = if timeout_ms <= 0i64 { DEFAULT_TIMEOUT_MS } else { std.num.min(timeout_ms, 120_000i64) }
+    let cap = if max_bytes == 0u64 { DEFAULT_MAX_RESPONSE_BYTES } else { max_bytes }
+    let deadline = now_ms() + timeout
+    let fd = pool_socket(mut p, parsed, timeout)?
+    match pool_exchange(fd, mut p.read_buf, wire, start, deadline, cap, on_body) {
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            .Err(e)
+        }
+        .Ok((resp, keep)) => {
+            if keep && !resp.aborted {
+                p.expires_ms = now_ms() + 5000i64
+                let old = std.mem.replace(mut p.idle, .Some(move fd))
+                match move old {
+                    .None => ()
+                    .Some(prev) => std.sys.Net.close_quiet(move prev)
+                }
+            } else {
+                std.sys.Net.close_quiet(move fd)
+            }
+            .Ok(move resp)
+        }
+    }
+}
+
+pub fn ConnPool.post(mut p: ConnPool, url: str, headers: [bloodkit.http.HttpHeader], body: str, timeout_ms: i64, max_bytes: u64)
+    -> Result<HttpPostResult, str> needs { std.sys.Net, std.sys.Clock }
+{
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let resp = ConnPool.post_stream(mut p, url, headers, body, timeout_ms, max_bytes, |data, _elapsed, _done| {
+        out.push_bytes(data)
+        true
+    })?
+    let text = if is_2xx_status(resp.status) { std.bytes.Bytes.into_str_lossy(move out) } else { resp.error_body.clone() }
+    .Ok(HttpPostResult { status: resp.status, body: move text, elapsed_ms: resp.elapsed_ms, retry_after_ms: resp.retry_after_ms })
+}

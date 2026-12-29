@@ -1,0 +1,220 @@
+namespace openvein.pi
+
+// ---------------------------------------------------------------------------
+// Tool Permission Rules (Allow | Deny | Ask) and Pre/PostToolUse Hooks
+// ---------------------------------------------------------------------------
+//
+// Rules are plain data on `PiAgentConfig.permission_rules`. Precedence is
+// Deny > Ask > Allow; a call no rule matches is allowed (ToolAccessMode and
+// validation still apply first). A Deny rule is final: no hook can override it.
+// An Ask rule needs a PreToolUse hook to return `.Allow`, otherwise the call is
+// blocked fail-closed with zero execution. A PostToolUse hook can withhold a
+// tool's output from the model by returning `.Deny`.
+
+priv const HOOK_MAX_REASON_BYTES: u64 = 512u64
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum ToolPermission {
+    Allow,
+    Deny,
+    Ask,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ToolPermissionRule {
+    /// Exact tool name, `*` for every tool, or a `prefix*` pattern.
+    pub tool: str
+    pub action: ToolPermission = .Ask
+    /// Optional substring the JSON arguments must contain for the rule to apply.
+    /// Matched against the raw text AND the escape-decoded text, so `\u0072m`
+    /// cannot dodge a Deny on `rm`. A convenience filter, not a sandbox.
+    pub args_contains: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum ToolHookPhase {
+    PreToolUse,
+    PostToolUse,
+}
+
+@derive(Eq, Show)
+pub struct ToolHookEvent {
+    pub phase: ToolHookPhase
+    pub tool_call_id: str
+    pub tool_name: str
+    pub arguments_json: str
+    /// Rule verdict for this call (`.Allow` or `.Ask`; Deny never reaches hooks).
+    pub permission: ToolPermission = .Allow
+    /// PostToolUse only: tool success flag and redacted, capped output.
+    pub ok: bool = true
+    pub output: str = ""
+}
+
+@derive(Eq, Show)
+pub enum ToolHookDecision {
+    Continue,
+    Allow,
+    Deny { reason: str },
+}
+
+/// Hook that never intervenes (Ask rules therefore stay blocked).
+pub fn default_tool_hook(_ev: ToolHookEvent) -> ToolHookDecision {
+    .Continue
+}
+
+priv fn hook_rule_matches(rule: ToolPermissionRule, call: openvein.core.ToolCall) -> bool {
+    let pat = rule.tool.trim()
+    let name_ok = if pat == "*" {
+        true
+    } else if pat.ends_with("*") {
+        call.name.starts_with(pat[0u64..pat.len() - 1u64])
+    } else {
+        pat == call.name
+    }
+    if !name_ok { return false }
+    if rule.args_contains.is_empty() || call.arguments_json.contains(rule.args_contains) { return true }
+    hook_unescape_json(call.arguments_json).contains(rule.args_contains)
+}
+
+priv fn hook_hex_val(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u32() + 10u32 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_u32() + 10u32 }
+    99u32
+}
+
+/// Parses the 4 hex digits after `\u` at `at`; `.None` when malformed.
+priv fn hook_hex4(bs: [u8], at: u64) -> Option<u32> {
+    if at + 4u64 > bs.len { return .None }
+    let v: u32 = 0u32
+    let j: u64 = 0u64
+    while j < 4u64 {
+        let d = hook_hex_val(bs[at + j])
+        if d > 15u32 { return .None }
+        v = v * 16u32 + d
+        j += 1u64
+    }
+    .Some(v)
+}
+
+priv fn hook_push_code_point(mut out: std.bytes.Bytes, v: u32) {
+    if v < 0x80u32 {
+        out.push_byte(v.to_u8())
+    } else if v < 0x800u32 {
+        out.push_byte((0xC0u32 | (v >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (v & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xE0u32 | (v >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((v >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (v & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn hook_simple_escape(b: u8) -> u8 {
+    match b {
+        'n' => '\n'
+        't' => '\t'
+        'r' => '\r'
+        _ => b
+    }
+}
+
+/// Decodes JSON string escapes (`\uXXXX`, `\n`, `\"`, ...) anywhere in `raw`.
+priv fn hook_unescape_json(raw: str) -> str {
+    let bs: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] != '\\' || i + 1u64 >= bs.len {
+            out.push_byte(bs[i])
+            i += 1u64
+        } else if bs[i + 1u64] == 'u' && hook_hex4(bs, i + 2u64) is .Some(v) {
+            hook_push_code_point(mut out, v)
+            i += 6u64
+        } else {
+            out.push_byte(hook_simple_escape(bs[i + 1u64]))
+            i += 2u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Evaluates `rules` for `call` with Deny > Ask > Allow precedence (no match = Allow).
+pub fn evaluate_tool_permission(rules: [ToolPermissionRule], call: openvein.core.ToolCall) -> ToolPermission {
+    let verdict: ToolPermission = .Allow
+    for r in rules {
+        if !hook_rule_matches(r, call) { continue }
+        if r.action == .Deny { return .Deny }
+        if r.action == .Ask { verdict = .Ask }
+    }
+    verdict
+}
+
+priv fn hook_clean_reason(reason: str) -> str {
+    let clean = openvein.router.strip_control_bytes(openvein.router.redact_text(reason))
+    let (capped, _) = bloodkit.proc.truncate_output_utf8(clean, HOOK_MAX_REASON_BYTES)
+    if capped.trim().is_empty() { "no reason given" } else { capped }
+}
+
+priv fn hook_blocked(cfg: PiAgentConfig, call: openvein.core.ToolCall, msg: str) -> ToolExecResult {
+    let max_out = tool_effective_max_output_bytes(cfg)
+    tool_finish_exec_result(call.id, call.name, max_out, .Err(msg.clone()))
+}
+
+priv fn hook_pre_gate(
+    cfg: PiAgentConfig,
+    call: openvein.core.ToolCall,
+    hook: (ToolHookEvent) -> ToolHookDecision,
+) -> Option<str> {
+    let perm = evaluate_tool_permission(cfg.permission_rules.view_of(), call)
+    if perm == .Deny {
+        return .Some("denied by permission rule for tool '${call.name}'")
+    }
+    let ev = ToolHookEvent {
+        phase: .PreToolUse,
+        tool_call_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        arguments_json: call.arguments_json.clone(),
+        permission: perm,
+    }
+    match hook(ev) {
+        .Deny { reason } => .Some("blocked by PreToolUse hook: ${hook_clean_reason(reason)}")
+        .Allow => .None
+        .Continue => if perm == .Ask { .Some("tool '${call.name}' requires approval and no hook approved it") } else { .None }
+    }
+}
+
+priv fn hook_post_gate(
+    cfg: PiAgentConfig,
+    call: openvein.core.ToolCall,
+    res: ToolExecResult,
+    hook: (ToolHookEvent) -> ToolHookDecision,
+) -> ToolExecResult {
+    let ev = ToolHookEvent {
+        phase: .PostToolUse,
+        tool_call_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        arguments_json: call.arguments_json.clone(),
+        ok: res.ok,
+        output: res.output.clone(),
+    }
+    match hook(ev) {
+        .Deny { reason } => hook_blocked(cfg, call, "output withheld by PostToolUse hook: ${hook_clean_reason(reason)}")
+        .Allow | .Continue => res
+    }
+}
+
+/// Like `dispatch_tool_call`, but applies `cfg.permission_rules` and runs `hook`
+/// before (PreToolUse) and after (PostToolUse) the tool executes.
+pub fn dispatch_tool_call_hooked(
+    cfg: PiAgentConfig,
+    call: openvein.core.ToolCall,
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+    hook: (ToolHookEvent) -> ToolHookDecision,
+) -> ToolExecResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if hook_pre_gate(cfg, call, hook) is .Some(msg) {
+        return hook_blocked(cfg, call, msg)
+    }
+    let res = tool_dispatch_unhooked(cfg, call, host_handler)
+    hook_post_gate(cfg, call, res, hook)
+}

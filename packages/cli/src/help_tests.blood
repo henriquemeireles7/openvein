@@ -1,0 +1,71 @@
+namespace openvein.cli
+
+test "help: every command answers <cmd> --help and -h with its own usage, exit 0" {
+    provide { std.sys.Host } {
+        for name in HELP_ORDER.split(" ") {
+            for flag in ["--help", "-h"] {
+                let args: Vec<str> = [name.clone(), flag.clone()]
+                let (code, out) = cli_reply(args.view_of())
+                assert code == 0i32
+                assert out.starts_with("usage:\n")
+                assert out.contains(name)
+                assert !out.contains("COMMANDS:")
+            }
+        }
+        let ps_args: Vec<str> = ["ps", "--help"]
+        assert cli_reply(ps_args.view_of()).1.contains("models | ps")
+    }
+}
+
+test "help: help <cmd>, keys <op> --help and a trailing --help after bad args print usage" {
+    provide { std.sys.Host } {
+        let by_name: Vec<str> = ["help", "batch"]
+        let (c1, o1) = run_cli(by_name.view_of())
+        assert c1 == 0i32 && o1.contains("--concurrency")
+
+        let keys_op: Vec<str> = ["keys", "create", "--help"]
+        let .Some((c2, o2)) = help_reply(keys_op.view_of()) else { assert false; return }
+        assert c2 == 0i32 && o2.contains("--budget-micros")
+
+        let trailing: Vec<str> = ["complete", "--json", "--help"]
+        let (c3, o3) = run_cli(trailing.view_of())
+        assert c3 == 0i32 && o3.contains("--max-validation-retries")
+
+        let unknown: Vec<str> = ["help", "nosuch"]
+        let (c4, o4) = run_cli(unknown.view_of())
+        assert c4 == 2i32 && o4.contains("unknown_command")
+    }
+}
+
+test "help: --help consumed as a flag value still runs the command" {
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["complete", "--prompt", "--help", "--provider", "mock", "--json"]
+        let (code, out) = run_cli(args.view_of())
+        assert code == 0i32
+        assert out.contains("\"content\":\"mock(mock-local): --help\"")
+    }
+}
+
+test "help: a rejected flag returns exit 2 with the command's usage in the JSON error" {
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["batch", "--bogus-flag", "v"]
+        let (code, out) = cli_reply(args.view_of())
+        assert code == 2i32
+        let err = std.json.decode<CliErrorJson>(out)?
+        assert err.code == "invalid_args" && err.error.contains("--bogus-flag")
+        assert err.usage.starts_with("  batch") && err.usage.contains("--concurrency")
+
+        let unknown: Vec<str> = ["nosuch", "--x"]
+        let (uc, uout) = cli_reply(unknown.view_of())
+        assert uc == 2i32 && !uout.contains("\"usage\"")
+    }
+}
+
+test "help: global usage lists every command block once" {
+    let text = usage_text()
+    assert text.contains("USAGE:")
+    for name in HELP_ORDER.split(" ") {
+        assert text.contains(without_final_newline(command_help(name)))
+    }
+    assert !text.ends_with("\n")
+}

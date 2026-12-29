@@ -1,0 +1,258 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Local Batch Node Policy: loopback always; private mesh (RFC1918 + 100.64/10)
+// only when allow_private_lan AND explicitly allowlisted. Public IPs, DNS names,
+// IPv6 literals, and obfuscated IPv4 forms are refused before any socket opens.
+// ---------------------------------------------------------------------------
+
+priv const LOCAL_NODE_MAX_BEARER_BYTES: u64 = 512u64
+priv const LOCAL_NODE_MAX_SLOTS: u32 = 16u32
+priv const LOCAL_NODE_MAX_WEIGHT: u32 = 64u32
+priv const LOCAL_NODE_MAX_COUNT: u64 = 16u64
+priv const LOCAL_NODE_MAX_ALLOWLIST: u64 = 64u64
+
+/// A validated batch node: `base` has no trailing slash and passed the host policy.
+@derive(Eq, Show)
+pub struct ResolvedBatchNode {
+    pub base: str
+    pub node_id: str
+    pub lane_name: str
+    pub bearer: str = ""
+    pub max_slots: u32 = 4u32
+    pub weight: u32 = 1u32
+}
+
+/// RFC1918 (10/8, 172.16/12, 192.168/16) or CGNAT / Tailscale (100.64/10).
+pub fn is_private_mesh_ipv4(ip: std.sys.Ipv4Addr) -> bool {
+    let a = (ip.addr >> 24u32) & 0xffu32
+    let b = (ip.addr >> 16u32) & 0xffu32
+    if a == 10u32 { return true }
+    if a == 172u32 && b >= 16u32 && b <= 31u32 { return true }
+    if a == 192u32 && b == 168u32 { return true }
+    a == 100u32 && b >= 64u32 && b <= 127u32
+}
+
+priv fn scan_node_url_bytes(bs: [u8]) -> Result<u64, str> {
+    let auth_e = bs.len
+    let i: u64 = 7u64
+    while i < bs.len {
+        let b = bs[i]
+        if b <= 32u8 || b >= 127u8 { return .Err("node URL contains whitespace, control, or non-ASCII bytes") }
+        if b == '?' || b == '#' || b == '@' || b == '\\' || b == '%' {
+            return .Err("node URL must not contain query, fragment, userinfo, percent-escapes, or backslash")
+        }
+        if b == '/' && auth_e == bs.len { auth_e = i }
+        i += 1u64
+    }
+    .Ok(auth_e)
+}
+
+priv fn parse_optional_port(bs: [u8], he: u64, auth_e: u64) -> Result<u16, str> {
+    if he == auth_e { return .Ok(80u16) }
+    parse_port_strict(bs, he + 1u64, auth_e)
+}
+
+/// `true` when `entry` (`a.b.c.d` or `a.b.c.d:port`, canonical dotted-quad only) names `ip`/`port`.
+pub fn allowlist_entry_matches(entry: str, ip: std.sys.Ipv4Addr, port: u16) -> bool {
+    let e = entry.trim()
+    let bs: [u8] = e
+    if bs.len == 0u64 { return false }
+    let (hs, he) = match split_host_and_port(bs, 0u64, bs.len) {
+        .Ok(p) => p
+        .Err(_) => return false
+    }
+    let .Some(eip) = bloodkit.http.parse_ipv4_strict(e[hs..he]) else { return false }
+    if eip.addr != ip.addr { return false }
+    if he == bs.len { return true }
+    match parse_port_strict(bs, he + 1u64, bs.len) {
+        .Ok(p) => p == port
+        .Err(_) => false
+    }
+}
+
+priv fn is_allowlisted(policy: openvein.core.LocalBatchPolicy, ip: std.sys.Ipv4Addr, port: u16) -> bool {
+    let n = std.num.min(policy.allowed_hosts.len(), LOCAL_NODE_MAX_ALLOWLIST)
+    let i: u64 = 0u64
+    while i < n {
+        if allowlist_entry_matches(policy.allowed_hosts[i], ip, port) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn resolve_node_host_ip(host: str) -> Result<std.sys.Ipv4Addr, str> {
+    if std.text.ascii_lower_str(host) == "localhost" {
+        return .Ok(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 })
+    }
+    match bloodkit.http.parse_ipv4_strict(host) {
+        .Some(ip) => .Ok(ip)
+        .None => .Err("local batch nodes must use canonical IPv4 literals or localhost (DNS names, IPv6, and obfuscated IPs are refused)")
+    }
+}
+
+priv fn check_node_ip_policy(
+    ip: std.sys.Ipv4Addr,
+    port: u16,
+    policy: openvein.core.LocalBatchPolicy,
+) -> Result<bool, str> {
+    if bloodkit.http.is_ipv4_loopback(ip) { return .Ok(true) }
+    if !is_private_mesh_ipv4(ip) {
+        return .Err("local batch nodes must be loopback or private-mesh (RFC1918 / 100.64.0.0/10); public hosts are forbidden")
+    }
+    if !policy.allow_private_lan {
+        return .Err("private-LAN batch node refused: allow_private_lan is disabled (loopback only)")
+    }
+    if !is_allowlisted(policy, ip, port) {
+        return .Err("private-LAN batch node refused: host is not in the explicit allowed_hosts list")
+    }
+    .Ok(true)
+}
+
+/// Validates a local batch node URL (base or full request URL) against `policy` and returns
+/// a connect-ready parsed URL. Runs before any socket is opened.
+pub fn validate_local_node_url(
+    url: str,
+    policy: openvein.core.LocalBatchPolicy,
+) -> Result<bloodkit.http.ParsedClientUrl, str> {
+    let bs: [u8] = url
+    if bs.len < 10u64 || !url.starts_with("http://") {
+        return .Err("local batch nodes only permit plain http:// URLs to loopback or allowlisted private-mesh IPv4 hosts")
+    }
+    let auth_e = scan_node_url_bytes(bs)?
+    let (hs, he) = split_host_and_port(bs, 7u64, auth_e)?
+    let port = parse_optional_port(bs, he, auth_e)?
+    let host = std.text.ascii_lower_str(url[hs..he].clone())
+    let ip = resolve_node_host_ip(host)?
+    let _ = check_node_ip_policy(ip, port, policy)?
+    let path = if auth_e >= bs.len { "/" } else { url[auth_e..bs.len] }
+    let host_header = if port == 80u16 { host.clone() } else { "${host}:${port}" }
+    .Ok(bloodkit.http.ParsedClientUrl {
+        scheme: "http",
+        host: host,
+        ip_v4: ip,
+        resolved_v4: [ip],
+        port: port,
+        path: path.clone(),
+        host_header: host_header,
+    })
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let bs: [u8] = s
+    let end = bs.len
+    while end > 0u64 && bs[end - 1u64] == '/' { end -= 1u64 }
+    s[0u64..end].clone()
+}
+
+priv fn is_valid_bearer_token(tok: str) -> bool {
+    let bs: [u8] = tok
+    if bs.len == 0u64 || bs.len > LOCAL_NODE_MAX_BEARER_BYTES { return false }
+    for b in bs {
+        if b <= 32u8 || b >= 127u8 { return false }
+    }
+    true
+}
+
+priv fn node_err(prov: openvein.core.ProviderKind, code: str, msg: str) -> openvein.core.RouterError {
+    openvein.core.make_router_err(code, msg, prov, 0u16, false)
+}
+
+priv fn clamp_node_u32(v: u32, def: u32, max_v: u32) -> u32 {
+    if v == 0u32 { return def }
+    std.num.min(v, max_v)
+}
+
+/// Validates one configured node (URL policy, header-safe metadata, bearer shape).
+pub fn resolve_batch_node(
+    prov: openvein.core.ProviderKind,
+    node: openvein.core.LocalBatchNode,
+    fallback_lane: openvein.core.LocalBatchLane,
+    policy: openvein.core.LocalBatchPolicy,
+) -> Result<ResolvedBatchNode, openvein.core.RouterError> {
+    let base = trim_trailing_slashes(node.base_url.trim())
+    match validate_local_node_url(base, policy) {
+        .Ok(_) => ()
+        .Err(r) => return .Err(node_err(prov, "invalid_base_url", r))
+    }
+    let node_id = if node.node_id.trim().is_empty() { fallback_lane.node_id.trim() } else { node.node_id.trim() }
+    let lane = if node.lane_name.trim().is_empty() { fallback_lane.lane_name.trim() } else { node.lane_name.trim() }
+    if !is_valid_lane_header_val(node_id) || !is_valid_lane_header_val(lane) {
+        return .Err(node_err(prov, "invalid_header", "local batch node metadata exceeds 128 bytes or contains forbidden bytes"))
+    }
+    let bearer = node.bearer_token.trim()
+    if !bearer.is_empty() && !is_valid_bearer_token(bearer) {
+        return .Err(node_err(prov, "invalid_header", "local batch node bearer token must be 1..=512 printable ASCII bytes without spaces"))
+    }
+    .Ok(ResolvedBatchNode {
+        base: base,
+        node_id: node_id.clone(),
+        lane_name: lane.clone(),
+        bearer: bearer.clone(),
+        max_slots: clamp_node_u32(node.max_slots, 4u32, LOCAL_NODE_MAX_SLOTS),
+        weight: clamp_node_u32(node.weight, 1u32, LOCAL_NODE_MAX_WEIGHT),
+    })
+}
+
+priv fn implicit_target_node(
+    target: openvein.core.RouteTarget,
+    cfg: openvein.core.LocalBatchConfig,
+) -> openvein.core.LocalBatchNode {
+    let raw = target.base_url.trim()
+    openvein.core.LocalBatchNode {
+        base_url: if raw.is_empty() { openvein.core.default_base_url(target.provider) } else { raw.clone() },
+        node_id: cfg.lane.node_id.clone(),
+        lane_name: cfg.lane.lane_name.clone(),
+        max_slots: clamp_batch_concurrency(cfg.max_concurrency),
+    }
+}
+
+/// Resolves `cfg.nodes` (or the target's base_url as one implicit node) fail-closed.
+pub fn resolve_batch_nodes(
+    target: openvein.core.RouteTarget,
+    cfg: openvein.core.LocalBatchConfig,
+) -> Result<Vec<ResolvedBatchNode>, openvein.core.RouterError> {
+    if cfg.nodes.len() > LOCAL_NODE_MAX_COUNT {
+        return .Err(node_err(target.provider, "invalid_config", "local batch supports at most 16 nodes"))
+    }
+    let out = Vec.with_capacity<ResolvedBatchNode>(std.num.max(cfg.nodes.len(), 1u64))
+    if cfg.nodes.is_empty() {
+        out.push(resolve_batch_node(target.provider, implicit_target_node(target, cfg), cfg.lane, cfg.policy)?)
+        return .Ok(out)
+    }
+    for n in cfg.nodes {
+        out.push(resolve_batch_node(target.provider, n, cfg.lane, cfg.policy)?)
+    }
+    .Ok(out)
+}
+
+/// Picks a node for a prefix group: the node already warm for the prefix wins unless it is
+/// more than one full slot-round busier than the least-loaded node; otherwise least load
+/// (assigned items / (max_slots * weight)), ties to the lower index.
+pub fn pick_batch_node(
+    nodes: [ResolvedBatchNode],
+    assigned: [u64],
+    warm_node: Option<u64>,
+) -> u64 {
+    let best: u64 = 0u64
+    let best_load: f64 = -1.0
+    let i: u64 = 0u64
+    while i < nodes.len {
+        let load = node_load_rounds(nodes[i], assigned[i])
+        if best_load < 0.0 || load < best_load {
+            best = i
+            best_load = load
+        }
+        i += 1u64
+    }
+    if warm_node is .Some(w) && w < nodes.len && node_load_rounds(nodes[w], assigned[w]) <= best_load + 1.0 {
+        return w
+    }
+    best
+}
+
+@inline
+priv fn node_load_rounds(n: ResolvedBatchNode, assigned: u64) -> f64 {
+    let cap = (n.max_slots.to_u64() * n.weight.to_u64()).to_f64()
+    if cap <= 0.0 { assigned.to_f64() } else { assigned.to_f64() / cap }
+}

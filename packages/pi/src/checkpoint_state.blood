@@ -1,0 +1,131 @@
+namespace openvein.pi
+
+// The rendered system prompt is already in messages. Keep only the settings
+// needed to issue future calls and enforce the original tool/budget policies.
+@derive(std.Json, Eq, Show)
+pub struct DurableConfig {
+    pub workspace_root: str
+    pub model: str
+    pub session_id: str
+    pub user_tag: str
+    pub temperature: f64
+    pub response_format: openvein.core.ResponseFormat
+    pub max_response_tokens: u32
+    pub max_steps: u32
+    pub max_total_tokens: u64
+    pub max_cost_usd_micros: u64
+    pub max_context_tokens: u64
+    pub keep_recent_messages: u64
+    pub max_tool_calls_per_step: u32
+    pub max_tool_output_bytes: u64
+    pub max_file_bytes: u64
+    pub max_tool_args_bytes: u64
+    pub tool_access: ToolAccessMode
+    pub custom_tools: Vec<openvein.core.ToolDef>
+    pub permission_rules: Vec<ToolPermissionRule>
+    pub steering: SteeringInbox
+    pub metadata: Vec<openvein.core.MetaEntry>
+    pub enforce_money_gate: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DurableState {
+    pub config: DurableConfig
+    pub seq: i64 = 0i64
+    pub messages: Vec<openvein.core.Message> = []
+    pub total_usage: openvein.core.Usage = openvein.core.Usage {}
+    pub steps: u32 = 0u32
+    pub executed: u32 = 0u32
+    pub rejected: u32 = 0u32
+    pub compactions: u32 = 0u32
+    pub invalid_streak: u32 = 0u32
+    pub last_text: str = ""
+    pub calls: Vec<openvein.core.ToolCall> = []
+    pub next_call: u64 = 0u64
+    pub valid: u32 = 0u32
+    pub decisions: Vec<openvein.core.ToolApprovalDecision> = []
+    pub pending: Vec<openvein.core.ToolCall> = []
+    pub finished: Option<AgentStopReason> = .None
+}
+
+priv fn durable_config(cfg: PiAgentConfig) -> DurableConfig {
+    DurableConfig {
+        workspace_root: cfg.workspace_root.clone(),
+        model: cfg.model.clone(),
+        session_id: cfg.session_id.clone(),
+        user_tag: cfg.user_tag.clone(),
+        temperature: cfg.temperature,
+        response_format: cfg.response_format.clone(),
+        max_response_tokens: cfg.max_response_tokens,
+        max_steps: cfg.max_steps,
+        max_total_tokens: cfg.max_total_tokens,
+        max_cost_usd_micros: cfg.max_cost_usd_micros,
+        max_context_tokens: cfg.max_context_tokens,
+        keep_recent_messages: cfg.keep_recent_messages,
+        max_tool_calls_per_step: cfg.max_tool_calls_per_step,
+        max_tool_output_bytes: cfg.max_tool_output_bytes,
+        max_file_bytes: cfg.max_file_bytes,
+        max_tool_args_bytes: cfg.max_tool_args_bytes,
+        tool_access: cfg.tool_access,
+        custom_tools: cfg.custom_tools.clone(),
+        permission_rules: cfg.permission_rules.clone(),
+        steering: cfg.steering.clone(),
+        metadata: cfg.metadata.clone(),
+        enforce_money_gate: cfg.enforce_money_gate,
+    }
+}
+
+// Exhaustively unpack the saved fields so changing DurableConfig requires
+// reviewing the restore path. Host-only options keep their safe defaults.
+priv fn durable_restore_config(cfg: DurableConfig) -> PiAgentConfig {
+    let DurableConfig {
+        workspace_root, model, session_id, user_tag, temperature, response_format,
+        max_response_tokens, max_steps, max_total_tokens, max_cost_usd_micros,
+        max_context_tokens, keep_recent_messages, max_tool_calls_per_step,
+        max_tool_output_bytes, max_file_bytes, max_tool_args_bytes, tool_access,
+        custom_tools, permission_rules, steering, metadata, enforce_money_gate,
+    } = cfg.clone()
+    PiAgentConfig {
+        workspace_root, model, session_id, user_tag, temperature, response_format,
+        max_response_tokens, max_steps, max_total_tokens, max_cost_usd_micros,
+        max_context_tokens, keep_recent_messages, max_tool_calls_per_step,
+        max_tool_output_bytes, max_file_bytes, max_tool_args_bytes, tool_access,
+        custom_tools, permission_rules, steering, metadata, enforce_money_gate,
+    }
+}
+
+priv fn durable_result(move state: DurableState, reason: AgentStopReason) -> PiAgentResult {
+    PiAgentResult {
+        stop_reason: reason,
+        final_text: move state.last_text,
+        steps: state.steps,
+        tool_calls_executed: state.executed,
+        tool_calls_rejected: state.rejected,
+        compactions: state.compactions,
+        total_usage: move state.total_usage,
+        messages: move state.messages,
+        pending_approvals: move state.pending,
+        steering_cursor: state.config.steering.cursor,
+    }
+}
+
+priv fn durable_start(cfg: PiAgentConfig, prompt: str) -> Result<DurableState, str> {
+    if !agent_is_safe_call_id(cfg.session_id) || cfg.session_id != cfg.session_id.trim() {
+        return .Err("set a unique, nonempty session_id for durable runs")
+    }
+    if !cfg.workspace_root.starts_with("/") { return .Err("durable workspace must be an absolute path") }
+    let standard = bloodkit.proc.ProcPolicy {}
+    if cfg.tool_access == .FullWithExec || cfg.exec_policy != standard {
+        return .Err("durable runs do not support subprocess policies")
+    }
+    let active = collect_active_tools(cfg)
+    let sys = build_system_prompt(cfg, active.view_of())
+    let messages = agent_start_messages(sys, cfg.history.view_of(), prompt)
+    for m in messages {
+        if !m.parts.is_empty() || !m.tool_calls.is_empty() { return .Err("durable history must be plain text") }
+    }
+    let state = DurableState { config: durable_config(cfg), messages: move messages }
+    let raw = std.json.encode(state)
+    if openvein.router.redact_text(raw) != raw { return .Err("credential-like text in checkpoint input") }
+    .Ok(state)
+}

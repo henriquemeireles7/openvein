@@ -1,0 +1,122 @@
+namespace openvein.router
+
+priv fn si_vec() -> Vec<f32> {
+    let v: Vec<f32> = []
+    let d = 0u64
+    while d < 8u64 { v.push((d + 1u64).to_f32()); d += 1u64 }
+    v
+}
+
+priv fn si_count(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query(sql)?
+    bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64)
+}
+
+priv fn si_seed_legacy_cache(path: str, rows: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = bloodkit.sqlite.open_wal_db(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE semantic_cache(id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, model TEXT NOT NULL, embedding BLOB NOT NULL, content TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL)")?
+    let v = si_vec()
+    let batch = Vec.with_capacity<Vec<bsqlite.OwnedVal>>(rows)
+    let i = 0u64
+    while i < rows {
+        batch.push(semantic_store_params("sp", "md", v.view_of(), "legacy-${i}", router_wall_ms(), 60_000i64))
+        i += 1u64
+    }
+    let stats = bloodkit.sqlite.BusyStats {}
+    let _ = bloodkit.sqlite.batch_insert_in_tx(mut db, "INSERT INTO semantic_cache(scope, model, embedding, content, created, expires) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", batch.view_of(), mut stats)?
+}
+
+test "semantic cache backfills legacy counts and trims an over-cap scope in one store" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-si-legacy-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "sc.db")
+        si_seed_legacy_cache(path.clone(), 2003u64)?
+        let c = SemanticCache.open(path.clone())?
+        defer SemanticCache.close(move c)
+        assert si_count(mut c.db, "SELECT n FROM semantic_cache_counts WHERE scope='sp' AND model='md'")? == 2003i64
+        let v = si_vec()
+        assert SemanticCache.store(mut c, "sp", "md", v.view_of(), "newest", 60_000i64)?
+        assert si_count(mut c.db, "SELECT COUNT(*) FROM semantic_cache WHERE scope='sp'")? == 2000i64
+        assert si_count(mut c.db, "SELECT n FROM semantic_cache_counts WHERE scope='sp' AND model='md'")? == 2000i64
+        assert si_count(mut c.db, "SELECT COUNT(*) FROM semantic_cache WHERE content IN ('legacy-0','legacy-1','legacy-2','legacy-3')")? == 0i64
+        assert si_count(mut c.db, "SELECT COUNT(*) FROM semantic_cache WHERE content IN ('legacy-4','newest')")? == 2i64
+    }
+}
+
+test "semantic cache counts follow external deletes, scope moves and a second opener" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-si-drift-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "sc.db")
+        let c = SemanticCache.open(path.clone())?
+        defer SemanticCache.close(move c)
+        let v = si_vec()
+        let i = 0u64
+        while i < 6u64 {
+            assert SemanticCache.store(mut c, "sp", "md", v.view_of(), "row-${i}", 60_000i64)?
+            i += 1u64
+        }
+        let again = SemanticCache.open(path.clone())?
+        SemanticCache.close(move again)
+        let raw = bloodkit.sqlite.open_wal_db(path.clone())?
+        defer bsqlite.Database.close(move raw)
+        let _ = raw.exec("DELETE FROM semantic_cache WHERE content='row-0'")?
+        let _ = raw.exec("UPDATE semantic_cache SET scope='moved' WHERE content='row-1'")?
+        let _ = raw.exec("UPDATE semantic_cache SET content='edited' WHERE content='row-2'")?
+        assert si_count(mut raw, "SELECT n FROM semantic_cache_counts WHERE scope='sp' AND model='md'")? == 4i64
+        assert si_count(mut raw, "SELECT n FROM semantic_cache_counts WHERE scope='moved' AND model='md'")? == 1i64
+        assert si_count(mut raw, "SELECT COUNT(*) FROM semantic_cache WHERE scope='sp'")? == 4i64
+    }
+}
+
+test "semantic cache keeps exactly the newest 2000 rows per scope and leaves other scopes alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-si-cap-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let c = SemanticCache.open(std.path.join(dir.path(), "sc.db"))?
+        defer SemanticCache.close(move c)
+        let v = si_vec()
+        assert SemanticCache.store(mut c, "other", "md", v.view_of(), "keep-me", 60_000i64)?
+        let i = 0u64
+        while i < 2005u64 {
+            assert SemanticCache.store(mut c, "sp", "md", v.view_of(), "row-${i}", 60_000i64)?
+            i += 1u64
+        }
+        assert si_count(mut c.db, "SELECT COUNT(*) FROM semantic_cache WHERE scope='sp'")? == 2000i64
+        assert si_count(mut c.db, "SELECT COUNT(*) FROM semantic_cache WHERE content='row-4'")? == 0i64
+        assert si_count(mut c.db, "SELECT COUNT(*) FROM semantic_cache WHERE content IN ('row-5','row-2004','keep-me')")? == 3i64
+    }
+}
+
+priv fn si_seed_legacy_traces(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let raw = bloodkit.sqlite.open_wal_db(path)?
+    defer bsqlite.Database.close(move raw)
+    let _ = raw.exec("CREATE TABLE trace_spans (trace_id TEXT NOT NULL, span_id TEXT NOT NULL, parent_id TEXT NOT NULL, name TEXT NOT NULL, started_us INTEGER NOT NULL, duration_us INTEGER NOT NULL, cost INTEGER NOT NULL, ok INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(trace_id, span_id))")?
+    let _ = raw.exec("CREATE INDEX trace_spans_recent ON trace_spans(started_us DESC) WHERE parent_id=''")?
+    let _ = raw.exec("INSERT INTO trace_spans VALUES ('old','r','','agent.run',5,1,0,1,''), ('old','c','r','llm',6,1,0,1,'')")?
+}
+
+test "ledger upgrade drops the partial trace index and lists roots newest first" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-si-trace-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "l.db")
+        si_seed_legacy_traces(path.clone())?
+        let l = UsageLedger.open(path.clone())?
+        defer UsageLedger.close(move l)
+        assert si_count(mut l.db, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='trace_spans_recent'")? == 0i64
+        assert si_count(mut l.db, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='trace_spans_parent_started'")? == 1i64
+        assert si_count(mut l.db, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_usage_events_inference_id'")? == 1i64
+        let spans: Vec<openvein.core.TraceSpan> = [openvein.core.TraceSpan {
+            context: openvein.core.TraceContext { trace_id: "new", span_id: "r", parent_span_id: "" },
+            name: "agent.run", started_us: 9u64, duration_us: 1u64, cost_usd_micros: 0u64, ok: true, payload: "",
+        }]
+        assert UsageLedger.record_spans(mut l, spans.view_of())? == 1u64
+        let roots = UsageLedger.read_traces(mut l, "")?
+        assert roots.len() == 2u64
+        assert roots[0u64].context.trace_id == "new" && roots[1u64].context.trace_id == "old"
+        assert UsageLedger.read_traces(mut l, "old")?.len() == 2u64
+    }
+}

@@ -1,0 +1,39 @@
+namespace openvein.cli_lite
+
+test "cli_lite: zero-key commands run cleanly and DB/TOML commands fail clearly" {
+    provide { std.sys.Host } {
+        let a_doc: Vec<str> = ["doctor"]
+        let (c_doc, o_doc) = openvein.cli.run_cli_lite(a_doc.view_of())
+        assert c_doc == 0i32 && o_doc.contains("\"ok\":true")
+
+        let a_ver: Vec<str> = ["version"]
+        let (c_ver, o_ver) = openvein.cli.run_cli_lite(a_ver.view_of())
+        assert c_ver == 0i32 && o_ver.contains("openvein-lite")
+
+        let a_comp: Vec<str> = ["complete", "--provider", "mock", "--prompt", "hello lite"]
+        let (c_comp, o_comp) = openvein.cli.run_cli_lite(a_comp.view_of())
+        assert c_comp == 0i32 && o_comp.contains("\"ok\":true") && o_comp.contains("hello lite")
+
+        let dir = std.r#test.TempDir.with_prefix("ov-lite-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a_ag: Vec<str> = ["agent", "--provider", "mock", "--workspace", dir.path().clone(), "--prompt", "say hi"]
+        let (c_ag, o_ag) = openvein.cli.run_cli_lite(a_ag.view_of())
+        assert c_ag == 0i32 && o_ag.contains("\"ok\":true")
+
+        let a_rr: Vec<str> = ["rerank", "--json", "--query", "blood router", "--doc", "the blood router is fast", "--doc", "cooking recipe"]
+        let (c_rr, o_rr) = openvein.cli.run_cli_lite(a_rr.view_of())
+        assert c_rr == 0i32 && o_rr.contains("\"ok\":true")
+
+        let a_srv: Vec<str> = ["serve"]
+        let (c_srv, o_srv) = openvein.cli.run_cli_lite(a_srv.view_of())
+        assert c_srv == 2i32 && o_srv.contains("lite_unsupported")
+
+        let a_tdb: Vec<str> = ["complete", "--provider", "mock", "--prompt", "x", "--trace-db", "/tmp/t.db"]
+        let (c_tdb, o_tdb) = openvein.cli.run_cli_lite(a_tdb.view_of())
+        assert c_tdb == 2i32 && o_tdb.contains("lite_unsupported")
+
+        let a_cdb: Vec<str> = ["agent", "--provider", "mock", "--workspace", dir.path().clone(), "--prompt", "x", "--checkpoint-db", "/tmp/c.db"]
+        let (c_cdb, o_cdb) = openvein.cli.run_cli_lite(a_cdb.view_of())
+        assert c_cdb == 2i32 && o_cdb.contains("lite_unsupported")
+    }
+}

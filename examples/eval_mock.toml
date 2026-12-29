@@ -1,0 +1,16 @@
+# Offline evaluation. Thresholds apply to each variant independently.
+dataset = "eval_cases.toml"
+min_pass_rate = 1.0
+max_cost_micros = 0
+
+[[variants]]
+name = "baseline"
+kind = "mock"
+model = "fixture"
+system_prompt = "Answer in one sentence."
+
+[[variants]]
+name = "candidate"
+kind = "mock"
+model = "fixture"
+system_prompt = "Answer in one short sentence."

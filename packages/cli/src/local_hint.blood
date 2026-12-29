@@ -1,0 +1,16 @@
+namespace openvein.cli
+
+priv fn local_base_url(name: str) -> str {
+    match openvein.core.local_preset(name) {
+        .Some(p) => p.base_url
+        .None => ""
+    }
+}
+
+/// Turns a bare loopback connect failure into what failed, why, and the fix; other errors pass through.
+priv fn explain_local_error(name: str, base_url: str, code: str, msg: str) -> str {
+    if code != "transport_error" || !msg.contains("TCP connect failed") || name.is_empty() || name == "mock" {
+        return msg.clone()
+    }
+    openvein.core.local_down_message(name, base_url)
+}

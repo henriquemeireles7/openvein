@@ -1,0 +1,319 @@
+namespace openvein.pi
+
+// ---------------------------------------------------------------------------
+// Deterministic Zero-LLM Context Compaction (O(N) Single-Pass)
+// ---------------------------------------------------------------------------
+
+const COMP_MAX_DIGEST_BYTES: u64 = 600u64
+const COMP_MAX_NOTE_EXCERPT_BYTES: u64 = 140u64
+const COMP_MAX_TOOLS_LIST_BYTES: u64 = 160u64
+const COMP_MAX_TRACKED_TOOLS: u64 = 16u64
+
+priv struct CompDroppedSummary {
+    files: CompFiles
+    tools: Vec<str>
+    first_role: str
+    first_note: str
+    last_role: str
+    last_note: str
+    note_count: u64
+    dropped_tokens: u64
+}
+
+@inline
+priv fn comp_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || (b >= 9u8 && b <= 13u8)
+}
+
+@inline
+priv fn comp_has_non_ws(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len {
+        if !comp_is_ascii_ws(bs[i]) { return true }
+        i += 1u64
+    }
+    false
+}
+
+@inline
+priv fn comp_msg_tokens(m: openvein.core.Message) -> u64 {
+    let total = 4u64 + openvein.core.estimate_tokens(m.content) + openvein.core.estimate_tokens(m.name)
+    for tc in m.tool_calls {
+        total += 6u64 + openvein.core.estimate_tokens(tc.name) + openvein.core.estimate_tokens(tc.arguments_json)
+    }
+    total
+}
+
+priv fn comp_clone_range(
+    messages: [openvein.core.Message],
+    start: u64,
+    end: u64,
+) -> Vec<openvein.core.Message> {
+    let cap = if end > start { end - start } else { 0u64 }
+    let out = Vec.with_capacity<openvein.core.Message>(cap)
+    let i = start
+    while i < end {
+        out.push(messages[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn comp_uncompacted(messages: [openvein.core.Message], tokens: u64) -> CompactionResult {
+    CompactionResult {
+        messages: comp_clone_range(messages, 0u64, messages.len),
+        compacted: false,
+        dropped_messages: 0u64,
+        tokens_before: tokens,
+        tokens_after: tokens,
+    }
+}
+
+priv fn comp_leading_system_end(messages: [openvein.core.Message]) -> u64 {
+    let i: u64 = 0u64
+    while i < messages.len && messages[i].role == .System {
+        i += 1u64
+    }
+    i
+}
+
+/// Walks the keep-tail boundary backwards if it lands on a `.Tool` reply so we
+/// never orphan a `.Tool` message from its preceding `.Assistant` `tool_calls`.
+priv fn comp_adjust_tail_for_tools(
+    messages: [openvein.core.Message],
+    sys_end: u64,
+    initial_tail: u64,
+) -> u64 {
+    let tail = initial_tail
+    while tail > sys_end && messages[tail].role == .Tool {
+        tail -= 1u64
+    }
+    tail
+}
+
+priv fn comp_record_tool(mut tools: Vec<str>, raw_name: str) {
+    if tools.len() >= COMP_MAX_TRACKED_TOOLS { return }
+    let name = raw_name.trim()
+    if name.is_empty() { return }
+    let i: u64 = 0u64
+    while i < tools.len() {
+        if tools[i] == name { return }
+        i += 1u64
+    }
+    tools.push(name.clone())
+}
+
+/// Collapses runs of ASCII whitespace into single spaces and caps safely at a
+/// UTF-8 char boundary in O(max_bytes) work without redundant re-truncation.
+priv fn comp_excerpt(text: str, max_bytes: u64) -> str {
+    let bs: [u8] = text.trim()
+    if bs.len == 0u64 || max_bytes == 0u64 { return "" }
+    let limit = if bs.len < max_bytes { bs.len } else { max_bytes }
+    let out = std.bytes.Bytes.with_capacity(limit + 4u64)
+    let prev_ws = false
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if comp_is_ascii_ws(b) {
+            if !prev_ws && out.len() > 0u64 {
+                if out.len() >= max_bytes { break }
+                out.push_byte(' ')
+                prev_ws = true
+            }
+        } else {
+            if out.len() >= max_bytes && (b & 0xC0u8) != 0x80u8 {
+                break
+            }
+            out.push_byte(b)
+            prev_ws = false
+        }
+        i += 1u64
+    }
+    let raw = std.bytes.Bytes.into_str_lossy(move out)
+    if raw.len() <= max_bytes {
+        return raw.trim().clone()
+    }
+    let (capped, _) = bloodkit.proc.truncate_output_utf8(raw.trim(), max_bytes)
+    capped
+}
+
+priv fn comp_collect_dropped_tools(mut tools: Vec<str>, m: openvein.core.Message) {
+    for tc in m.tool_calls {
+        comp_record_tool(mut tools, tc.name)
+    }
+    if m.role == .Tool {
+        comp_record_tool(mut tools, m.name)
+    }
+}
+
+/// Single-pass scan over dropped messages: records tool names and tracks ONLY
+/// the indices of the first and last non-empty User/Assistant notes (0 excerpt
+/// allocations in the loop; at most 2 excerpt calls total).
+priv fn comp_scan_dropped(
+    messages: [openvein.core.Message],
+    start: u64,
+    end: u64,
+) -> CompDroppedSummary {
+    let files = CompFiles {}
+    let tools = Vec.with_capacity<str>(4u64)
+    let first_idx: Option<u64> = .None
+    let last_idx: Option<u64> = .None
+    let note_count: u64 = 0u64
+    let dropped_tokens: u64 = 0u64
+    let i = start
+    while i < end {
+        let m = messages[i]
+        dropped_tokens += comp_msg_tokens(m)
+        comp_collect_dropped_tools(mut tools, m)
+        comp_record_files(mut files, messages, i)
+        if (m.role == .User || m.role == .Assistant) && comp_has_non_ws(m.content) {
+            if first_idx.is_none() { first_idx = .Some(i) }
+            last_idx = .Some(i)
+            note_count += 1u64
+        }
+        i += 1u64
+    }
+    let first_role = ""
+    let first_note = ""
+    let last_role = ""
+    let last_note = ""
+    if first_idx is .Some(fi) {
+        first_role = openvein.core.role_name(messages[fi].role)
+        first_note = comp_excerpt(messages[fi].content, COMP_MAX_NOTE_EXCERPT_BYTES)
+    }
+    if last_idx is .Some(li) {
+        if first_idx == .Some(li) {
+            last_role = first_role.clone()
+            last_note = first_note.clone()
+        } else {
+            last_role = openvein.core.role_name(messages[li].role)
+            last_note = comp_excerpt(messages[li].content, COMP_MAX_NOTE_EXCERPT_BYTES)
+        }
+    }
+    CompDroppedSummary {
+        files: move files,
+        tools: move tools,
+        first_role: first_role,
+        first_note: first_note,
+        last_role: last_role,
+        last_note: last_note,
+        note_count: note_count,
+        dropped_tokens: dropped_tokens,
+    }
+}
+
+priv fn comp_push_tools_list(mut out: std.bytes.Bytes, tools: [str]) {
+    if tools.len == 0u64 {
+        out.push_str("none")
+        return
+    }
+    let start_len = out.len()
+    let i: u64 = 0u64
+    while i < tools.len {
+        let added = out.len() - start_len
+        if added + 2u64 >= COMP_MAX_TOOLS_LIST_BYTES { break }
+        if i > 0u64 { out.push_str(", ") }
+        let rem = COMP_MAX_TOOLS_LIST_BYTES - (out.len() - start_len)
+        if tools[i].len() <= rem {
+            out.push_str(tools[i])
+        } else {
+            let (part, _) = bloodkit.proc.truncate_output_utf8(tools[i], rem)
+            out.push_str(part)
+            break
+        }
+        i += 1u64
+    }
+}
+
+priv fn comp_build_digest(dropped: u64, summary: CompDroppedSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(COMP_MAX_DIGEST_BYTES)
+    out.push_str("[Compacted Context]\nDropped messages: ")
+    out.push_u64(dropped)
+    out.push_str("\nTools invoked: ")
+    comp_push_tools_list(mut out, summary.tools.view_of())
+    comp_add_file_summary(mut out, summary.files)
+    if summary.note_count >= 1u64 {
+        out.push_str("\nFirst (")
+        out.push_str(summary.first_role)
+        out.push_str("): ")
+        out.push_str(summary.first_note)
+    }
+    if summary.note_count >= 2u64 {
+        out.push_str("\nLast (")
+        out.push_str(summary.last_role)
+        out.push_str("): ")
+        out.push_str(summary.last_note)
+    }
+    let raw = std.bytes.Bytes.into_str_lossy(move out)
+    if raw.len() <= COMP_MAX_DIGEST_BYTES {
+        return raw
+    }
+    let (capped, _) = bloodkit.proc.truncate_output_utf8(raw, COMP_MAX_DIGEST_BYTES)
+    capped
+}
+
+priv fn comp_assemble_messages(
+    messages: [openvein.core.Message],
+    sys_end: u64,
+    tail_start: u64,
+    digest: str,
+) -> Vec<openvein.core.Message> {
+    let total = sys_end + 1u64 + (messages.len - tail_start)
+    let out = Vec.with_capacity<openvein.core.Message>(total)
+    let i: u64 = 0u64
+    while i < sys_end {
+        out.push(messages[i].clone())
+        i += 1u64
+    }
+    out.push(openvein.core.msg_user(digest))
+    let j = tail_start
+    while j < messages.len {
+        out.push(messages[j].clone())
+        j += 1u64
+    }
+    out
+}
+
+/// Deterministic zero-LLM O(N) context compactor.
+/// Preserves leading `Role.System` messages and recent tail turns (never orphaning a
+/// `Role.Tool` reply from its preceding `Role.Assistant` `tool_calls`), replacing
+/// dropped middle turns with a single `<= 600` byte `[Compacted Context]` digest.
+pub fn compact_context(
+    messages: [openvein.core.Message],
+    max_context_tokens: u64,
+    keep_recent: u64,
+) -> CompactionResult {
+    let tokens_before = openvein.core.estimate_messages_tokens(messages)
+    if max_context_tokens == 0u64 || tokens_before <= max_context_tokens {
+        return comp_uncompacted(messages, tokens_before)
+    }
+    let n = messages.len
+    let sys_end = comp_leading_system_end(messages)
+    let keep = if keep_recent == 0u64 { 2u64 } else { keep_recent }
+    if n <= sys_end || (n - sys_end) <= keep {
+        return comp_uncompacted(messages, tokens_before)
+    }
+    let tail_start = comp_adjust_tail_for_tools(messages, sys_end, n - keep)
+    if tail_start <= sys_end {
+        return comp_uncompacted(messages, tokens_before)
+    }
+    let dropped = tail_start - sys_end
+    let summary = comp_scan_dropped(messages, sys_end, tail_start)
+    let dropped_tokens = summary.dropped_tokens
+    let digest = comp_build_digest(dropped, summary)
+    let digest_tokens = 4u64 + openvein.core.estimate_tokens(digest)
+    let tokens_after = if tokens_before >= dropped_tokens {
+        (tokens_before - dropped_tokens) + digest_tokens
+    } else {
+        digest_tokens
+    }
+    let assembled = comp_assemble_messages(messages, sys_end, tail_start, digest)
+    CompactionResult {
+        messages: move assembled,
+        compacted: true,
+        dropped_messages: dropped,
+        tokens_before: tokens_before,
+        tokens_after: tokens_after,
+    }
+}

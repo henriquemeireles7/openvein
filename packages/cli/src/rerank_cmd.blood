@@ -1,0 +1,109 @@
+namespace openvein.cli
+
+priv struct RerankOpts {
+    live: LiveOpts = LiveOpts {}
+    req: openvein.router.RerankRequest = openvein.router.RerankRequest { query: "", documents: [] }
+    json: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+priv struct RerankJson {
+    ok: bool
+    provider: str
+    model: str
+    results: Vec<openvein.router.RerankResult>
+}
+
+/// Cloud rerankers sharing the `{base}/rerank` wire; endpoints stay fixed.
+priv fn rerank_cloud_base(name: str) -> str {
+    match name {
+        "cohere" => "https://api.cohere.com/v2"
+        "jina" => "https://api.jina.ai/v1"
+        _ => ""
+    }
+}
+
+priv fn rerank_option(mut o: RerankOpts, flag: str, val: str) -> Result<(), str> {
+    match flag {
+        "--query" => o.req.query = val.clone()
+        "--doc" => o.req.documents.push(val.clone())
+        "--model" => o.live.model = val.clone()
+        "--base-url" => o.live.base_url = val.clone()
+        "--vault" => o.live.vault = val.clone()
+        "--key-label" => o.live.key_label = val.clone()
+        "--top-n" => {
+            let .Some(n) = parse_u64_strict(val) else { return .Err("invalid --top-n integer") }
+            o.req.top_n = .Some(n)
+        }
+        _ => return .Err("unknown rerank option")
+    }
+    .Ok(())
+}
+
+priv fn rerank_set_provider(mut o: RerankOpts, raw: str) -> Result<(), str> {
+    let cloud = rerank_cloud_base(raw)
+    if !cloud.is_empty() {
+        if !o.live.base_url.is_empty() { return .Err("cloud providers use fixed endpoints") }
+        if o.live.model.trim().is_empty() { return .Err("cloud providers require --model") }
+        o.live.provider = .OpenAI
+        o.live.base_url = cloud
+        return .Ok(())
+    }
+    match openvein.core.parse_provider_kind(raw) {
+        .Some(.Mock) => o.live.provider = .Mock
+        .Some(.LlamaCpp) => o.live.provider = .LlamaCpp
+        _ => return .Err("expected --provider mock, llamacpp, cohere or jina")
+    }
+    if o.live.model.trim().is_empty() { o.live.model = if o.live.provider == .Mock { "mock-rerank" } else { "local-model" } }
+    if o.live.base_url.is_empty() { o.live.base_url = openvein.core.default_base_url(o.live.provider) }
+    .Ok(())
+}
+
+priv fn rerank_opts(args: [str]) -> Result<RerankOpts, str> {
+    let o = RerankOpts {}
+    let provider = "mock"
+    let i: u64 = 0u64
+    while i < args.len {
+        let flag = args[i]
+        if flag == "--json" { o.json = true; i += 1u64; continue }
+        let val = next_flag_val(args, i, flag)?
+        if flag == "--provider" { provider = val.clone() } else { rerank_option(mut o, flag, val)? }
+        i += 2u64
+    }
+    rerank_set_provider(mut o, provider)?
+    o.req.model = o.live.model.clone()
+    openvein.router.rerank_validate(o.req)?
+    .Ok(move o)
+}
+
+priv fn rerank_text(v: openvein.router.RerankResponse, docs: [str]) -> str {
+    let out = ""
+    for r in v.results {
+        let doc = openvein.router.strip_control_bytes(docs[r.index])
+        let cut = doc.floor_char_boundary(80u64)
+        if !out.is_empty() { out.push("\n") }
+        out.push("${r.index}\t${std.json.encode(r.score)}\t${doc[0u64..cut]}")
+    }
+    out
+}
+
+priv fn cmd_rerank(args: [str]) -> (i32, str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let o = match rerank_opts(args) {
+        .Ok(v) => v
+        .Err(msg) => return cli_err(2i32, "invalid_args", msg)
+    }
+    let router = match live_router(o.live) {
+        .Ok(r) => r
+        .Err(reason) => return cli_err(1i32, "key_unavailable", reason)
+    }
+    let v = match openvein.router.rerank(router.config, o.req) {
+        .Ok(v) => v
+        .Err(reason) => return cli_err(1i32, "rerank_failed", reason)
+    }
+    if !o.json { return (0i32, rerank_text(v, o.req.documents.view_of())) }
+    (0i32, std.json.encode(RerankJson {
+        ok: true, provider: openvein.core.provider_name(o.live.provider), model: v.model.clone(), results: v.results.clone(),
+    }))
+}

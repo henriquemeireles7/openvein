@@ -1,0 +1,9 @@
+namespace openvein.core
+
+pub fn package_name() -> str {
+    "openvein.core"
+}
+
+pub fn version() -> str {
+    "0.1.0"
+}

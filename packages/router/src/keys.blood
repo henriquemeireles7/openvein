@@ -1,0 +1,119 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Vault BYO API Key Resolution & Fail-Closed Secret Redaction
+// ---------------------------------------------------------------------------
+
+const REDACTED_MARKER: str = "[REDACTED]"
+
+@inline
+priv fn lower_ascii_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+// openvein virtual keys are `ovk_` + 64 lowercase hex: 68 bytes, matched exactly.
+@inline
+priv fn virtual_key_end(bs: [u8], pos: u64) -> u64 {
+    let end = pos + 68u64
+    if end > bs.len || bs[pos] != 'o' || bs[pos+1u64] != 'v' || bs[pos+2u64] != 'k' || bs[pos+3u64] != '_' { return pos }
+    let i = pos + 4u64
+    while i < end {
+        let b = bs[i]
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return pos }
+        i += 1u64
+    }
+    end
+}
+
+// Only openvein's own `ovk_` keys; every shared key shape is bloodkit.vault's job.
+priv fn scrub_virtual_keys(text: str) -> str {
+    let bs: [u8] = text
+    let n = bs.len
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let copy_from: u64 = 0u64
+    while i < n {
+        if bs[i] == 'o' {
+            let end = virtual_key_end(bs, i)
+            if end > i {
+                if i > copy_from { out.push_bytes(bs[copy_from..i]) }
+                out.push_str(REDACTED_MARKER)
+                i = end
+                copy_from = i
+                continue
+            }
+        }
+        i += 1u64
+    }
+    if copy_from == 0u64 { return text.clone() }
+    if copy_from < n { out.push_bytes(bs[copy_from..n]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Scrubs everything `bloodkit.vault.redact_secrets` knows (Bearer/Basic auth, provider
+/// key prefixes, `x-api-key:`/`x-goog-api-key:`/`api-key:` headers, `key=` params, emails,
+/// cards) plus openvein `ovk_` virtual keys.
+pub fn redact_text(s: str) -> str {
+    if s.contains("ovk_") { bloodkit.vault.redact_secrets(scrub_virtual_keys(s)) } else { bloodkit.vault.redact_secrets(s) }
+}
+
+/// Replaces any exact occurrence of `secret_key` (when length >= 6) with `[REDACTED]`,
+/// then applies `redact_text`.
+pub fn redact_with_key(text: str, secret_key: str) -> str {
+    let scrubbed = if secret_key.len() >= 6u64 && text.contains(secret_key) {
+        text.replace(secret_key, REDACTED_MARKER)
+    } else {
+        text.clone()
+    }
+    redact_text(scrubbed)
+}
+
+priv fn key_err(
+    code: str,
+    message: str,
+    provider: openvein.core.ProviderKind,
+    secret_to_scrub: str,
+) -> openvein.core.RouterError {
+    let clean = redact_with_key(message, secret_to_scrub)
+    openvein.core.make_router_err(code, clean, provider, 0u16, false)
+}
+
+/// Resolves a provider API key for `target` without leaking credentials.
+/// Local providers return `.Ok("")`; inline keys take precedence; otherwise fails closed
+/// unless `target.vault_key_label`, `vault_path`, and `vault_passphrase` resolve a non-empty secret.
+pub fn resolve_api_key(
+    target: openvein.core.RouteTarget,
+    vault_path: str,
+    vault_passphrase: str,
+) -> Result<str, openvein.core.RouterError> needs { std.sys.Fs } {
+    if openvein.core.is_local_provider(target.provider) {
+        return .Ok("")
+    }
+    let inline = target.api_key_inline.trim()
+    if !inline.is_empty() {
+        return .Ok(inline.clone())
+    }
+    let label = target.vault_key_label.trim()
+    if label.is_empty() {
+        return .Err(key_err("missing_api_key", "missing inline API key and vault_key_label", target.provider, vault_passphrase))
+    }
+    let vp = vault_path.trim()
+    if vp.is_empty() || vault_passphrase.is_empty() {
+        return .Err(key_err("missing_vault_config", "vault_path and vault_passphrase are required to resolve '${label}'", target.provider, vault_passphrase))
+    }
+    let store = match try bloodkit.vault.open_vault(vp, vault_passphrase) {
+        .Ok(s) => s
+        .Err(e) => {
+            return .Err(key_err("vault_error", "failed opening vault (${e.code}): ${e.message}", target.provider, vault_passphrase))
+        }
+    }
+    let found = bloodkit.vault.get_secret(store, label)
+    let .Some(secret) = found else {
+        return .Err(key_err("missing_vault_secret", "vault secret '${label}' not found", target.provider, vault_passphrase))
+    }
+    let trimmed = secret.trim()
+    if trimmed.is_empty() {
+        return .Err(key_err("empty_vault_secret", "vault secret '${label}' is empty", target.provider, vault_passphrase))
+    }
+    .Ok(trimmed.clone())
+}

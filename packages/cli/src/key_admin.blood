@@ -1,0 +1,76 @@
+namespace openvein.cli
+
+priv struct AdminOpts {
+    db: str = ""
+    id: str = ""
+    policy: openvein.router.KeyPolicy
+}
+
+priv fn admin_limit(s: str) -> Result<i64,str> {
+    let .Some(n) = parse_u64_strict(s) else { return .Err("expected unsigned integer") }
+    if n > 9223372036854775807u64 { return .Err("limit out of range") }
+    .Ok(n.to_i64())
+}
+
+priv fn admin_policy(mut p: openvein.router.KeyPolicy, name: str, v: str) -> Result<bool,str> {
+    match name {
+        "--label" => p.label = v.clone()
+        "--models" => p.allowed_models = v.clone()
+        "--budget-micros" => p.max_budget_micros = admin_limit(v)?
+        "--window" => p.budget_window = v.clone()
+        "--rpm" => p.rpm_limit = admin_limit(v)?
+        "--tpm" => p.tpm_limit = admin_limit(v)?
+        "--max-parallel" => p.max_parallel = admin_limit(v)?
+        _ => return .Err("unknown key flag")
+    }
+    .Ok(true)
+}
+
+priv fn admin_parse(args: [str]) -> Result<AdminOpts,str> {
+    let opts = AdminOpts { policy: openvein.router.KeyPolicy { label:"", allowed_models:"" } }
+    let i = 0u64
+    while i < args.len {
+        let v = next_flag_val(args,i,args[i])?
+        match args[i] {
+            "--db" => opts.db = v.clone()
+            "--id" => opts.id = v.clone()
+            _ => { let _ = admin_policy(mut opts.policy,args[i],v)? }
+        }
+        i += 2u64
+    }
+    if opts.db.trim().is_empty() || opts.db == ":memory:" { return .Err("file --db required") }
+    .Ok(move opts)
+}
+
+priv fn admin_run(mut l: openvein.router.UsageLedger, op: str, opts: AdminOpts) -> Result<str,str> needs { std.sys.Fs,std.sys.Random } {
+    match op {
+        "create" => openvein.router.UsageLedger.create_key(mut l,opts.policy)
+        "list" => {
+            let .Ok(keys) = try openvein.router.UsageLedger.list_keys(mut l) else { return .Err("cannot list keys") }
+            .Ok(std.json.encode(keys))
+        }
+        "revoke" => {
+            let .Ok(true) = try openvein.router.UsageLedger.revoke_key(mut l,opts.id) else { return .Err("no matching active key") }
+            .Ok("{\"revoked\":true}")
+        }
+        "usage" => {
+            let .Ok(models) = try openvein.router.UsageLedger.usage_by_model(mut l) else { return .Err("usage unavailable") }
+            let .Ok(users) = try openvein.router.UsageLedger.usage_by_user_tag(mut l) else { return .Err("usage unavailable") }
+            .Ok("{\"models\":${std.json.encode(models)},\"users\":${std.json.encode(users)}}")
+        }
+        _ => .Err("expected create, list or revoke")
+    }
+}
+
+priv fn key_admin(op: str,args: [str]) -> (i32,str) needs { std.sys.Fs,std.sys.Clock,std.sys.Random } {
+    let opts = match admin_parse(args) {
+        .Ok(v) => v
+        .Err(reason) => return cli_err(2i32,"invalid_args",reason)
+    }
+    let .Ok(l) = try openvein.router.UsageLedger.open(opts.db) else { return cli_err(1i32,"ledger","cannot open ledger") }
+    defer openvein.router.UsageLedger.close(move l)
+    match admin_run(mut l,op,opts) {
+        .Ok(value) => (0i32,value)
+        .Err(reason) => cli_err(1i32,"key_error",reason)
+    }
+}

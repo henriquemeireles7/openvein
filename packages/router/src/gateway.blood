@@ -1,0 +1,121 @@
+namespace openvein.router
+
+pub struct GatewayConfig {
+    pub bind_host: str = "127.0.0.1"
+    pub port: u16 = 14100u16
+    pub token: str = ""
+    pub keys_path: str = ""
+    pub experiments: openvein.core.OpenVeinConfig = openvein.core.OpenVeinConfig {}
+    pub experiment_db: str = ""
+    pub cache_path: str = ":memory:"
+    pub max_requests: u64 = 0u64
+    pub router: RouterConfig
+}
+
+priv fn gw_header(mut res: bloodkit.http.HttpResponse, name: str, value: str) {
+    res.extra_headers.push(wire_header(name, value))
+}
+
+priv fn gw_reply(mut res: bloodkit.http.HttpResponse, status: CacheStatus, provider: str, cost: u64, start: u64, id: str)
+    needs { std.sys.Clock }
+{
+    let elapsed = (std.sys.Clock.now() - start) / 1_000_000u64
+    gw_header(mut res, "X-Openvein-Cache", cache_status_name(status))
+    gw_header(mut res, "X-Openvein-Provider", provider)
+    gw_header(mut res, "X-Openvein-Cost-Micros", "${cost}")
+    gw_header(mut res, "X-Openvein-Latency-Ms", "${elapsed}")
+    gw_header(mut res, "X-Openvein-Request-Id", id)
+}
+
+priv fn gw_info(req: bloodkit.http.HttpRequest, model: str, stats: CacheStats) -> bloodkit.http.HttpResponse {
+    match req.path {
+        "/health" => bloodkit.http.json_response(200u16, "{\"ok\":true}")
+        "/metrics" => bloodkit.http.json_response(200u16, "{\"hits\":${stats.hits},\"misses\":${stats.misses},\"bypasses\":${stats.bypasses},\"errors\":${stats.errors}}")
+        "/v1/models" => bloodkit.http.json_response(200u16, "{\"object\":\"list\",\"data\":[{\"id\":${std.json.encode(model)},\"object\":\"model\"}]}")
+        _ => bloodkit.http.error_response(404u16, "unknown endpoint")
+    }
+}
+
+priv fn gw_handle(mut cache: ResponseCache, mut r: Router, req: bloodkit.http.HttpRequest, token: str, id: str) -> bloodkit.http.HttpResponse
+    needs { std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    if !token.is_empty() && !bloodkit.http.constant_time_eq(req.auth_header, "Bearer ${token}") {
+        return bloodkit.http.error_response(401u16, "unauthorized")
+    }
+    let target = r.config.targets[0u64]
+    if req.method == "GET" { return gw_info(req, target.model, cache.stats) }
+    if req.method != "POST" { return bloodkit.http.error_response(405u16, "POST required") }
+    if req.path == "/v1/embeddings" { return gw_embed(r.config, req, id) }
+    if req.path == "/v1/rerank" { return gw_rerank(r.config, req, id) }
+    if req.path != "/v1/chat/completions" && req.path != "/v1/messages" {
+        return bloodkit.http.error_response(404u16, "unknown endpoint")
+    }
+    let start = std.sys.Clock.now()
+    let q = match gw_request(req, target.model) {
+        .Ok(v) => v
+        .Err(reason) => return bloodkit.http.error_response(400u16, reason)
+    }
+    let record = UsageRecord { session_id:"", provider:"", model:"" }
+    gw_complete(mut cache,mut r,req,id,mut record,q,start)
+}
+
+// Keyed requests have already been authorized against q. Execute that
+// exact request without scanning or decoding the body a second time.
+priv fn gw_complete(mut cache: ResponseCache, mut r: Router, req: bloodkit.http.HttpRequest,
+    id: str, mut record: UsageRecord, q: openvein.core.CompletionRequest, start: u64) -> bloodkit.http.HttpResponse
+    needs { std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let ttl = bloodkit.http.get_header(req, "x-openvein-cache-ttl")
+    let scope = CacheScope { scope_id:record.key_id.clone() }
+    if !ttl.is_empty() {
+        let parsed: Option<u64> = try std.num.parse_u64(ttl)
+        let .Some(sec) = parsed else { return bloodkit.http.error_response(400u16, "invalid TTL") }
+        if sec > 604800u64 { return bloodkit.http.error_response(400u16, "TTL too long") }
+        if sec == 0u64 { scope.mode = .Bypass }
+        scope.ttl_ms = sec.to_i64() * 1000i64
+    }
+    let deltas: Vec<str> = []
+    let result = ResponseCache.complete_with_mock(mut cache, mut r, q, scope, |ch| {
+        if q.stream && !ch.delta_text.is_empty() && deltas.len() < 4096u64 { deltas.push(ch.delta_text.clone()) }
+        true
+    }, deterministic_mock_reply)
+    let .Ok(resp) = result.result else { return bloodkit.http.error_response(502u16, "provider request failed") }
+    record.cost_usd_micros = resp.usage.cost_usd_micros
+    record.input_tokens = resp.usage.input_tokens
+    record.output_tokens = resp.usage.output_tokens
+    record.cached_tokens = resp.usage.cached_tokens
+    record.latency_ms = resp.latency_ms
+    record.ttft_ms = resp.ttft_ms
+    let reply = gw_response(resp, id, req.path == "/v1/messages", q.stream, deltas.view_of())
+    gw_reply(mut reply, result.status, openvein.core.provider_name(resp.provider), resp.usage.cost_usd_micros, start, id)
+    reply
+}
+
+pub fn serve_gateway(cfg: GatewayConfig) -> Result<u64, str>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+{
+    if cfg.router.targets.len() != 1u64 { return .Err("one provider required") }
+    if !cfg.keys_path.is_empty() && (!cfg.token.is_empty() || cfg.cache_path == cfg.keys_path) { return .Err("use a separate keys DB and one auth mode") }
+    if cfg.keys_path.is_empty() && cfg.bind_host != "127.0.0.1" && cfg.token.trim().len() < 16u64 {
+        return .Err("non-loopback requires a bearer token of at least 16 bytes")
+    }
+    let server = bloodkit.http.ServerConfig {
+        bind_host: cfg.bind_host.clone(), port: cfg.port, api_token: cfg.token.clone(), max_body_bytes: 1048576u64,
+    }
+    let .Ok((listener, _)) = try bloodkit.http.bind_listener(cfg.bind_host, cfg.port) else { return .Err("cannot bind listener") }
+    defer std.sys.Net.close_quiet(move listener)
+    let .Ok(cache) = try ResponseCache.open(ResponseCacheConfig { path: cfg.cache_path.clone() }) else { return .Err("cannot open cache") }
+    defer ResponseCache.close(move cache)
+    let r = Router.new(cfg.router)
+    if !cfg.experiment_db.is_empty() { return exp_serve(listener,server,cfg,mut cache,mut r) }
+    if !cfg.keys_path.is_empty() { return gov_serve(listener,server,cfg,mut cache,mut r) }
+    let seq = 0u64
+    let boot = std.sys.Clock.now()
+    let n = provide { std.sys.Poll.Live } {
+        bloodkit.http.serve_loop(listener, server, cfg.max_requests, |req| {
+            seq += 1u64
+            gw_handle(mut cache, mut r, req, cfg.token, "ov-${boot}-${seq}")
+        })
+    }
+    .Ok(n)
+}

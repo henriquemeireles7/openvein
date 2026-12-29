@@ -1,0 +1,178 @@
+namespace openvein.pi
+
+// The host supplies a fixed executable and arguments. Only a discovered
+// tool name and JSON arguments may come from the model. No shell, no PATH.
+@derive(Eq, Show)
+pub struct McpServerConfig {
+    pub name: str
+    pub program: str
+    pub args: Vec<str> = []
+    pub policy: bloodkit.proc.ProcPolicy
+}
+
+priv fn mcp_safe_id(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 { return false }
+    let bytes: [u8] = name
+    for b in bytes {
+        let digit = b >= '0' && b <= '9'
+        let alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !digit && !alpha && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn check_mcp_server(cfg: McpServerConfig) -> Result<bool, str> {
+    if !mcp_safe_id(cfg.name) || !cfg.program.starts_with("/") { return .Err("invalid MCP server") }
+    if cfg.policy.timeout_ms == 0u64 || cfg.policy.timeout_ms > 60_000u64 { return .Err("bad MCP timeout") }
+    if cfg.policy.max_output_bytes == 0u64 || cfg.policy.max_output_bytes > 1_048_576u64 { return .Err("bad MCP output cap") }
+    if bloodkit.proc.validate_command(cfg.policy, cfg.program, cfg.args.view_of()).is_err() {
+        return .Err("MCP command denied")
+    }
+    .Ok(true)
+}
+
+priv fn mcp_text(v: std.json.Value, key: str) -> str {
+    let .Some(child) = v.get_view(key) else { return "" }
+    let .Some(value) = child.as_str() else { return "" }
+    value.clone()
+}
+
+priv fn mcp_result(raw: str, expected_id: u64) -> Result<std.json.Value, str> {
+    let .Ok(msg) = (try std.json.decode_value_bytes(raw, 32u64)) else { return .Err("bad MCP response") }
+    if mcp_text(msg, "jsonrpc") != "2.0" || msg.get_view("error") is .Some(_) { return .Err("MCP request failed") }
+    let .Some(id) = msg.get_view("id") else { return .Err("missing MCP id") }
+    if id.as_u64() != .Some(expected_id) { return .Err("unexpected MCP id") }
+    let .Some(result) = msg.get_view("result") else { return .Err("missing MCP result") }
+    if !result.is_object() { return .Err("invalid MCP result") }
+    .Ok(result.to_owned())
+}
+
+priv fn mcp_request(id: u64, method: str, params: str) -> str {
+    let ident = if id == 0u64 { "" } else { "\"id\":${id}," }
+    "{\"jsonrpc\":\"2.0\",${ident}\"method\":\"${method}\",\"params\":${params}}\n"
+}
+
+priv fn mcp_write(mut child: std.sys.IoChild, line: str) -> Result<bool, str> {
+    if line.len() > 4096u64 || bloodkit.mcp.parse_rpc_line(line).is_err() { return .Err("bad MCP request") }
+    if (try std.sys.IoChild.write_all(mut child, line)) is .Err(_) { return .Err("MCP write failed") }
+    .Ok(true)
+}
+
+priv fn mcp_exchange(mut child: std.sys.IoChild, line: str, id: u64, deadline: u64, cap: u64)
+    -> Result<std.json.Value, str> needs { std.sys.Clock }
+{
+    let _ = mcp_write(mut child, line)?
+    let bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .Err("MCP timeout") }
+        let .Ok(n) = (try std.sys.IoChild.read_stdout_within(mut child, mut bytes, deadline - now)) else {
+            return .Err("MCP timeout or read error")
+        }
+        if n == 0u64 { return .Err("MCP server disconnected") }
+        if bytes.len() > cap { return .Err("MCP response too large") }
+        if bytes.view_of()[bytes.len() - 1u64] == '\n' { break }
+    }
+    mcp_result(std.bytes.Bytes.into_str_lossy(move bytes), id)
+}
+
+priv fn mcp_handshake(mut child: std.sys.IoChild, deadline: u64, cap: u64) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    let version = bloodkit.mcp.MCP_PROTOCOL_VERSION
+    let params = "{\"protocolVersion\":\"${version}\",\"clientInfo\":{\"name\":\"openvein\",\"version\":\"${openvein.core.version()}\"},\"capabilities\":{}}"
+    let init = mcp_exchange(mut child, mcp_request(1u64, "initialize", params), 1u64, deadline, cap)?
+    if mcp_text(init, "protocolVersion") != version { return .Err("unsupported MCP protocol") }
+    let _ = mcp_write(mut child, mcp_request(0u64, "notifications/initialized", "{}"))?
+    mcp_exchange(mut child, mcp_request(2u64, "tools/list", "{}"), 2u64, deadline, cap)
+}
+
+priv fn mcp_discover_values(server: str, response: std.json.Value) -> Result<Vec<openvein.core.ToolDef>, str> {
+    let .Some(tools) = response.get_view("tools") else { return .Err("missing MCP tools") }
+    if !tools.is_array() || tools.len() > 64u64 { return .Err("invalid MCP tool count") }
+    let defs = Vec.with_capacity<openvein.core.ToolDef>(tools.len())
+    let i = 0u64
+    while i < tools.len() {
+        let .Some(tool) = tools.at_view(i) else { return .Err("invalid MCP tool") }
+        let name = mcp_text(tool, "name")
+        let full = "mcp.${server}.${name}"
+        if !mcp_safe_id(name) || full.len() > 64u64 { return .Err("invalid MCP tool name") }
+        for d in defs { if d.name == full { return .Err("duplicate MCP tool name") } }
+        let .Some(schema) = tool.get_view("inputSchema") else { return .Err("missing MCP schema") }
+        if !schema.is_object() { return .Err("invalid MCP schema") }
+        let schema_text = schema.encode()
+        let desc = mcp_text(tool, "description")
+        if detect_prompt_injection_markers(desc) is .Some(_) || detect_prompt_injection_markers(schema_text) is .Some(_) {
+            return .Err("unsafe MCP tool definition")
+        }
+        if openvein.router.redact_text(schema_text) != schema_text { return .Err("sensitive MCP schema") }
+        defs.push(openvein.core.ToolDef {
+            name: full.clone(),
+            description: openvein.router.redact_text(desc),
+            parameters_schema_json: move schema_text,
+        })
+        i += 1u64
+    }
+    .Ok(move defs)
+}
+
+priv fn mcp_call_body(result: std.json.Value, name: str, cap: u64) -> Result<str, str> {
+    let .Some(items) = result.get_view("content") else { return .Err("missing MCP content") }
+    if !items.is_array() { return .Err("invalid MCP content") }
+    let out = ""
+    let i = 0u64
+    while i < items.len() {
+        let .Some(item) = items.at_view(i) else { return .Err("invalid MCP item") }
+        if mcp_text(item, "type") != "text" { return .Err("MCP text output required") }
+        if i > 0u64 { out.push("\n") }
+        out.push(mcp_text(item, "text"))
+        i += 1u64
+    }
+    let ok = if result.get_view("isError") is .Some(e) { e.as_bool() == .Some(false) } else { true }
+    let (frame, _) = frame_tool_result(name, ok, out, cap)
+    .Ok(move frame)
+}
+
+priv fn mcp_session(cfg: McpServerConfig, tool: str, arguments_json: str)
+    -> Result<(Vec<openvein.core.ToolDef>, str), str> needs { std.sys.Process, std.sys.Env, std.sys.Clock }
+{
+    let _ = check_mcp_server(cfg)?
+    let cmd = std.sys.command(cfg.program)
+    cmd.args = cfg.args.clone()
+    cmd.cwd = cfg.policy.cwd.clone()
+    bloodkit.proc.scrub_child_env(mut cmd)
+    cmd.env = .Some([])
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: false }
+    let deadline = std.sys.Clock.now() + cfg.policy.timeout_ms * 1_000_000u64
+    let spawn = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move spawn else { return .Err("failed to start MCP server") }
+    defer std.sys.IoChild.abort(move child)
+    let cap = cfg.policy.max_output_bytes
+    let listing = mcp_handshake(mut child, deadline, cap)?
+    let defs = mcp_discover_values(cfg.name, listing)?
+    if tool.is_empty() { return .Ok((move defs, "")) }
+    for def in defs {
+        if def.name != tool { continue }
+        let prefix = "mcp.${cfg.name}."
+        let name = tool[prefix.len()..]
+        let params = "{\"name\":\"${name}\",\"arguments\":${arguments_json}}"
+        let res = mcp_exchange(mut child, mcp_request(3u64, "tools/call", params), 3u64, deadline, cap)?
+        return .Ok(([], mcp_call_body(res, tool, cap)?))
+    }
+    .Err("unknown MCP tool")
+}
+
+pub fn mcp_discover(cfg: McpServerConfig) -> Result<Vec<openvein.core.ToolDef>, str>
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock }
+{
+    let (defs, _) = mcp_session(cfg, "", "")?
+    .Ok(move defs)
+}
+
+pub fn mcp_invoke(cfg: McpServerConfig, tool: str, arguments_json: str) -> Result<str, str>
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock }
+{
+    if tool.is_empty() || arguments_json.len() > 3500u64 { return .Err("bad MCP tool or arguments") }
+    let .Ok(args) = (try std.json.decode_value_bytes(arguments_json, 24u64)) else { return .Err("invalid MCP arguments") }
+    if !args.is_object() { return .Err("MCP arguments must be an object") }
+    let (_, frame) = mcp_session(cfg, tool, args.encode())?
+    .Ok(move frame)
+}

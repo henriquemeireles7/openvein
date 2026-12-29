@@ -1,0 +1,13 @@
+Package {
+    name: "openvein.cli"
+    version: "0.1.0"
+    entry: "openvein.cli.main"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "openvein.core", caps: [] }
+        Dep { name: "openvein.router", caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler] }
+        Dep { name: "openvein.pi", caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler] }
+        Dep { name: "bloodkit.proc", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90", path: "packages/proc" }, caps: [.Fs, .Env, .Process, .Clock] }
+    ]
+}

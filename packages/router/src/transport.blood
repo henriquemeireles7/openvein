@@ -1,0 +1,676 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Fail-Closed Provider Transport: SSRF Guard, Loopback HTTP/1.1 & HTTPS Curl
+// ---------------------------------------------------------------------------
+
+const DEFAULT_TIMEOUT_MS: i64 = 15_000i64
+const DEFAULT_MAX_RESPONSE_BYTES: u64 = 4_194_304u64
+const BODY_FILE_MODE: u32 = 0x180u32
+
+@derive(Eq, Show)
+pub struct HttpPostResult {
+    pub retry_after_ms: u64 = 0u64
+    pub status: u16
+    pub body: str
+    pub elapsed_ms: u64
+}
+
+@inline
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000u64).to_i64()
+}
+
+@inline
+priv fn elapsed_since_ms(start_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now > start_ns { (now - start_ns) / 1_000_000u64 } else { 0u64 }
+}
+
+@inline
+priv fn find_byte_in(bs: [u8], start: u64, end: u64, needle: u8) -> u64 {
+    let i = start
+    while i < end {
+        if bs[i] == needle { return i }
+        i += 1u64
+    }
+    end
+}
+
+priv fn find_authority_end(bs: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end {
+        let b = bs[i]
+        if b == '/' || b == '?' { return i }
+        i += 1u64
+    }
+    end
+}
+
+priv fn parse_port_strict(bs: [u8], s: u64, e: u64) -> Result<u16, str> {
+    if s >= e || e - s > 5u64 { return .Err("invalid port number") }
+    let acc: u64 = 0u64
+    let i = s
+    while i < e {
+        let c = bs[i]
+        if c < '0' || c > '9' { return .Err("non-digit in port") }
+        acc = acc * 10u64 + (c - '0').to_u64()
+        i += 1u64
+    }
+    if acc == 0u64 || acc > 65_535u64 { return .Err("port out of valid range 1..=65535") }
+    .Ok(acc.to_u16())
+}
+
+priv fn split_host_and_port(bs: [u8], auth_s: u64, auth_e: u64) -> Result<(u64, u64), str> {
+    if auth_s >= auth_e { return .Err("empty URL authority") }
+    if bs[auth_s] == '[' { return .Err("IPv6 literals are blocked by SSRF policy") }
+    let colon = auth_e
+    let i = auth_s
+    while i < auth_e {
+        let b = bs[i]
+        if b == '[' || b == ']' { return .Err("IPv6 literals are blocked by SSRF policy") }
+        if b == ':' {
+            if colon < auth_e { return .Err("multiple colons in URL authority") }
+            colon = i
+        }
+        i += 1u64
+    }
+    if colon == auth_e { return .Ok((auth_s, auth_e)) }
+    if colon == auth_s || colon + 1u64 >= auth_e { return .Err("malformed host:port in URL") }
+    let _ = parse_port_strict(bs, colon + 1u64, auth_e)?
+    .Ok((auth_s, colon))
+}
+
+priv fn classify_label_ip_shape(bs: [u8], s: u64, e: u64) -> (bool, bool, bool) {
+    let all_digits = true
+    let all_hex = true
+    let i = s
+    while i < e {
+        let c = lower_ascii_byte(bs[i])
+        if c < '0' || c > '9' { all_digits = false }
+        let hx = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == 'x'
+        if !hx { all_hex = false }
+        i += 1u64
+    }
+    let leading_zero = e - s > 1u64 && bs[s] == '0'
+    (all_digits, all_hex, leading_zero)
+}
+
+priv fn is_obfuscated_ip_host(host: str) -> bool {
+    let bs: [u8] = host
+    let n = bs.len
+    if n == 0u64 { return true }
+    if n >= 2u64 && bs[0u64] == '0' && bs[1u64] == 'x' { return true }
+    let all_digits = true
+    let all_hex = true
+    let any_zero = false
+    let parts: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < n {
+        let dot = find_byte_in(bs, pos, n, '.')
+        if dot == pos { return true }
+        let (d, hx, lz) = classify_label_ip_shape(bs, pos, dot)
+        if !d { all_digits = false }
+        if !hx { all_hex = false }
+        if lz { any_zero = true }
+        parts += 1u64
+        pos = if dot < n { dot + 1u64 } else { n }
+        if dot < n && pos == n { return true }
+    }
+    if all_digits { return true }
+    parts >= 2u64 && parts <= 4u64 && all_hex && (parts != 4u64 || any_zero)
+}
+
+priv fn is_valid_dns_label(bs: [u8], s: u64, e: u64) -> bool {
+    let len = e - s
+    if len == 0u64 || len > 63u64 { return false }
+    if bs[s] == '-' || bs[e - 1u64] == '-' { return false }
+    let i = s
+    while i < e {
+        let b = bs[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn label_has_alpha(bs: [u8], s: u64, e: u64) -> bool {
+    let i = s
+    while i < e {
+        if bs[i] >= 'a' && bs[i] <= 'z' { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_valid_public_dns_hostname(host: str) -> bool {
+    let bs: [u8] = host
+    let n = bs.len
+    if n < 3u64 || n > 253u64 { return false }
+    let pos: u64 = 0u64
+    let labels: u64 = 0u64
+    let last_s: u64 = 0u64
+    let last_e: u64 = 0u64
+    while pos < n {
+        let dot = find_byte_in(bs, pos, n, '.')
+        if !is_valid_dns_label(bs, pos, dot) { return false }
+        labels += 1u64
+        last_s = pos
+        last_e = dot
+        if dot < n {
+            pos = dot + 1u64
+            if pos == n { return false }
+        } else {
+            pos = n
+        }
+    }
+    labels >= 2u64 && label_has_alpha(bs, last_s, last_e)
+}
+
+priv fn is_blocked_internal_host(host: str) -> bool {
+    host == "metadata"
+        || host == "instance-data"
+        || host == "ip6-localhost"
+        || host == "ip6-loopback"
+        || host == "metadata.azure.com"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".localdomain")
+        || host.ends_with(".home.arpa")
+        || host.ends_with(".lan")
+        || host.ends_with(".corp")
+}
+
+priv fn validate_provider_host(host: str, is_https: bool, allow_local_http: bool) -> Result<bool, str> {
+    if host.is_empty() { return .Err("empty URL host") }
+    if bloodkit.http.parse_ipv4_strict(host) is .Some(ip) {
+        if bloodkit.http.is_ipv4_loopback(ip) {
+            if allow_local_http && host == "127.0.0.1" { return .Ok(true) }
+            return .Err("loopback IPv4 blocked by SSRF policy")
+        }
+        if bloodkit.http.is_ipv4_private_or_reserved(ip) {
+            return .Err("private, link-local, or reserved IPv4 blocked by SSRF policy")
+        }
+        if !is_https { return .Err("remote plaintext http:// is forbidden") }
+        return .Ok(true)
+    }
+    if is_obfuscated_ip_host(host) {
+        return .Err("obfuscated IP literal blocked by SSRF policy")
+    }
+    if host == "localhost" {
+        if allow_local_http { return .Ok(true) }
+        return .Err("localhost blocked by SSRF policy")
+    }
+    if is_blocked_internal_host(host) {
+        return .Err("internal or metadata hostname blocked by SSRF policy")
+    }
+    if !is_https {
+        return .Err("plaintext http:// is only permitted for 127.0.0.1 or localhost when allow_local_http is true")
+    }
+    if !is_valid_public_dns_hostname(host) {
+        return .Err("invalid or single-label remote HTTPS hostname")
+    }
+    .Ok(true)
+}
+
+priv fn check_url_raw_bytes(bs: [u8]) -> Result<bool, str> {
+    if bs.len < 8u64 { return .Err("URL is empty or too short") }
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b <= 32u8 || b >= 127u8 { return .Err("URL contains whitespace or control bytes") }
+        if b == '#' || b == '@' || b == '\\' { return .Err("URL contains forbidden fragment, userinfo, or backslash") }
+        i += 1u64
+    }
+    .Ok(true)
+}
+
+priv fn lower_bytes_to_str(bs: [u8], s: u64, e: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(e - s)
+    let i = s
+    while i < e {
+        out.push_byte(lower_ascii_byte(bs[i]))
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Strict fail-closed SSRF guard for LLM provider URLs.
+pub fn validate_provider_url(url: str, allow_local_http: bool) -> Result<str, str> {
+    let bs: [u8] = url
+    let _ = check_url_raw_bytes(bs)?
+    let (is_https, auth_s) = if url.starts_with("https://") {
+        (true, 8u64)
+    } else if url.starts_with("http://") {
+        (false, 7u64)
+    } else {
+        return .Err("only https:// (or local http:// when enabled) URLs are allowed")
+    }
+    let auth_e = find_authority_end(bs, auth_s, bs.len)
+    let (hs, he) = split_host_and_port(bs, auth_s, auth_e)?
+    let host_lower = lower_bytes_to_str(bs, hs, he)
+    let _ = validate_provider_host(host_lower, is_https, allow_local_http)?
+    .Ok(url.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Pure Blood Loopback HTTP/1.1 POST Client (Ollama / llama.cpp)
+// ---------------------------------------------------------------------------
+
+priv fn is_managed_request_header(name_lower: str) -> bool {
+    name_lower == "host" || name_lower == "content-length" || name_lower == "connection"
+}
+
+priv fn build_local_post_wire(
+    parsed: bloodkit.http.ParsedClientUrl,
+    headers: [bloodkit.http.HttpHeader],
+    body: str,
+) -> Result<str, str> {
+    build_post_wire_mode(parsed, headers, body, false)
+}
+
+priv fn build_post_wire_mode(
+    parsed: bloodkit.http.ParsedClientUrl,
+    headers: [bloodkit.http.HttpHeader],
+    body: str,
+    persistent: bool,
+) -> Result<str, str> {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256u64)
+    out.push_str("POST ")
+    out.push_str(parsed.path)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(parsed.host_header)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str(if persistent { "\r\nConnection: keep-alive\r\n" } else { "\r\nConnection: close\r\n" })
+    let has_ct = false
+    for h in headers {
+        if !bloodkit.http.is_valid_header_name(h.name) || !bloodkit.http.is_valid_header_value(h.value) {
+            return .Err("invalid HTTP header name or value")
+        }
+        let low = std.text.ascii_lower_str(h.name)
+        if low == "transfer-encoding" { return .Err("Transfer-Encoding request header is forbidden") }
+        if is_managed_request_header(low) { continue }
+        if low == "content-type" { has_ct = true }
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    if !has_ct { out.push_str("Content-Type: application/json\r\n") }
+    out.push_str("\r\n")
+    out.push_str(body)
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn poll_readable_ns(fd: std.os.Fd, timeout_ns: u64) -> bool needs { std.sys.Poll } {
+    let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return false }
+    defer { try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError { .. } => () } }
+    let evs = Vec.with_capacity<std.sys.PollEvent>(1u64)
+    try {
+        std.sys.Poll.register(mut p, fd.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        let _n = std.sys.Poll.wait(mut p, mut evs, .Some(timeout_ns))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Parks until `fd` is readable or `deadline_ms` passes, so a slow local model costs no
+/// wakeups and its reply is read the moment it lands. If the OS poller is unusable, sleeps
+/// 1ms so the caller's loop still makes progress toward its deadline.
+priv fn wait_readable_until(fd: std.os.Fd, deadline_ms: i64) needs { std.sys.Net, std.sys.Clock } {
+    let left_ms = deadline_ms - now_ms()
+    if left_ms <= 0i64 { return }
+    let ok = provide { std.sys.Poll.Live } { poll_readable_ns(fd, left_ms.to_u64() * 1_000_000u64) }
+    if !ok { std.time.sleep(std.time.millis(1i64)) }
+}
+
+priv fn recv_chunk_with_deadline(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    want: u64,
+    deadline_ms: i64,
+) -> i64 needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut buf, want)?) } catch { e => .Err(e) }
+        match got {
+            .Ok(n) => return n.to_i64()
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    if now_ms() >= deadline_ms { return -1i64 }
+                    wait_readable_until(fd, deadline_ms)
+                    continue
+                }
+                return 0i64
+            }
+        }
+    }
+}
+
+priv fn parse_hex_chunk_size(bs: [u8], start: u64, end: u64) -> Result<u64, str> {
+    let semi = find_byte_in(bs, start, end, ';')
+    let s = start
+    let e = semi
+    while s < e && (bs[s] == ' ' || bs[s] == '\t') { s += 1u64 }
+    while e > s && (bs[e - 1u64] == ' ' || bs[e - 1u64] == '\t' || bs[e - 1u64] == '\r') { e -= 1u64 }
+    if s >= e || e - s > 16u64 { return .Err("invalid chunked size header") }
+    let acc: u64 = 0u64
+    let i = s
+    while i < e {
+        let .Some(nib) = std.enc.hex_nibble(bs[i]) else { return .Err("non-hex digit in chunk size") }
+        acc = (acc << 4u64) | nib.to_u64()
+        i += 1u64
+    }
+    .Ok(acc)
+}
+
+priv fn connect_and_send_local_post(
+    url: str,
+    headers: [bloodkit.http.HttpHeader],
+    body: str,
+    timeout_ms: i64,
+) -> Result<(std.os.Fd, i64), str> needs { std.sys.Net } {
+    let parsed = bloodkit.http.validate_client_url(url, true)?
+    if parsed.scheme != "http" || !bloodkit.http.is_ipv4_loopback(parsed.ip_v4) {
+        return .Err("local HTTP transport only permits loopback http:// URLs")
+    }
+    let wire = build_local_post_wire(parsed, headers, body)?
+    connect_and_send_local_wire(parsed, wire, timeout_ms)
+}
+
+priv fn connect_and_send_local_wire(
+    parsed: bloodkit.http.ParsedClientUrl, wire: str, timeout_ms: i64,
+) -> Result<(std.os.Fd, i64), str> needs { std.sys.Net } {
+    let eff_timeout = if timeout_ms <= 0i64 { DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let addr = std.sys.SocketAddr.V4 { ip: parsed.ip_v4, port: parsed.port }
+    let ts = std.os.Timespec { sec: eff_timeout / 1000i64, nsec: (eff_timeout % 1000i64) * 1_000_000i64 }
+    let fd = match move try std.sys.Net.connect(addr, .Some(ts)) {
+        .Ok(c) => move c
+        .Err(_) => return .Err("loopback TCP connect failed: nothing accepted ${parsed.host}:${parsed.port}")
+    }
+    let wire_bs: [u8] = wire
+    let sent_ok = try { std.sys.Net.send(fd, wire_bs)?; true } catch { std.sys.IoError { .. } => false }
+    if !sent_ok {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("loopback TCP send failed")
+    }
+    let _nb = try std.sys.Net.set_nonblocking(fd, true)
+    .Ok((move fd, eff_timeout))
+}
+
+/// Pure Blood TCP HTTP/1.1 POST client for local loopback providers (Ollama / llama.cpp).
+pub fn http_post_local(
+    url: str,
+    headers: [bloodkit.http.HttpHeader],
+    body: str,
+    timeout_ms: i64,
+    max_response_bytes: u64,
+) -> Result<HttpPostResult, str> needs { std.sys.Net, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let cap = if max_response_bytes == 0u64 { DEFAULT_MAX_RESPONSE_BYTES } else { max_response_bytes }
+    let (fd, eff_timeout) = connect_and_send_local_post(url, headers, body, timeout_ms)?
+    read_local_response(move fd, eff_timeout, cap, t0)
+}
+
+priv fn read_local_response(
+    move fd: std.os.Fd, eff_timeout: i64, cap: u64, t0: u64,
+) -> Result<HttpPostResult, str> needs { std.sys.Net, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let deadline = now_ms() + eff_timeout
+    loop {
+        if buf.len() >= cap { return .Err("local HTTP response exceeded max_response_bytes") }
+        let want = std.num.min(32_768u64, cap - buf.len())
+        let n = recv_chunk_with_deadline(fd, mut buf, want, deadline)
+        if n < 0i64 { return .Err("local HTTP read timed out") }
+        if n == 0i64 { break }
+    }
+    let resp = bloodkit.http.parse_client_response_bytes(buf.view_of(), cap)?
+    .Ok(HttpPostResult {
+        status: resp.status,
+        retry_after_ms: bloodkit.resilience.parse_retry_after_ms(bloodkit.http.response_header(resp, "retry-after").trim(), router_wall_ms(), MAX_RETRY_AFTER_MS),
+        body: resp.body,
+        elapsed_ms: elapsed_since_ms(t0),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Argv-Leak Curl Config & HTTPS Transport
+// ---------------------------------------------------------------------------
+
+priv fn has_curl_config_forbidden_byte(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 || b == '"' || b == '\\' { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Formats `curl --config -` stdin lines (`url = "..."`, `header = "Name: Value"`)
+/// after rejecting control bytes, CRLF, NUL, quotes, and backslashes so secrets never enter argv.
+pub fn build_curl_config_stdin(headers: [bloodkit.http.HttpHeader], url: str) -> Result<str, str> {
+    if url.is_empty() || has_curl_config_forbidden_byte(url) {
+        return .Err("invalid character in curl config URL")
+    }
+    let out = std.bytes.Bytes.with_capacity(url.len() + 256u64)
+    out.push_str("url = \"")
+    out.push_str(url)
+    out.push_str("\"\n")
+    for h in headers {
+        if !bloodkit.http.is_valid_header_name(h.name) || !bloodkit.http.is_valid_header_value(h.value) {
+            return .Err("invalid HTTP header name or value for curl config")
+        }
+        if has_curl_config_forbidden_byte(h.name) || has_curl_config_forbidden_byte(h.value) {
+            return .Err("forbidden quote, backslash, or control character in curl header")
+        }
+        out.push_str("header = \"")
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\"\n")
+    }
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn redact_with_headers(text: str, headers: [bloodkit.http.HttpHeader]) -> str {
+    let cur = text.clone()
+    for h in headers {
+        let low = std.text.ascii_lower_str(h.name)
+        let sensitive = low == "authorization" || low == "x-api-key" || low == "x-goog-api-key" || low == "api-key"
+        if sensitive && h.value.len() >= 6u64 {
+            cur = redact_with_key(cur, h.value)
+        }
+    }
+    redact_text(cur)
+}
+
+priv fn resolve_curl_bin() -> str needs { std.sys.Fs } {
+    let candidates: [str; 3] = ["/usr/bin/curl", "/bin/curl", "/usr/local/bin/curl"]
+    for c in candidates {
+        let ex = try { std.sys.Fs.exists(c)? } catch { std.sys.IoError { .. } => false }
+        if ex { return c.clone() }
+    }
+    "curl"
+}
+
+priv fn write_temp_body_0600(body: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let pid = std.sys.Process.pid()
+    let stamp = std.sys.Clock.now()
+    let path = std.path.join(base, "openvein-req-${pid}-${stamp}.body")
+    let fd_res = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, BODY_FILE_MODE)
+    let .Ok(fd) = move fd_res else { return .Err("failed creating temporary request body file") }
+    let bs: [u8] = body
+    let wr = try std.sys.Fs.write_all(fd, bs)
+    let cl = try std.sys.Fs.close(move fd)
+    if wr is .Err(_) || cl is .Err(_) {
+        let _ = try std.sys.Fs.remove(path)
+        return .Err("failed writing temporary request body file")
+    }
+    .Ok(path)
+}
+
+priv fn parse_curl_writeout(stdout: str) -> Result<(u16, str), str> {
+    let bs: [u8] = stdout
+    let n = bs.len
+    if n < 3u64 { return .Err("empty curl status output") }
+    let split = n
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == '\n' { split = i; break }
+    }
+    let code_str = if split < n { stdout[(split + 1u64)..n].trim() } else { stdout.trim() }
+    let body = if split < n { stdout[0u64..split].clone() } else { "" }
+    let parsed = try { std.num.parse_u64(code_str)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    if parsed == 0u64 || parsed > 599u64 { return .Err("invalid HTTP status code from curl") }
+    .Ok((parsed.to_u16(), body))
+}
+
+priv fn exit_code_is_zero(st: std.sys.Exit) -> bool {
+    match st {
+        .Code(c) => c == 0u8
+        .Signal(_) | .Unknown => false
+    }
+}
+
+priv fn run_curl_with_stdin(
+    cmd: std.sys.Command,
+    stdin_cfg: str,
+) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let child_res = try std.sys.spawn_stdin(cmd)
+    let .Ok(child) = move child_res else {
+        return .Err("failed spawning curl process")
+    }
+    let cfg_bs: [u8] = stdin_cfg
+    let wr = try std.sys.PipeChild.write_all(mut child, cfg_bs)
+    if wr is .Err(_) {
+        std.sys.PipeChild.abort(move child)
+        return .Err("failed writing curl --config stdin")
+    }
+    match try std.sys.PipeChild.close(move child) {
+        .Ok(out) => .Ok(out)
+        .Err(std.sys.IoError { kind, .. }) => .Err("curl transport failed: ${kind}")
+    }
+}
+
+priv fn finish_curl_command(
+    mut cmd: std.sys.Command,
+    body_path: str,
+    eff_ms: i64,
+) needs { std.sys.Env } {
+    if body_path.is_empty() {
+        cmd.args.push("--data-raw")
+        cmd.args.push("")
+    } else {
+        cmd.args.push("--data-binary")
+        cmd.args.push("@${body_path}")
+    }
+    std.sys.timeout(mut cmd, (eff_ms.to_u64() + 5_000u64) * 1_000_000u64)
+    bloodkit.proc.scrub_child_env(mut cmd)
+}
+
+priv fn build_curl_command(
+    curl_bin: str,
+    eff_ms: i64,
+    cap: u64,
+    body_path: str,
+) -> std.sys.Command needs { std.sys.Env } {
+    let max_time_s = (eff_ms + 999i64) / 1000i64
+    let connect_s = std.num.min(max_time_s, 10i64)
+    let cmd = std.sys.command(curl_bin)
+    cmd.args = [
+        "-sS",
+        "-X", "POST",
+        "--proto", "=https",
+        "--proto-redir", "=https",
+        "--tlsv1.2",
+        "--max-redirs", "0",
+        "--max-filesize", "${cap}",
+        "--max-time", "${max_time_s}",
+        "--connect-timeout", "${connect_s}",
+        "--config", "-",
+        "-w", "\n%{http_code}\n%header{retry-after}",
+    ]
+    finish_curl_command(mut cmd, body_path, eff_ms)
+    cmd
+}
+
+priv fn resolve_curl_limits(timeout_ms: i64, max_response_bytes: u64) -> (i64, u64) {
+    let eff_ms = if timeout_ms <= 0i64 { DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let cap = if max_response_bytes == 0u64 { DEFAULT_MAX_RESPONSE_BYTES } else { max_response_bytes }
+    (eff_ms, cap)
+}
+
+priv fn maybe_write_temp_body(body: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if body.is_empty() { return .Ok("") }
+    write_temp_body_0600(body)
+}
+
+priv fn cleanup_temp_body(path: str) needs { std.sys.Fs } {
+    if !path.is_empty() { let _ = try std.sys.Fs.remove(path) }
+}
+
+priv fn http_post_https_curl(
+    url: str,
+    headers: [bloodkit.http.HttpHeader],
+    body: str,
+    timeout_ms: i64,
+    max_response_bytes: u64,
+) -> Result<HttpPostResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let cfg_stdin = build_curl_config_stdin(headers, url)?
+    let (eff_ms, cap) = resolve_curl_limits(timeout_ms, max_response_bytes)
+    let body_path = maybe_write_temp_body(body)?
+    defer cleanup_temp_body(body_path)
+    let cmd = build_curl_command(resolve_curl_bin(), eff_ms, cap, body_path)
+    let out = match run_curl_with_stdin(cmd, cfg_stdin) {
+        .Ok(o) => o
+        .Err(e) => return .Err(redact_with_headers(e, headers))
+    }
+    if out.timed_out { return .Err("provider HTTPS request timed out") }
+    if !exit_code_is_zero(out.status) {
+        let raw_err = out.stderr.trim()
+        let msg = if raw_err.is_empty() { "curl HTTPS request failed" } else { raw_err }
+        return .Err(redact_with_headers(msg, headers))
+    }
+    if out.stdout.len() > cap + 64u64 {
+        return .Err("provider HTTPS response exceeded max_response_bytes")
+    }
+    let .Some(end) = std.bytes.rfind_byte(out.stdout, '\n') else { return .Err("missing curl status") }
+    let retry = bloodkit.resilience.parse_retry_after_ms(out.stdout[(end + 1u64)..].trim(), router_wall_ms(), MAX_RETRY_AFTER_MS)
+    let (status, resp_body) = parse_curl_writeout(out.stdout[..end])?
+    if resp_body.len() > cap { return .Err("provider HTTPS response exceeded max_response_bytes") }
+    .Ok(HttpPostResult {
+        status: status,
+        body: resp_body,
+        retry_after_ms: retry,
+        elapsed_ms: elapsed_since_ms(t0),
+    })
+}
+
+/// Validates `url` via `validate_provider_url`, then dispatches loopback `http://`
+/// to pure Blood TCP (`http_post_local`) and remote `https://` to native `bloodkit.http`
+/// (with `OPENVEIN_HTTPS_TRANSPORT=curl` one-release fallback).
+pub fn http_post_provider(
+    url: str,
+    headers: [bloodkit.http.HttpHeader],
+    body: str,
+    allow_local_http: bool,
+    timeout_ms: i64,
+    max_response_bytes: u64,
+) -> Result<HttpPostResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let safe_url = validate_provider_url(url, allow_local_http)?
+    if safe_url.starts_with("http://") {
+        return http_post_local(safe_url, headers, body, timeout_ms, max_response_bytes)
+    }
+    // TEMP(openvein): remove curl fallback one release after native bloodkit.http ships.
+    if use_curl_https_fallback() {
+        return http_post_https_curl(safe_url, headers, body, timeout_ms, max_response_bytes)
+    }
+    http_post_native(safe_url, headers, body, false, timeout_ms, max_response_bytes)
+}

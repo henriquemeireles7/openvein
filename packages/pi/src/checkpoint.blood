@@ -1,0 +1,140 @@
+namespace openvein.pi
+
+// Store runs in a private host directory outside the model's workspace.
+// The snapshot and ordered event for a transition commit in one transaction.
+// A competing writer cannot commit the same event number or reserve a tool twice.
+pub struct CheckpointStore {
+    priv db: bsqlite.Database
+    pub stats: bloodkit.sqlite.BusyStats
+}
+
+priv fn checkpoint_migrations() -> Vec<bloodkit.sqlite.Migration> {
+    [
+        bloodkit.sqlite.Migration {
+            version: 1i64,
+            sql: "CREATE TABLE IF NOT EXISTS agent_runs (run_id TEXT PRIMARY KEY, snapshot TEXT NOT NULL); CREATE TABLE IF NOT EXISTS agent_events (run_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, step INTEGER NOT NULL, ts_ms INTEGER NOT NULL, PRIMARY KEY (run_id, seq)); CREATE TABLE IF NOT EXISTS tool_idempotency (key TEXT PRIMARY KEY, run_id TEXT NOT NULL, completed INTEGER NOT NULL)",
+        },
+    ]
+}
+
+pub fn CheckpointStore.open(path: str) -> Result<CheckpointStore, str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    if path.trim().is_empty() { return .Err("empty checkpoint path") }
+    let stat = try std.sys.Fs.lstat(path)
+    if stat is .Ok(info) && !(info.kind is .File) { return .Err("checkpoint must be a regular file") }
+    let opened = try bloodkit.sqlite.open_wal_db(path)
+    let .Ok(db) = move opened else { return .Err("checkpoint database unavailable") }
+    let migs = checkpoint_migrations()
+    let init = try bloodkit.sqlite.apply_migrations(mut db, migs.view_of())
+    if init is .Err(_) {
+        bsqlite.Database.close(move db)
+        return .Err("checkpoint schema initialization failed")
+    }
+    .Ok(CheckpointStore { db: move db, stats: bloodkit.sqlite.BusyStats {} })
+}
+
+pub fn CheckpointStore.close(move store: CheckpointStore) needs { std.sys.Fs } {
+    let owned = move store
+    bsqlite.Database.close(move owned.db)
+}
+
+// A completed batch clears both the list and cursor before committing.
+// A nonempty batch must therefore always point at a remaining call.
+priv fn checkpoint_valid(state: DurableState, run_id: str) -> bool {
+    if state.config.session_id != run_id || !agent_is_safe_call_id(run_id) || run_id != run_id.trim() { return false }
+    if !state.config.workspace_root.starts_with("/") || state.config.tool_access == .FullWithExec { return false }
+    if state.calls.is_empty() { return state.next_call == 0u64 }
+    state.next_call < state.calls.len()
+}
+
+pub fn load_run_state(mut db: CheckpointStore, run_id: str) -> Result<DurableState, str> needs { std.sys.Fs } {
+    let args: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(run_id)]
+    let rows = try db.db.query_params("SELECT snapshot FROM agent_runs WHERE run_id = ?1", args.view_of())
+    let .Ok(rs) = rows else { return .Err("checkpoint read failed") }
+    if rs.rows.is_empty() { return .Err("unknown run") }
+    let raw = bloodkit.sqlite.row_str(rs.rows[0u64], 0u64)
+    if raw.len() > SESSION_MAX_BYTES { return .Err("checkpoint too large") }
+    let decoded = try std.json.decode<DurableState>(raw)
+    let .Ok(state) = decoded else { return .Err("checkpoint decode failed") }
+    if !checkpoint_valid(state, run_id) { return .Err("invalid checkpoint data") }
+    .Ok(state)
+}
+
+pub fn export_run_json(mut db: CheckpointStore, run_id: str) -> Result<str, str> needs { std.sys.Fs } {
+    let state = load_run_state(mut db, run_id)?
+    let args: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(run_id), bloodkit.sqlite.sql_int(state.seq)]
+    let rows = try db.db.query_params("SELECT seq,kind,step,ts_ms FROM agent_events WHERE run_id = ?1 AND seq<=?2 ORDER BY seq", args.view_of())
+    let .Ok(rs) = rows else { return .Err("checkpoint events unavailable") }
+    let out = std.json.Writer.with_capacity(4096u64)
+    out.begin_object()
+    let wrote = try out.field_raw("state", std.json.encode(state))
+    if wrote is .Err(_) { return .Err("invalid checkpoint data") }
+    out.key("events")
+    out.begin_array()
+    for row in rs.rows {
+        out.begin_object()
+        out.field_i64("seq", bloodkit.sqlite.row_i64(row, 0u64))
+        out.field_str("kind", bloodkit.sqlite.row_str(row, 1u64))
+        out.field_i64("step", bloodkit.sqlite.row_i64(row, 2u64))
+        out.field_i64("timestamp_ms", bloodkit.sqlite.row_i64(row, 3u64))
+        out.end_object()
+    }
+    out.end_array()
+    out.end_object()
+    .Ok(out.finish())
+}
+
+priv fn checkpoint_entry(id: str, seq: i64, kind: str, step: u32) -> bloodkit.sqlite.SqlStmt needs { std.sys.Clock } {
+    bloodkit.sqlite.SqlStmt {
+        sql: "INSERT INTO agent_events(run_id,seq,kind,step,ts_ms) VALUES(?1,?2,?3,?4,?5)",
+        params: [
+            bloodkit.sqlite.sql_text(id), bloodkit.sqlite.sql_int(seq), bloodkit.sqlite.sql_text(kind),
+            bloodkit.sqlite.sql_int(step.to_i64()),
+            bloodkit.sqlite.sql_int(std.sys.Clock.wall().ns / 1_000_000i64),
+        ],
+    }
+}
+
+priv fn checkpoint_event(
+    mut db: CheckpointStore,
+    mut state: DurableState,
+    kind: str,
+    key: str,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    state.seq += 1i64
+    let seq = state.seq
+    let finish = state.finished is .Some(_) && kind != "RunFinished"
+    if finish { state.seq += 1i64 }
+    let snapshot = std.json.encode(state)
+    if snapshot.len() > SESSION_MAX_BYTES { return .Err("checkpoint too large") }
+    let snapshot_sql = if kind == "RunStarted" {
+        "INSERT INTO agent_runs(run_id,snapshot) VALUES(?1,?2)"
+    } else {
+        "UPDATE agent_runs SET snapshot=?2 WHERE run_id=?1"
+    }
+    let stmts: Vec<bloodkit.sqlite.SqlStmt> = [
+        checkpoint_entry(state.config.session_id, seq, kind, state.steps),
+        bloodkit.sqlite.SqlStmt {
+            sql: snapshot_sql,
+            params: [bloodkit.sqlite.sql_text(state.config.session_id), bloodkit.sqlite.sql_text(snapshot)],
+        },
+    ]
+    if finish { stmts.push(checkpoint_entry(state.config.session_id, state.seq, "RunFinished", state.steps)) }
+    if !key.is_empty() {
+        stmts.push(bloodkit.sqlite.SqlStmt {
+            sql: "UPDATE tool_idempotency SET completed=1 WHERE key=?1",
+            params: [bloodkit.sqlite.sql_text(key)],
+        })
+    }
+    let write = try bloodkit.sqlite.run_in_tx(mut db.db, stmts.view_of(), mut db.stats)
+    if write is .Err(_) { return .Err("checkpoint conflict or write failed") }
+    .Ok(())
+}
+
+priv fn reserve_effect(mut db: CheckpointStore, run_id: str, key: str) -> Result<(), str> needs { std.sys.Fs } {
+    let args: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(key), bloodkit.sqlite.sql_text(run_id)]
+    let outcome = try db.db.exec_params("INSERT INTO tool_idempotency(key,run_id,completed) VALUES(?1,?2,0)", args.view_of())
+    if outcome is .Err(_) { return .Err("tool may already have run, inspect its idempotency key before retrying") }
+    .Ok(())
+}

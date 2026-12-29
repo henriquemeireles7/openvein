@@ -1,0 +1,139 @@
+namespace openvein.pi
+
+// ---------------------------------------------------------------------------
+// Isolated Subagents: Fresh Context, Narrowed Tools, Parent-Bounded Budget
+// ---------------------------------------------------------------------------
+//
+// A subagent starts from a fresh message list (only its task), inherits the
+// parent's workspace jail, exec policy, permission rules and project notes,
+// can only narrow tool access (read-only by default), may use a cheaper model,
+// and can never spend more than what is left of the parent's token and cost
+// budgets. Its usage is added to the parent's running totals.
+
+pub const SUBAGENT_DEFAULT_MAX_STEPS: u32 = 8u32
+pub const SUBAGENT_MAX_TASK_BYTES: u64 = 8192u64
+
+@derive(Eq, Show)
+pub struct SubagentSpec {
+    /// Model for the subagent ("" = parent model). Usually a cheaper model.
+    pub model: str = ""
+    pub tool_access: ToolAccessMode = .ReadOnly
+    pub max_steps: u32 = SUBAGENT_DEFAULT_MAX_STEPS
+    /// 0 = whatever remains of the parent's budget.
+    pub max_total_tokens: u64 = 0u64
+    pub max_cost_usd_micros: u64 = 0u64
+    pub system_prompt: str = ""
+}
+
+priv fn sub_access_rank(m: ToolAccessMode) -> u32 {
+    match m {
+        .Disabled => 0u32
+        .ReadOnly => 1u32
+        .ReadWrite => 2u32
+        .FullWithExec => 3u32
+    }
+}
+
+/// Returns the narrower of two access modes (a subagent can never widen access).
+pub fn narrower_tool_access(a: ToolAccessMode, b: ToolAccessMode) -> ToolAccessMode {
+    if sub_access_rank(a) <= sub_access_rank(b) { a } else { b }
+}
+
+@inline
+priv fn sub_remaining(limit: u64, used: u64) -> u64 {
+    if used >= limit { 0u64 } else { limit - used }
+}
+
+/// Remaining parent budget for one dimension; `limit == 0` means unlimited (`std.u64.MAX`).
+priv fn sub_budget_left(limit: u64, used: u64) -> u64 {
+    if limit == 0u64 { std.u64.MAX } else { sub_remaining(limit, used) }
+}
+
+priv fn sub_pick_budget(spec_limit: u64, left: u64) -> u64 {
+    if spec_limit == 0u64 || spec_limit > left { left } else { spec_limit }
+}
+
+priv fn sub_used_tokens(u: openvein.core.Usage) -> u64 {
+    agent_sat_add_u64(u.input_tokens, u.output_tokens)
+}
+
+/// Derives the child config: same jail/policies, narrowed tools, bounded budget.
+pub fn derive_subagent_config(
+    parent_cfg: PiAgentConfig,
+    spec: SubagentSpec,
+    parent_usage: openvein.core.Usage,
+) -> PiAgentConfig {
+    let tok_left = sub_budget_left(parent_cfg.max_total_tokens, sub_used_tokens(parent_usage))
+    let cost_left = sub_budget_left(parent_cfg.max_cost_usd_micros, parent_usage.cost_usd_micros)
+    let child = parent_cfg.clone()
+    child.history.clear()
+    child.checkpoint_db_path = ""
+    child.steering = SteeringInbox {}
+    child.model = if spec.model.trim().is_empty() { parent_cfg.model.clone() } else { spec.model.clone() }
+    child.system_prompt = spec.system_prompt.clone()
+    child.session_id = if parent_cfg.session_id.is_empty() { "" } else { "${parent_cfg.session_id}:sub" }
+    child.tool_access = narrower_tool_access(parent_cfg.tool_access, spec.tool_access)
+    child.max_steps = if spec.max_steps == 0u32 { SUBAGENT_DEFAULT_MAX_STEPS } else { spec.max_steps }
+    child.max_total_tokens = sub_pick_budget(spec.max_total_tokens, tok_left)
+    child.max_cost_usd_micros = sub_pick_budget(spec.max_cost_usd_micros, cost_left)
+    child
+}
+
+priv fn sub_exhausted(child: PiAgentConfig) -> Option<AgentStopReason> {
+    if child.max_cost_usd_micros == 0u64 { return .Some(.CostBudgetExceeded) }
+    if child.max_total_tokens == 0u64 { return .Some(.TokenBudgetExceeded) }
+    .None
+}
+
+priv fn sub_run(
+    mut router: openvein.router.Router,
+    parent_cfg: PiAgentConfig,
+    spec: SubagentSpec,
+    task: str,
+    mut parent_usage: openvein.core.Usage,
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+    use_mock: bool,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> PiAgentResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    if task.trim().is_empty() || task.len() > SUBAGENT_MAX_TASK_BYTES {
+        return PiAgentResult { stop_reason: .InvalidToolLoop, final_text: "subagent task must be 1..=${SUBAGENT_MAX_TASK_BYTES} bytes" }
+    }
+    let child = derive_subagent_config(parent_cfg, spec, parent_usage)
+    if sub_exhausted(child) is .Some(reason) {
+        return PiAgentResult { stop_reason: reason, final_text: "parent budget exhausted before subagent start" }
+    }
+    let span = openvein.router.Router.start_span(mut router, "subagent.run")
+    let res = if use_mock {
+        run_agent_with_mock(mut router, child, task, host_handler, mock_fn)
+    } else {
+        run_agent(mut router, child, task, host_handler)
+    }
+    openvein.router.Router.end_span(mut router, span, res.stop_reason == .Completed, 0u64)
+    agent_add_usage(mut parent_usage, res.total_usage)
+    res
+}
+
+/// Runs `task` in an isolated subagent and adds its usage to `parent_usage`.
+pub fn run_subagent(
+    mut router: openvein.router.Router,
+    parent_cfg: PiAgentConfig,
+    spec: SubagentSpec,
+    task: str,
+    mut parent_usage: openvein.core.Usage,
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+) -> PiAgentResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    sub_run(mut router, parent_cfg, spec, task, mut parent_usage, host_handler, false, agent_unused_mock)
+}
+
+/// `run_subagent` against a deterministic mock provider callback.
+pub fn run_subagent_with_mock(
+    mut router: openvein.router.Router,
+    parent_cfg: PiAgentConfig,
+    spec: SubagentSpec,
+    task: str,
+    mut parent_usage: openvein.core.Usage,
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> PiAgentResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    sub_run(mut router, parent_cfg, spec, task, mut parent_usage, host_handler, true, mock_fn)
+}

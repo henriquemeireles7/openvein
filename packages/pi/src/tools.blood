@@ -1,0 +1,539 @@
+namespace openvein.pi
+
+// ---------------------------------------------------------------------------
+// Built-in Sandboxed Tools (read / write / edit / exec) & Tool Dispatcher
+// ---------------------------------------------------------------------------
+
+priv const TOOL_DEFAULT_MAX_LINES: u64 = 200u64
+priv const TOOL_HARD_MAX_LINES: u64 = 1000u64
+
+@inline
+priv fn tool_effective_max_file_bytes(cfg: PiAgentConfig) -> u64 {
+    if cfg.max_file_bytes == 0u64 { DEFAULT_MAX_FILE_BYTES } else { cfg.max_file_bytes }
+}
+
+@inline
+priv fn tool_effective_max_output_bytes(cfg: PiAgentConfig) -> u64 {
+    if cfg.max_tool_output_bytes == 0u64 { DEFAULT_MAX_TOOL_OUTPUT_BYTES } else { cfg.max_tool_output_bytes }
+}
+
+@inline
+priv fn tool_effective_max_args_bytes(cfg: PiAgentConfig) -> u64 {
+    if cfg.max_tool_args_bytes == 0u64 { DEFAULT_MAX_TOOL_ARGS_BYTES } else { cfg.max_tool_args_bytes }
+}
+
+// ---------------------------------------------------------------------------
+// Strict Fail-Closed Workspace Path Jail
+// ---------------------------------------------------------------------------
+
+priv fn tool_has_forbidden_path_chars(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 || b == '\\' { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn tool_normalize_root(workspace_root: str) -> Result<str, str> needs { std.sys.Fs } {
+    bloodkit.proc.resolve_in_root(workspace_root, ".")
+}
+
+priv fn tool_join_segment(base: str, seg: str) -> str {
+    if base == "/" { "/${seg}" } else { "${base}/${seg}" }
+}
+
+/// Preserve the public Pi entry point and the ban on whitespace-only input.
+pub fn resolve_workspace_path(
+    workspace_root: str,
+    raw_path: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if raw_path.trim().is_empty() { return .Err("path must not be empty") }
+    bloodkit.proc.resolve_in_root(workspace_root, raw_path)
+}
+
+// ---------------------------------------------------------------------------
+// Strict JSON Argument Parsing Helpers
+// ---------------------------------------------------------------------------
+
+priv fn tool_parse_json_obj(args_json: str) -> Result<std.json.Cursor, str> {
+    let cur = std.json.Cursor.new(args_json)
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .Err("invalid JSON arguments") }
+    if !(kind is .Object) {
+        return .Err("tool arguments must be a JSON object")
+    }
+    .Ok(cur)
+}
+
+priv fn tool_req_str_field(obj: std.json.Cursor, key: str) -> Result<str, str> {
+    let opt = try { obj.get_field(key)? } catch { std.json.Bad { .. } => return .Err("malformed JSON while reading '${key}'") }
+    let .Some(vc) = opt else {
+        return .Err("missing required field '${key}'")
+    }
+    let kind = try { vc.kind()? } catch { std.json.Bad { .. } => return .Err("invalid JSON value for '${key}'") }
+    if !(kind is .Str) {
+        return .Err("field '${key}' must be a string")
+    }
+    try { .Ok(vc.as_str()?) } catch { std.json.Bad { .. } => .Err("invalid string for '${key}'") }
+}
+
+priv fn tool_opt_pos_u64_field(
+    obj: std.json.Cursor,
+    key: str,
+    default_val: u64,
+) -> Result<u64, str> {
+    let opt = try { obj.get_field(key)? } catch { std.json.Bad { .. } => return .Err("malformed JSON while reading '${key}'") }
+    let .Some(vc) = opt else { return .Ok(default_val) }
+    let kind = try { vc.kind()? } catch { std.json.Bad { .. } => return .Err("invalid JSON value for '${key}'") }
+    if kind is .Null { return .Ok(default_val) }
+    if !(kind is .Number) {
+        return .Err("field '${key}' must be a positive integer")
+    }
+    let raw = try { vc.as_i64()? } catch { std.json.Bad { .. } => return .Err("field '${key}' must be an integer") }
+    if raw < 1i64 {
+        return .Err("field '${key}' must be >= 1")
+    }
+    .Ok(raw.to_u64())
+}
+
+priv fn tool_opt_bool_field(obj: std.json.Cursor, key: str, default_val: bool) -> Result<bool, str> {
+    let opt = try { obj.get_field(key)? } catch { std.json.Bad { .. } => return .Err("malformed JSON while reading '${key}'") }
+    let .Some(vc) = opt else { return .Ok(default_val) }
+    let kind = try { vc.kind()? } catch { std.json.Bad { .. } => return .Err("invalid JSON value for '${key}'") }
+    if kind is .Null { return .Ok(default_val) }
+    if !(kind is .Bool) {
+        return .Err("field '${key}' must be a boolean")
+    }
+    try { .Ok(vc.as_bool()?) } catch { std.json.Bad { .. } => .Err("invalid boolean for '${key}'") }
+}
+
+priv fn tool_parse_str_array_elems(arr: std.json.Cursor) -> Result<Vec<str>, str> {
+    let cur = arr
+    let out: Vec<str> = []
+    loop {
+        let elem_opt = try { cur.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed args array") }
+        let .Some(el) = elem_opt else { break }
+        let ek = try { el.kind()? } catch { std.json.Bad { .. } => return .Err("malformed element in args array") }
+        if !(ek is .Str) {
+            return .Err("every element of args must be a string")
+        }
+        let s = try { el.as_str()? } catch { std.json.Bad { .. } => return .Err("invalid string element in args") }
+        out.push(s)
+    }
+    .Ok(out)
+}
+
+priv fn tool_opt_str_array_field(obj: std.json.Cursor, key: str) -> Result<Vec<str>, str> {
+    let opt = try { obj.get_field(key)? } catch { std.json.Bad { .. } => return .Err("malformed JSON while reading '${key}'") }
+    let .Some(vc) = opt else { return .Ok([]) }
+    let kind = try { vc.kind()? } catch { std.json.Bad { .. } => return .Err("invalid JSON value for '${key}'") }
+    if kind is .Null { return .Ok([]) }
+    if !(kind is .Array) {
+        return .Err("field '${key}' must be an array of strings")
+    }
+    tool_parse_str_array_elems(vc)
+}
+
+// ---------------------------------------------------------------------------
+// File I/O, Line Slicing & Safe String Replacement Helpers
+// ---------------------------------------------------------------------------
+
+priv fn tool_read_bounded_utf8(path: str, max_file: u64) -> Result<str, str> needs { std.sys.Fs } {
+    let st = try std.sys.Fs.lstat(path)
+    let .Ok(meta) = st else {
+        return .Err("file not found")
+    }
+    if meta.kind is .Symlink {
+        return .Err("symlink component rejected in workspace path")
+    }
+    if !(meta.kind is .File) {
+        return .Err("target path is not a regular file")
+    }
+    if meta.len > max_file {
+        return .Err("file exceeds max_file_bytes (${meta.len} > ${max_file})")
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to read file")
+        std.Malformed { .. } => return .Err("file is not valid UTF-8 text")
+    }
+    if text.len() > max_file {
+        return .Err("file exceeds max_file_bytes")
+    }
+    .Ok(text)
+}
+
+priv fn tool_slice_lines(text: str, offset_line: u64, max_lines: u64) -> str {
+    let bs: [u8] = text
+    let n = bs.len
+    if n == 0u64 || max_lines == 0u64 { return "" }
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let line_no: u64 = 1u64
+    let emitted: u64 = 0u64
+    while pos < n && emitted < max_lines {
+        let end = pos
+        while end < n && bs[end] != '\n' { end += 1u64 }
+        if line_no >= offset_line {
+            if emitted > 0u64 { out.push_byte('\n') }
+            if end > pos { out.push_bytes(bs[pos..end]) }
+            emitted += 1u64
+        }
+        line_no += 1u64
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tool_ensure_one_dir(dir_path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let st = try std.sys.Fs.lstat(dir_path)
+    if st is .Ok(meta) {
+        if meta.kind is .Symlink {
+            return .Err("symlink component rejected in workspace path")
+        }
+        if !(meta.kind is .Dir) {
+            return .Err("parent path component is not a directory")
+        }
+        return .Ok(true)
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir_path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to create parent directory")
+    }
+    let _ = bloodkit.proc.resolve_in_root(dir_path, ".")?
+    .Ok(true)
+}
+
+// Both paths have already been resolved by bloodkit.proc. Recheck each parent
+// during creation rather than interpreting untrusted path segments again.
+priv fn tool_ensure_parent_dirs(
+    clean_root: str,
+    target_path: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let _ = tool_ensure_one_dir(clean_root)?
+    let bytes: [u8] = target_path
+    let pos = clean_root.len() + 1u64
+    while pos < bytes.len {
+        let end = std.bytes.find_byte(bytes, pos, bytes.len, '/')
+        if end == bytes.len { break }
+        let _ = tool_ensure_one_dir(target_path[0u64..end])?
+        pos = end + 1u64
+    }
+    .Ok(true)
+}
+
+priv fn tool_check_writable_target(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let st = try std.sys.Fs.lstat(path)
+    if st is .Ok(meta) {
+        if meta.kind is .Symlink {
+            return .Err("refusing to write through symlink")
+        }
+        if meta.kind is .Dir {
+            return .Err("target path is a directory")
+        }
+    }
+    .Ok(true)
+}
+
+// Return the end sentinel if no match starts in [start, end).
+priv fn tool_next_match(hb: [u8], nb: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end {
+        i = std.bytes.find_byte(hb, i, end, nb[0u64])
+        if i >= end { break }
+        if std.bytes.eq(hb[i..(i + nb.len)], nb) { return i }
+        i += 1u64
+    }
+    end
+}
+
+priv fn tool_count_occurrences(haystack: str, needle: str) -> u64 {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if nb.len == 0u64 || nb.len > hb.len { return 0u64 }
+    let count = 0u64
+    let i = 0u64
+    let end = hb.len - nb.len + 1u64
+    while i < end {
+        i = tool_next_match(hb, nb, i, end)
+        if i >= end { break }
+        count += 1u64
+        i += nb.len
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Tools: read, write, edit, exec
+// ---------------------------------------------------------------------------
+
+priv fn tool_exec_read_inner(
+    cfg: PiAgentConfig,
+    args_json: str,
+) -> Result<(str, bool), str> needs { std.sys.Fs } {
+    if !tool_access_allows_read(cfg.tool_access) {
+        return .Err("read tool is disabled by tool_access policy")
+    }
+    let obj = tool_parse_json_obj(args_json)?
+    let path = tool_req_str_field(obj, "path")?
+    let offset_line = tool_opt_pos_u64_field(obj, "offset_line", 1u64)?
+    let raw_max = tool_opt_pos_u64_field(obj, "max_lines", TOOL_DEFAULT_MAX_LINES)?
+    let max_lines = if raw_max > TOOL_HARD_MAX_LINES { TOOL_HARD_MAX_LINES } else { raw_max }
+    let resolved = resolve_workspace_path(cfg.workspace_root, path)?
+    let text = tool_read_bounded_utf8(resolved, tool_effective_max_file_bytes(cfg))?
+    let sliced = tool_slice_lines(text, offset_line, max_lines)
+    let redacted = openvein.router.redact_text(sliced)
+    .Ok(bloodkit.proc.truncate_output_utf8(redacted, tool_effective_max_output_bytes(cfg)))
+}
+
+/// Built-in workspace file reader with jail, size cap, line slicing, and redaction.
+pub fn exec_builtin_read(
+    cfg: PiAgentConfig,
+    args_json: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let (out, _) = tool_exec_read_inner(cfg, args_json)?
+    .Ok(out)
+}
+
+/// Built-in workspace file writer with jail, size cap, and symlink refusal.
+pub fn exec_builtin_write(
+    cfg: PiAgentConfig,
+    args_json: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if !tool_access_allows_write(cfg.tool_access) {
+        return .Err("write tool is disabled by tool_access policy")
+    }
+    let obj = tool_parse_json_obj(args_json)?
+    let path = tool_req_str_field(obj, "path")?
+    let content = tool_req_str_field(obj, "content")?
+    let max_file = tool_effective_max_file_bytes(cfg)
+    if content.len() > max_file {
+        return .Err("content exceeds max_file_bytes (${content.len()} > ${max_file})")
+    }
+    let clean_root = tool_normalize_root(cfg.workspace_root)?
+    let resolved = resolve_workspace_path(cfg.workspace_root, path)?
+    if resolved == clean_root {
+        return .Err("cannot write to workspace root directory")
+    }
+    let _ = tool_ensure_parent_dirs(clean_root, resolved)?
+    let _ = tool_check_writable_target(resolved)?
+    try {
+        std.sys.Fs.write(resolved, std.bytes.of_str(content))?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to write file")
+    }
+    .Ok("wrote ${content.len()} bytes to ${path}")
+}
+
+/// Built-in workspace file editor with exact/replace_all matching and size guard.
+pub fn exec_builtin_edit(
+    cfg: PiAgentConfig,
+    args_json: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if !tool_access_allows_write(cfg.tool_access) {
+        return .Err("edit tool is disabled by tool_access policy")
+    }
+    let obj = tool_parse_json_obj(args_json)?
+    let path = tool_req_str_field(obj, "path")?
+    let old_text = tool_req_str_field(obj, "old_text")?
+    let new_text = tool_req_str_field(obj, "new_text")?
+    let replace_all = tool_opt_bool_field(obj, "replace_all", false)?
+    if old_text.is_empty() {
+        return .Err("old_text must not be empty")
+    }
+    let max_file = tool_effective_max_file_bytes(cfg)
+    let resolved = resolve_workspace_path(cfg.workspace_root, path)?
+    let current = tool_read_bounded_utf8(resolved, max_file)?
+    let matches = tool_count_occurrences(current, old_text)
+    if matches == 0u64 {
+        return .Err("old_text not found")
+    }
+    if matches > 1u64 && !replace_all {
+        return .Err("old_text matches multiple locations; set replace_all or provide more context")
+    }
+    // Check growth before allocating the replacement, including replace_all.
+    if new_text.len() > old_text.len() {
+        let growth = new_text.len() - old_text.len()
+        if matches > (max_file - current.len()) / growth {
+            return .Err("edited file exceeds max_file_bytes")
+        }
+    }
+    let updated = current.replace(old_text, new_text)
+    if updated.len() > max_file {
+        return .Err("edited file exceeds max_file_bytes (${updated.len()} > ${max_file})")
+    }
+    let _ = tool_check_writable_target(resolved)?
+    try {
+        std.sys.Fs.write(resolved, std.bytes.of_str(updated))?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to write edited file")
+    }
+    let diff = edit_unified_diff(current, old_text, new_text)
+    .Ok("edited ${path} (${matches} replacement(s))\n${diff}")
+}
+
+priv fn tool_build_exec_policy(cfg: PiAgentConfig) -> Result<bloodkit.proc.ProcPolicy, str> needs { std.sys.Fs } {
+    let raw_cwd = if cfg.exec_policy.cwd.trim().is_empty() {
+        "."
+    } else {
+        cfg.exec_policy.cwd
+    }
+    let safe_cwd = resolve_workspace_path(cfg.workspace_root, raw_cwd)?
+    let cap = if cfg.exec_policy.max_output_bytes == 0u64 {
+        tool_effective_max_output_bytes(cfg)
+    } else {
+        cfg.exec_policy.max_output_bytes
+    }
+    .Ok(bloodkit.proc.ProcPolicy {
+        allowed_bins: cfg.exec_policy.allowed_bins.clone(),
+        allowed_subcommands: cfg.exec_policy.allowed_subcommands.clone(),
+        allow_leading_dash_args: cfg.exec_policy.allow_leading_dash_args,
+        allow_path_traversal: cfg.exec_policy.allow_path_traversal,
+        max_output_bytes: cap,
+        timeout_ms: cfg.exec_policy.timeout_ms,
+        cwd: safe_cwd,
+    })
+}
+
+priv fn tool_format_exec_json(res: bloodkit.proc.ProcResult) -> (str, bool) {
+    let clean_out = openvein.router.redact_text(res.stdout)
+    let clean_err = openvein.router.redact_text(res.stderr)
+    let truncated = res.stdout_truncated || res.stderr_truncated
+    let w = std.json.Writer.with_capacity(clean_out.len() + clean_err.len() + 128u64)
+    w.begin_object()
+    w.field_i64("exit_code", res.exit_code.to_i64())
+    w.field_bool("ok", res.ok)
+    w.field_bool("timed_out", res.timed_out)
+    w.field_str("stdout", clean_out)
+    w.field_str("stderr", clean_err)
+    w.field_bool("truncated", truncated)
+    w.end_object()
+    (w.finish(), truncated)
+}
+
+priv fn tool_exec_proc_inner(
+    cfg: PiAgentConfig,
+    args_json: str,
+) -> Result<(str, bool), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !tool_access_allows_exec(cfg.tool_access) {
+        return .Err("exec tool is disabled by tool_access policy")
+    }
+    let obj = tool_parse_json_obj(args_json)?
+    let program = tool_req_str_field(obj, "program")?
+    if program.trim().is_empty() {
+        return .Err("program must not be empty")
+    }
+    let args = tool_opt_str_array_field(obj, "args")?
+    let policy = tool_build_exec_policy(cfg)?
+    let res = bloodkit.proc.run_sandboxed(policy, program, args.view_of())
+    if !res.blocked_reason.is_empty() {
+        return .Err("exec blocked: ${openvein.router.redact_text(res.blocked_reason)}")
+    }
+    .Ok(tool_format_exec_json(res))
+}
+
+/// Built-in sandboxed command execution delegated to `bloodkit.proc.run_sandboxed`.
+pub fn exec_builtin_exec(
+    cfg: PiAgentConfig,
+    args_json: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (json_out, _) = tool_exec_proc_inner(cfg, args_json)?
+    .Ok(json_out)
+}
+
+// ---------------------------------------------------------------------------
+// Unified Tool Call Dispatcher
+// ---------------------------------------------------------------------------
+
+priv fn tool_finish_exec_result(
+    call_id: str,
+    call_name: str,
+    max_out: u64,
+    res: Result<(str, bool), str>,
+) -> ToolExecResult {
+    match res {
+        .Ok((raw_out, inner_trunc)) => {
+            let scrubbed = openvein.router.redact_text(raw_out)
+            let (capped, out_trunc) = bloodkit.proc.truncate_output_utf8(scrubbed, max_out)
+            ToolExecResult {
+                tool_call_id: call_id.clone(),
+                tool_name: call_name.clone(),
+                ok: true,
+                output: capped,
+                truncated: inner_trunc || out_trunc,
+                blocked_reason: "",
+            }
+        }
+        .Err(err_msg) => {
+            let scrubbed = openvein.router.redact_text(err_msg)
+            let (capped, out_trunc) = bloodkit.proc.truncate_output_utf8(scrubbed, max_out)
+            ToolExecResult {
+                tool_call_id: call_id.clone(),
+                tool_name: call_name.clone(),
+                ok: false,
+                output: capped.clone(),
+                truncated: out_trunc,
+                blocked_reason: capped,
+            }
+        }
+    }
+}
+
+/// Dispatches `"read"`, `"write"`, `"edit"`, `"exec"`, `"glob"`, `"grep"` to built-ins
+/// and all other tool names to `host_handler`, redacting and UTF-8 truncating all
+/// outputs. `cfg.permission_rules` apply (Ask blocks: no hook can approve here).
+pub fn dispatch_tool_call(
+    cfg: PiAgentConfig,
+    call: openvein.core.ToolCall,
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+) -> ToolExecResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if cfg.permission_rules.is_empty() {
+        return tool_dispatch_unhooked(cfg, call, host_handler)
+    }
+    dispatch_tool_call_hooked(cfg, call, host_handler, default_tool_hook)
+}
+
+priv fn tool_dispatch_unhooked(
+    cfg: PiAgentConfig,
+    call: openvein.core.ToolCall,
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+) -> ToolExecResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let call_id = call.id.clone()
+    let call_name = call.name.clone()
+    let max_out = tool_effective_max_output_bytes(cfg)
+    let max_args = tool_effective_max_args_bytes(cfg)
+    if call.arguments_json.len() > max_args {
+        let msg = "tool arguments exceed max_tool_args_bytes"
+        return ToolExecResult {
+            tool_call_id: call_id,
+            tool_name: call_name,
+            ok: false,
+            output: msg.clone(),
+            truncated: false,
+            blocked_reason: msg,
+        }
+    }
+    let res: Result<(str, bool), str> = match call.name {
+        "read" => tool_exec_read_inner(cfg, call.arguments_json)
+        "write" => match exec_builtin_write(cfg, call.arguments_json) {
+            .Ok(s) => .Ok((s, false))
+            .Err(e) => .Err(e)
+        }
+        "edit" => match exec_builtin_edit(cfg, call.arguments_json) {
+            .Ok(s) => .Ok((s, false))
+            .Err(e) => .Err(e)
+        }
+        "exec" => tool_exec_proc_inner(cfg, call.arguments_json)
+        "glob" => search_exec_glob_inner(cfg, call.arguments_json)
+        "grep" => search_exec_grep_inner(cfg, call.arguments_json)
+        _ => match host_handler(call) {
+            .Ok(s) => .Ok((s, false))
+            .Err(e) => .Err(e)
+        }
+    }
+    tool_finish_exec_result(call_id, call_name, max_out, res)
+}

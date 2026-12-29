@@ -1,0 +1,17 @@
+namespace openvein.pi
+
+test "agent: response_format rejects a final answer outside the schema" {
+    provide { std.sys.Host } {
+        let router = mock_router_single()
+        let cfg = PiAgentConfig {
+            workspace_root: ".",
+            tool_access: .Disabled,
+            response_format: .JsonSchema { name: "score", schema_json: "{\"required\":[\"score\"]}", strict: true },
+        }
+        let res = run_agent_with_mock(mut router, cfg, "score", default_noop_host_tool, |_t, _r| {
+            .Ok(openvein.core.CompletionResponse { provider: .Mock, model: "test", content: "{}" })
+        })
+        assert res.stop_reason == .ProviderError
+        assert res.error is .Some(e) && e.code == "invalid_structured_output"
+    }
+}

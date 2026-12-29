@@ -1,0 +1,136 @@
+{
+  "version": 1,
+  "max_file_lines": 800,
+  "max_file_bytes": 4194304,
+  "max_binary_bytes": 1048576,
+  "defaults": true,
+  "anti_cheat": true,
+  "hygiene": true,
+  "entropy_secrets": true,
+  "duplication": false,
+  "unused_exports": false,
+  "protected_paths": [
+    ".github/workflows/"
+  ],
+  "max_changed_files": 120,
+  "max_changed_lines": 10000,
+  "commit_conventional": true,
+  "required_trailers": [
+    "Task:",
+    "Why:",
+    "Verified:",
+    "Unchecked:"
+  ],
+  "wt_pool_size": 6,
+  "wt_max_age_min": 60,
+  "wt_deps_cache": true,
+  "gate_max_load": 0.0,
+  "ci_autostart": true,
+  "skip_dirs": [
+    ".git",
+    ".blood",
+    ".cache",
+    "build",
+    "dist",
+    "target"
+  ],
+  "rules": [],
+  "steps": [
+    {
+      "id": "blood-check",
+      "cmd": "blood check",
+      "inputs": [
+        "workspace.blood",
+        "package.lock",
+        "blood-toolchain.toml",
+        "packages/"
+      ],
+      "timeout_s": 300
+    },
+    {
+      "id": "test-core-router",
+      "cmd": "blood test packages/core packages/router",
+      "inputs": [
+        "workspace.blood",
+        "package.lock",
+        "blood-toolchain.toml",
+        "packages/core/",
+        "packages/router/"
+      ],
+      "timeout_s": 600,
+      "min_tests": 247
+    },
+    {
+      "id": "test-pi",
+      "cmd": "blood test packages/pi",
+      "inputs": [
+        "workspace.blood",
+        "package.lock",
+        "blood-toolchain.toml",
+        "packages/core/",
+        "packages/router/",
+        "packages/pi/"
+      ],
+      "timeout_s": 600,
+      "min_tests": 74
+    },
+    {
+      "id": "test-cli",
+      "cmd": "blood test packages/cli packages/cli-lite",
+      "inputs": [
+        "workspace.blood",
+        "package.lock",
+        "blood-toolchain.toml",
+        "packages/core/",
+        "packages/router/",
+        "packages/pi/",
+        "packages/cli/",
+        "packages/cli-lite/"
+      ],
+      "timeout_s": 600,
+      "min_tests": 38
+    },
+    {
+      "id": "bandage",
+      "cmd": "bandage . && bandage complexity .",
+      "inputs": [
+        "packages/"
+      ],
+      "timeout_s": 300
+    },
+    {
+      "id": "clot-check",
+      "cmd": "clot check . --strict && clot secrets .",
+      "timeout_s": 120
+    }
+  ],
+  "queue_policies": [
+    {
+      "branch": "main",
+      "required": [
+        "blood-check",
+        "test-core-router",
+        "test-pi",
+        "test-cli",
+        "bandage",
+        "clot-check"
+      ],
+      "min_tests": 103
+    }
+  ],
+  "merge_queue": {
+    "parallel": 2,
+    "batch_min": 1,
+    "batch_max": 3,
+    "partition": "affected",
+    "retry_flaky": true,
+    "pending_failure_depth": 1
+  },
+  "land_remote": "origin",
+  "land_branch": "main",
+  "commit_rules": {
+    "ticket": "Task: (cl-[0-9a-f]{4,}|[jt]_[0-9a-f]{6,}|founder-request|maintenance)\\b",
+    "max_chars": 1500,
+    "land_check": true
+  }
+}

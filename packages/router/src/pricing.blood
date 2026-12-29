@@ -1,0 +1,292 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Model Catalog, Pricing Table & Usage Cost Metering (USD micro-dollars per 1M tokens)
+// 1 USD = 1_000_000 micros
+// ---------------------------------------------------------------------------
+//
+// Reference estimates only. Provider prices, limits and capabilities are unverified
+// for the caller's account. Override them with your contracted rates before use.
+// Input/output/cache-read rates preserve the legacy table. Anthropic cache writes
+// assume the five-minute rate of 1.25x input. Unknown limits/capabilities are 0/false.
+// Only loopback targets and in-process mocks qualify as local by default.
+
+/// Catalog rows: `specs[0..override_count]` are user overrides searched before defaults.
+/// `prefixes_low` holds the trimmed lower-case prefix for each row.
+@derive(Eq, Show)
+pub struct ModelCatalog {
+    pub specs: Vec<openvein.core.ModelSpec> = []
+    pub override_count: u64 = 0u64
+    priv prefixes_low: Vec<str> = []
+}
+
+priv fn spec(
+    provider: openvein.core.ProviderKind,
+    model_prefix: str,
+    prices: (u64, u64, u64, u64),
+    context_window: u64,
+    caps: (bool, bool, bool),
+) -> openvein.core.ModelSpec {
+    let (inp, outp, read, write) = prices
+    let (tools, vision, schema) = caps
+    openvein.core.ModelSpec {
+        provider: provider,
+        model_prefix: model_prefix.clone(),
+        context_window: context_window,
+        supports_tools: tools,
+        supports_vision: vision,
+        supports_json_schema: schema,
+        zdr_certified: openvein.core.is_local_provider(provider),
+        input_per_1m_micros: inp,
+        output_per_1m_micros: outp,
+        cache_read_per_1m_micros: read,
+        cache_write_per_1m_micros: write,
+    }
+}
+
+/// Built-in catalog (see provenance notes at the top of this file).
+pub fn default_model_specs() -> Vec<openvein.core.ModelSpec> {
+    let unk = (false, false, false)
+    [
+        spec(.OpenAI, "gpt-4o", (2_500_000u64, 10_000_000u64, 1_250_000u64, 0u64), 128_000u64, (true, true, true)),
+        spec(.OpenAI, "gpt-4o-mini", (150_000u64, 600_000u64, 75_000u64, 0u64), 128_000u64, (true, true, true)),
+        spec(.OpenAI, "o3-mini", (1_100_000u64, 4_400_000u64, 550_000u64, 0u64), 200_000u64, (true, false, true)),
+        spec(.OpenAI, "gpt-4.1", (2_000_000u64, 8_000_000u64, 500_000u64, 0u64), 1_047_576u64, (true, true, true)),
+        spec(.OpenAI, "gpt-4.1-mini", (400_000u64, 1_600_000u64, 100_000u64, 0u64), 0u64, unk),
+        spec(.Anthropic, "claude-sonnet-4", (3_000_000u64, 15_000_000u64, 300_000u64, 3_750_000u64), 200_000u64, unk),
+        spec(.Anthropic, "claude-3-7-sonnet", (3_000_000u64, 15_000_000u64, 300_000u64, 3_750_000u64), 0u64, unk),
+        spec(.Anthropic, "claude-3-5-haiku", (800_000u64, 4_000_000u64, 80_000u64, 1_000_000u64), 0u64, unk),
+        spec(.Gemini, "gemini-2.5-pro", (1_250_000u64, 10_000_000u64, 312_500u64, 0u64), 0u64, unk),
+        spec(.Gemini, "gemini-2.5-flash", (150_000u64, 600_000u64, 37_500u64, 0u64), 0u64, unk),
+        spec(.Gemini, "gemini-2.0-flash", (100_000u64, 400_000u64, 25_000u64, 0u64), 0u64, unk),
+        spec(.DeepSeek, "deepseek-chat", (270_000u64, 1_100_000u64, 70_000u64, 0u64), 0u64, unk),
+        spec(.DeepSeek, "deepseek-reasoner", (550_000u64, 2_190_000u64, 140_000u64, 0u64), 0u64, unk),
+        spec(.OpenRouter, "", (1_000_000u64, 3_000_000u64, 250_000u64, 0u64), 0u64, unk),
+        spec(.Ollama, "", (0u64, 0u64, 0u64, 0u64), 0u64, unk),
+        spec(.LlamaCpp, "", (0u64, 0u64, 0u64, 0u64), 0u64, unk),
+        spec(.Mock, "", (0u64, 0u64, 0u64, 0u64), 0u64, unk),
+    ]
+}
+
+/// Built-in pricing table in USD micro-dollars per 1M tokens (legacy `ModelPrice` view).
+pub fn default_price_table() -> Vec<openvein.core.ModelPrice> {
+    let specs = default_model_specs()
+    let out = Vec.with_capacity<openvein.core.ModelPrice>(specs.len())
+    for s in specs { out.push(openvein.core.model_spec_price(s)) }
+    out
+}
+
+/// Builds a catalog with `overrides` searched before the embedded defaults.
+pub fn ModelCatalog.with_overrides(overrides: [openvein.core.ModelSpec]) -> ModelCatalog {
+    let defaults = default_model_specs()
+    let specs = Vec.with_capacity<openvein.core.ModelSpec>(overrides.len + defaults.len())
+    for o in overrides { specs.push(o.clone()) }
+    for d in defaults { specs.push(d.clone()) }
+    let prefixes = Vec.with_capacity<str>(specs.len())
+    for s in specs { prefixes.push(std.text.ascii_lower_str(s.model_prefix.trim())) }
+    ModelCatalog { specs: move specs, override_count: overrides.len, prefixes_low: move prefixes }
+}
+
+pub fn ModelCatalog.defaults() -> ModelCatalog {
+    let none: Vec<openvein.core.ModelSpec> = []
+    ModelCatalog.with_overrides(none.view_of())
+}
+
+priv fn catalog_best_in(
+    c: ModelCatalog,
+    provider: openvein.core.ProviderKind,
+    model_low: str,
+    from: u64,
+    to: u64,
+) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_len: u64 = 0u64
+    let i = from
+    while i < to {
+        let pfx = c.prefixes_low[i]
+        if c.specs[i].provider == provider && (pfx.is_empty() || model_low.starts_with(pfx)) {
+            if best.is_none() || pfx.len() > best_len {
+                best = .Some(i)
+                best_len = pfx.len()
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Index of the longest case-insensitive prefix match; overrides win over defaults.
+pub fn ModelCatalog.lookup_index(c: ModelCatalog, provider: openvein.core.ProviderKind, model: str) -> Option<u64> {
+    let model_low = std.text.ascii_lower_str(model.trim())
+    let n = c.specs.len()
+    let ov = std.num.min(c.override_count, n)
+    if catalog_best_in(c, provider, model_low, 0u64, ov) is .Some(hit) { return .Some(hit) }
+    catalog_best_in(c, provider, model_low, ov, n)
+}
+
+pub fn ModelCatalog.lookup(c: ModelCatalog, provider: openvein.core.ProviderKind, model: str) -> Option<openvein.core.ModelSpec> {
+    match ModelCatalog.lookup_index(c, provider, model) {
+        .Some(i) => .Some(c.specs[i].clone())
+        .None => .None
+    }
+}
+
+priv fn find_best_price(
+    provider: openvein.core.ProviderKind,
+    model_low: str,
+    table: [openvein.core.ModelPrice],
+) -> Option<openvein.core.ModelPrice> {
+    let best: Option<openvein.core.ModelPrice> = .None
+    let best_len: u64 = 0u64
+    for entry in table {
+        if entry.provider != provider { continue }
+        let pfx = std.text.ascii_lower_str(entry.model_prefix.trim())
+        if !pfx.is_empty() && !model_low.starts_with(pfx) { continue }
+        let pfx_len = pfx.len()
+        if best.is_none() || pfx_len > best_len {
+            best = .Some(entry.clone())
+            best_len = pfx_len
+        }
+    }
+    best
+}
+
+/// Finds the longest case-insensitive `model_prefix` match for `provider`.
+/// Checks `custom_prices` first, then falls back to `default_price_table()`.
+pub fn lookup_model_price(
+    provider: openvein.core.ProviderKind,
+    model: str,
+    custom_prices: [openvein.core.ModelPrice],
+) -> Option<openvein.core.ModelPrice> {
+    let model_low = std.text.ascii_lower_str(model.trim())
+    if find_best_price(provider, model_low, custom_prices) is .Some(hit) {
+        return .Some(hit)
+    }
+    let defaults = default_price_table()
+    find_best_price(provider, model_low, defaults.view_of())
+}
+
+/// Meters `usage` against `catalog`. A legacy `custom_prices` hit wins (old formula);
+/// otherwise the catalog row prices cache reads and cache writes (Anthropic cache_creation).
+/// Preserves `usage.cost_usd_micros` when nothing matches.
+pub fn ModelCatalog.meter(
+    c: ModelCatalog,
+    provider: openvein.core.ProviderKind,
+    model: str,
+    usage: openvein.core.Usage,
+    custom_prices: [openvein.core.ModelPrice],
+) -> openvein.core.Usage {
+    let out = usage.clone()
+    if !custom_prices.is_empty() {
+        let model_low = std.text.ascii_lower_str(model.trim())
+        if find_best_price(provider, model_low, custom_prices) is .Some(price) {
+            out.cost_usd_micros = openvein.core.compute_cost_micros(usage, price)
+            return out
+        }
+    }
+    if ModelCatalog.lookup_index(c, provider, model) is .Some(i) {
+        out.cost_usd_micros = openvein.core.compute_spec_cost_micros(usage, c.specs[i])
+    }
+    out
+}
+
+/// Computes `cost_usd_micros` from `custom_prices` or the default catalog,
+/// otherwise preserves `usage.cost_usd_micros`.
+pub fn meter_usage(
+    provider: openvein.core.ProviderKind,
+    model: str,
+    usage: openvein.core.Usage,
+    custom_prices: [openvein.core.ModelPrice],
+) -> openvein.core.Usage {
+    ModelCatalog.meter(ModelCatalog.defaults(), provider, model, usage, custom_prices)
+}
+
+// ---------------------------------------------------------------------------
+// JSON Catalog Overrides: {"models":[{...}]} or a bare array of rows
+// ---------------------------------------------------------------------------
+
+pub const CATALOG_MAX_FILE_BYTES: u64 = 1_048_576u64
+pub const CATALOG_MAX_ENTRIES: u64 = 4096u64
+pub const CATALOG_MAX_PREFIX_BYTES: u64 = 256u64
+
+priv fn catalog_u64(row: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    row.opt_u64(key)? ?? 0u64
+}
+
+priv fn catalog_bool(row: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    row.opt_bool(key)? ?? false
+}
+
+priv fn parse_catalog_row(row: std.json.Cursor, idx: u64) -> Result<openvein.core.ModelSpec, str> {
+    let kind = try { row.kind()? } catch { std.json.Bad { .. } => return .Err("catalog row ${idx}: malformed JSON") }
+    if !(kind is .Object) { return .Err("catalog row ${idx}: expected object") }
+    let prov_name = try { row.opt_str("provider")? ?? "" } catch { std.json.Bad { .. } => "" }
+    let .Some(provider) = openvein.core.parse_provider_kind(prov_name) else {
+        return .Err("catalog row ${idx}: unknown provider")
+    }
+    let prefix = try { row.opt_str("model_prefix")? ?? "" } catch { std.json.Bad { .. } => return .Err("catalog row ${idx}: model_prefix must be a string") }
+    if prefix.len() > CATALOG_MAX_PREFIX_BYTES { return .Err("catalog row ${idx}: model_prefix too long") }
+    let parsed = try {
+        openvein.core.ModelSpec {
+            provider: provider,
+            model_prefix: prefix.trim().clone(),
+            context_window: catalog_u64(row, "context_window")?,
+            supports_tools: catalog_bool(row, "supports_tools")?,
+            supports_vision: catalog_bool(row, "supports_vision")?,
+            supports_json_schema: catalog_bool(row, "supports_json_schema")?,
+            zdr_certified: catalog_bool(row, "zdr_certified")?,
+            input_per_1m_micros: catalog_u64(row, "input_per_1m_micros")?,
+            output_per_1m_micros: catalog_u64(row, "output_per_1m_micros")?,
+            cache_read_per_1m_micros: catalog_u64(row, "cache_read_per_1m_micros")?,
+            cache_write_per_1m_micros: catalog_u64(row, "cache_write_per_1m_micros")?,
+        }
+    } catch { std.json.Bad { .. } => return .Err("catalog row ${idx}: field has wrong type") }
+    .Ok(parsed)
+}
+
+priv fn catalog_rows_cursor(text: str) -> Result<std.json.Cursor, str> {
+    let root = std.json.Cursor.new(text)
+    let kind = try { root.kind()? } catch { std.json.Bad { .. } => return .Err("catalog JSON is malformed") }
+    if kind is .Array { return .Ok(root) }
+    if !(kind is .Object) { return .Err("catalog JSON must be an object or array") }
+    let models = try { root.get_field("models")? } catch { std.json.Bad { .. } => return .Err("catalog JSON is malformed") }
+    let .Some(arr) = models else { return .Err("catalog JSON object needs a \"models\" array") }
+    let akind = try { arr.kind()? } catch { std.json.Bad { .. } => return .Err("catalog JSON is malformed") }
+    if !(akind is .Array) { return .Err("catalog \"models\" must be an array") }
+    .Ok(arr)
+}
+
+/// Parses override rows. Fails closed: any malformed row rejects the whole document.
+pub fn parse_catalog_json(text: str) -> Result<Vec<openvein.core.ModelSpec>, str> {
+    if text.len() > CATALOG_MAX_FILE_BYTES { return .Err("catalog JSON exceeds ${CATALOG_MAX_FILE_BYTES} bytes") }
+    let arr = catalog_rows_cursor(text)?
+    let out: Vec<openvein.core.ModelSpec> = []
+    loop {
+        let next = try { arr.next_elem()? } catch { std.json.Bad { .. } => return .Err("catalog JSON is malformed") }
+        let .Some(row) = next else { break }
+        if out.len() >= CATALOG_MAX_ENTRIES { return .Err("catalog JSON exceeds ${CATALOG_MAX_ENTRIES} rows") }
+        out.push(parse_catalog_row(row, out.len())?)
+    }
+    .Ok(out)
+}
+
+/// Reads override rows from a regular file (symlinks and oversize files rejected).
+/// An empty `path` yields no overrides.
+pub fn load_catalog_overrides(path: str) -> Result<Vec<openvein.core.ModelSpec>, str> needs { std.sys.Fs } {
+    let none: Vec<openvein.core.ModelSpec> = []
+    if path.trim().is_empty() { return .Ok(move none) }
+    let .Ok(meta) = try std.sys.Fs.lstat(path) else { return .Err("catalog file not found") }
+    if !(meta.kind is .File) { return .Err("catalog path is not a regular file") }
+    if meta.len > CATALOG_MAX_FILE_BYTES { return .Err("catalog file exceeds ${CATALOG_MAX_FILE_BYTES} bytes") }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to read catalog file")
+        std.Malformed { .. } => return .Err("catalog file is not valid UTF-8")
+    }
+    parse_catalog_json(text)
+}
+
+/// Loads defaults plus JSON overrides from `path` (empty path = embedded defaults).
+pub fn ModelCatalog.load(path: str) -> Result<ModelCatalog, str> needs { std.sys.Fs } {
+    let rows = load_catalog_overrides(path)?
+    .Ok(ModelCatalog.with_overrides(rows.view_of()))
+}

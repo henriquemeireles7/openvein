@@ -1,0 +1,199 @@
+namespace openvein.cli
+
+priv struct LiveOpts {
+    session: SessionOpts = SessionOpts {}
+    checkpoint: CheckpointOpts = CheckpointOpts {}
+    prompt: str = ""
+    trace_db: str = ""
+    trace_payload: bool = false
+    provider: openvein.core.ProviderKind = .Mock
+    /// Local preset name (`lmstudio`, `ollama`, ...); empty for mock and cloud providers.
+    local_name: str = ""
+    model: str = ""
+    base_url: str = ""
+    delivery: DeliveryMode = .Unary
+    schema: str = ""
+    validation_retries: u32 = 0u32
+    workspace: str = ""
+    system: str = ""
+    vault: str = ""
+    key_label: str = ""
+    keep_alive: str = ""
+    mode: openvein.pi.ToolAccessMode = .ReadOnly
+    max_steps: u32 = 8u32
+}
+
+priv fn parse_validation_retries(raw: str) -> Result<u32, str> {
+    let .Some(n) = parse_u64_strict(raw) else { return .Err("invalid --max-validation-retries integer: ${raw}") }
+    .Ok(if n > 3u64 { 3u32 } else { n.to_u32() })
+}
+
+priv fn cli_response_format(schema: str) -> openvein.core.ResponseFormat {
+    if schema.trim().is_empty() { return .Text }
+    .JsonSchema { name: "cli_schema", schema_json: schema.clone(), strict: true }
+}
+
+priv fn parse_provider(raw: str) -> Result<openvein.core.ProviderKind, str> {
+    let .Some(kind) = openvein.core.parse_provider_kind(raw) else { return .Err("unsupported provider") }
+    .Ok(kind)
+}
+
+priv fn set_live_provider(mut opts: LiveOpts, raw: str) -> Result<(), str> {
+    if openvein.core.local_preset(raw) is .Some(p) {
+        opts.provider = p.provider
+        opts.local_name = p.name
+        return .Ok(())
+    }
+    opts.provider = parse_provider(raw)?
+    opts.local_name = ""
+    .Ok(())
+}
+
+priv fn stdin_prompt() -> Result<str, str> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let .Ok(n) = try std.sys.Stdio.read_in(mut buf) else { return .Err("cannot read stdin") }
+        if buf.len() > 1_048_576u64 { return .Err("stdin prompt exceeds 1 MiB") }
+        if n == 0u64 { break }
+    }
+    let .Ok(text) = try buf.to_str() else { return .Err("stdin must be UTF-8") }
+    .Ok(text)
+}
+
+priv fn agent_option(mut opts: LiveOpts, flag: str, val: str) -> Result<bool, str> {
+    match flag {
+        "--checkpoint-db" | "--run-id" | "--resume" | "--approve" | "--deny" | "--require-approval" => checkpoint_option(mut opts.checkpoint, flag, val)?
+        "--session" | "--fork" => parse_session_flag(mut opts.session, flag, val)?
+        "--workspace" => opts.workspace = val.clone()
+        "--mode" => opts.mode = parse_agent_mode(val)?
+        "--max-steps" => {
+            let .Some(n) = parse_u64_strict(val) else { return .Err("invalid --max-steps integer") }
+            opts.max_steps = if n == 0u64 { 1u32 } else if n > 64u64 { 64u32 } else { n.to_u32() }
+        }
+        _ => return .Err("unknown agent option")
+    }
+    .Ok(true)
+}
+
+priv fn live_option(mut opts: LiveOpts, flag: str, val: str, agent: bool) -> Result<bool, str> {
+    match flag {
+        "--trace-db" => opts.trace_db = val.clone()
+        "--prompt" => opts.prompt = val.clone()
+        "--system" => opts.system = val.clone()
+        "--provider" => set_live_provider(mut opts, val)?
+        "--model" => opts.model = val.clone()
+        "--vault" => opts.vault = val.clone()
+        "--key-label" => opts.key_label = val.clone()
+        "--base-url" => opts.base_url = val.clone()
+        "--keep-alive" => opts.keep_alive = val.clone()
+        "--schema" => {
+            if val.trim().is_empty() { return .Err("--schema requires a JSON schema") }
+            opts.schema = val.clone()
+        }
+        "--max-validation-retries" => opts.validation_retries = parse_validation_retries(val)?
+        _ => {
+            if !agent { return .Err("unknown complete option") }
+            return agent_option(mut opts, flag, val)
+        }
+    }
+    .Ok(true)
+}
+
+priv fn prepare_live_input(mut opts: LiveOpts, agent: bool) -> Result<(), str> needs { std.sys.Stdio, std.sys.Clock } {
+    if agent && opts.workspace.trim().is_empty() { return .Err("agent requires --workspace <dir>") }
+    if opts.trace_payload && opts.trace_db.is_empty() { return .Err("--trace-payload requires --trace-db") }
+    if agent { checkpoint_validate(mut opts)? }
+    if opts.prompt == "-" { opts.prompt = stdin_prompt()? }
+    if opts.prompt.trim().is_empty() && (opts.checkpoint.path.is_empty() || opts.checkpoint.resume.is_empty()) { return .Err("command requires --prompt <text> or --prompt -") }
+    .Ok(())
+}
+
+priv fn parse_live_opts(args: [str], agent: bool) -> Result<LiveOpts, str> needs { std.sys.Stdio, std.sys.Clock } {
+    let opts = LiveOpts {}
+    let i: u64 = 0u64
+    while i < args.len {
+        let flag = args[i]
+        if flag == "--json" { i += 1u64; continue }
+        if flag == "--trace-payload" { opts.trace_payload = true; i += 1u64; continue }
+        if flag == "--stream" { opts.delivery = .Stream; i += 1u64; continue }
+        let _ = live_option(mut opts, flag, next_flag_val(args, i, flag)?, agent)?
+        i += 2u64
+    }
+    prepare_live_input(mut opts, agent)?
+    if !opts.keep_alive.is_empty() && opts.provider != .Ollama { return .Err("--keep-alive requires ollama") }
+    if !openvein.core.is_local_provider(opts.provider) {
+        if !opts.base_url.is_empty() { return .Err("cloud providers use fixed endpoints") }
+        if opts.model.trim().is_empty() { return .Err("cloud providers require --model") }
+    }
+    if opts.model.trim().is_empty() {
+        opts.model = if agent && opts.provider == .Mock { "mock-pi" } else { default_cli_model(opts.provider) }
+    }
+    if opts.base_url.trim().is_empty() {
+        opts.base_url = if opts.local_name.is_empty() { openvein.core.default_base_url(opts.provider) } else { local_base_url(opts.local_name) }
+    }
+    .Ok(opts)
+}
+
+priv fn live_router(opts: LiveOpts) -> Result<openvein.router.Router, str> needs { std.sys.Fs, std.sys.Env } {
+    let router = single_target_router(opts.provider, opts.model, opts.base_url)
+    router.config.trace_enabled = !opts.trace_db.is_empty()
+    router.config.trace_capture_payload = opts.trace_payload
+    router.config.max_validation_retries = opts.validation_retries
+    router.config.targets[0].keep_alive = opts.keep_alive.clone()
+    if openvein.core.is_local_provider(opts.provider) { return .Ok(move router) }
+    if opts.vault.trim().is_empty() || opts.key_label.trim().is_empty() {
+        return .Err("cloud providers require --vault and --key-label")
+    }
+    let .Some(pass) = std.sys.Env.var("OPENVEIN_VAULT_PASSPHRASE") else {
+        return .Err("OPENVEIN_VAULT_PASSPHRASE is required")
+    }
+    let exists = try { std.sys.Fs.exists(opts.vault.trim())? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .Err("cannot open vault") }
+    router.config.targets[0].vault_key_label = opts.key_label.clone()
+    let .Ok(key) = openvein.router.resolve_api_key(router.config.targets[0], opts.vault, pass) else {
+        return .Err("vault key unavailable")
+    }
+    router.config.targets[0].api_key_inline = move key
+    .Ok(move router)
+}
+
+priv fn cmd_keys_check(args: [str]) -> (i32, str) needs { std.sys.Fs, std.sys.Env } {
+    if args.len == 0u64 || args[0] != "check" { return cli_err(2i32, "invalid_args", "expected keys check") }
+    let opts = LiveOpts {}
+    let i = 1u64
+    while i < args.len {
+        let flag = args[i]
+        if flag == "--json" { i += 1u64; continue }
+        if flag != "--provider" && flag != "--vault" && flag != "--key-label" {
+            return cli_err(2i32, "invalid_args", "expected --provider --vault --key-label")
+        }
+        if i + 1u64 >= args.len || live_option(mut opts, flag, args[i + 1u64], false) is .Err(_) {
+            return cli_err(2i32, "invalid_args", "invalid key check options")
+        }
+        i += 2u64
+    }
+    if openvein.core.is_local_provider(opts.provider) {
+        return cli_err(2i32, "invalid_args", "keys check requires --provider <cloud provider>")
+    }
+    match live_router(opts) {
+        .Ok(_) => (0i32, "{\"ok\":true,\"configured\":true}")
+        .Err(reason) => cli_err(1i32, "key_unavailable", reason)
+    }
+}
+
+priv fn stream_event(kind: str, text: str, name: str, ok: Option<bool>) -> bool needs { std.sys.Stdio } {
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.field_str("event", kind)
+    if !text.is_empty() { w.field_str("text", text) }
+    if !name.is_empty() { w.field_str("name", name) }
+    if ok is .Some(success) { w.field_bool("ok", success) }
+    w.end_object()
+    let line = "${w.finish()}\n"
+    let result = try std.sys.Stdio.write_out(std.bytes.of_str(line))
+    result is .Ok(_)
+}
+
+priv fn stream_chunk(c: openvein.core.StreamChunk) -> bool needs { std.sys.Stdio } {
+    c.delta_text.is_empty() || stream_event("text", c.delta_text, "", .None)
+}

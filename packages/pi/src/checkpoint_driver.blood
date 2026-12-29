@@ -1,0 +1,209 @@
+namespace openvein.pi
+
+priv fn durable_new_step(
+    mut db: CheckpointStore,
+    mut state: DurableState,
+    cfg: PiAgentConfig,
+    tools: [openvein.core.ToolDef],
+    mut router: openvein.router.Router,
+    respond: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    if check_budget_ceilings(cfg, state.steps, state.total_usage) is .Some(stop) {
+        state.finished = .Some(stop)
+        return checkpoint_event(mut db, mut state, "RunFinished", "")
+    }
+    if state.steps > 0u32 {
+        let msgs = poll_steering(mut state.config.steering)?
+        for m in msgs { state.messages.push(m.clone()) }
+    }
+    let _ = agent_maybe_compact(cfg, mut state.messages, mut state.compactions)
+    let req = agent_step_request(cfg, state.messages.view_of(), tools, false)
+    let cancelled = false
+    let response = agent_dispatch_step(mut router, req, respond, agent_noop_event, mut cancelled)
+    let .Ok(resp) = response else { return .Err("model call failed, resume from last checkpoint") }
+    agent_add_usage(mut state.total_usage, resp.usage)
+    state.steps += 1u32
+    let text = openvein.router.redact_text(resp.content)
+    if resp.tool_calls.is_empty() || !text.is_empty() { state.last_text = text.clone() }
+    if resp.tool_calls.is_empty() {
+        state.messages.push(openvein.core.msg_assistant(text))
+        state.finished = .Some(.Completed)
+    } else if check_budget_ceilings(cfg, state.steps, state.total_usage) is .Some(stop) {
+        state.finished = .Some(stop)
+    } else {
+        check_checkpoint_calls(cfg, resp.tool_calls.view_of())?
+        state.calls = resp.tool_calls.clone()
+        state.messages.push(openvein.core.msg_assistant_tools(text, state.calls))
+    }
+    checkpoint_event(mut db, mut state, "LlmCompleted", "")?
+    .Ok(())
+}
+
+priv fn check_checkpoint_calls(cfg: PiAgentConfig, calls: [openvein.core.ToolCall]) -> Result<(), str> {
+    if calls.len > agent_effective_max_tool_calls(cfg).to_u64() {
+        return .Err("too many tool calls to checkpoint")
+    }
+    for call in calls {
+        if !agent_is_safe_call_id(call.id) { return .Err("invalid checkpoint call ID") }
+        let raw = hook_unescape_json(call.arguments_json)
+        if raw != openvein.router.redact_text(raw) { return .Err("credential-like argument cannot be persisted") }
+    }
+    .Ok(())
+}
+
+priv fn durable_authorize(
+    mut db: CheckpointStore,
+    mut state: DurableState,
+    cfg: PiAgentConfig,
+    tools: [openvein.core.ToolDef],
+    approvals: [openvein.core.ToolApprovalDecision],
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    if state.next_call > 0u64 || !state.decisions.is_empty() { return .Ok(()) }
+    if state.pending.is_empty() {
+        state.pending = approvals_for_step(cfg, tools, state.calls.view_of())
+        if state.pending.is_empty() { return .Ok(()) }
+        checkpoint_event(mut db, mut state, "ApprovalRequested", "")?
+    }
+    if approvals.is_empty() { return .Ok(()) }
+    if !approvals_complete(state.pending.view_of(), approvals) { return .Err("decisions must match the pending calls exactly") }
+    for approval in approvals {
+        let d = approval.clone()
+        d.reason = hook_clean_reason(approval.reason)
+        state.decisions.push(move d)
+    }
+    state.pending.clear()
+    checkpoint_event(mut db, mut state, "ApprovalResolved", "")?
+    .Ok(())
+}
+
+priv fn durable_call(
+    mut db: CheckpointStore,
+    mut state: DurableState,
+    cfg: PiAgentConfig,
+    tools: [openvein.core.ToolDef],
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let n = state.next_call
+    let call = state.calls[n].clone()
+    let max_calls = agent_effective_max_tool_calls(cfg)
+    let ids: Vec<str> = []
+    for c in state.calls.view_of()[0u64..n] {
+        if agent_is_safe_call_id(c.id) { ids.push(c.id.trim().clone()) }
+    }
+    let key = ""
+    if agent_precheck_call(call, n.to_u32(), max_calls, ids.view_of()) is .Some(reason) {
+        state.rejected += 1u32
+        agent_append_tool_message(mut state.messages, call, false, reason, cfg.max_tool_output_bytes)
+    } else {
+        key = tool_idempotency_key(cfg.session_id, state.steps, call.id)
+        reserve_effect(mut db, cfg.session_id, key)?
+        let valid = agent_exec_single_call(cfg, tools, call, host_handler, mut state.messages, mut state.executed, mut state.rejected, state.decisions.view_of())
+        if valid { state.valid += 1u32 }
+    }
+    advance_checkpoint_call(mut state)
+    checkpoint_event(mut db, mut state, "ToolExecuted", key)
+}
+
+priv fn advance_checkpoint_call(mut state: DurableState) {
+    state.next_call += 1u64
+    if state.next_call == state.calls.len() {
+        state.invalid_streak = if state.valid > 0u32 { 0u32 } else { state.invalid_streak + 1u32 }
+        if state.invalid_streak >= AGENT_MAX_INVALID_TOOL_STREAK { state.finished = .Some(.InvalidToolLoop) }
+        state.calls.clear()
+        state.decisions.clear()
+        state.next_call = 0u64
+        state.valid = 0u32
+    }
+}
+
+priv fn durable_drive(
+    mut router: openvein.router.Router,
+    mut db: CheckpointStore,
+    move snapshot: DurableState,
+    approvals: [openvein.core.ToolApprovalDecision],
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+    respond: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> Result<PiAgentResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    let state = move snapshot
+    if !approvals.is_empty() && state.pending.is_empty() { return .Err("no pending approval") }
+    let cfg = durable_restore_config(state.config)
+    let tools = collect_active_tools(cfg)
+    if !approvals.is_empty() { durable_authorize(mut db, mut state, cfg, tools.view_of(), approvals)? }
+    loop {
+        if state.finished is .Some(reason) {
+            return .Ok(durable_result(move state, reason))
+        }
+        if state.calls.is_empty() {
+            durable_new_step(mut db, mut state, cfg, tools.view_of(), mut router, respond)?
+            continue
+        }
+        durable_authorize(mut db, mut state, cfg, tools.view_of(), [])?
+        if !state.pending.is_empty() { return .Ok(durable_result(move state, .NeedsApproval)) }
+        durable_call(mut db, mut state, cfg, tools.view_of(), host_handler)?
+    }
+}
+
+pub fn run_durable_agent_with_mock(
+    mut router: openvein.router.Router,
+    mut db: CheckpointStore,
+    cfg: PiAgentConfig,
+    prompt: str,
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+    respond: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> Result<PiAgentResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    let state = durable_start(cfg, prompt)?
+    checkpoint_event(mut db, mut state, "RunStarted", "")?
+    durable_drive(mut router, mut db, move state, [], host_handler, respond)
+}
+
+pub fn run_durable_agent(
+    mut router: openvein.router.Router,
+    cfg: PiAgentConfig,
+    prompt: str,
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+) -> Result<PiAgentResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+    let db = CheckpointStore.open(cfg.checkpoint_db_path)?
+    defer CheckpointStore.close(move db)
+    run_durable_agent_with_mock(mut router, mut db, cfg, prompt, host_handler, agent_unused_mock)
+}
+
+pub fn resume_durable_agent_with_mock(
+    mut router: openvein.router.Router,
+    mut db: CheckpointStore,
+    run_id: str,
+    approvals: [openvein.core.ToolApprovalDecision],
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+    respond: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> Result<PiAgentResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    resume_durable_agent_checked(mut router, mut db, run_id, approvals, |_saved| { .Ok(()) }, host_handler, respond)
+}
+
+/// Validate the saved configuration before returning results or running tools.
+/// The guard sees the same decoded snapshot that the driver will use.
+pub fn resume_durable_agent_checked(
+    mut router: openvein.router.Router,
+    mut db: CheckpointStore,
+    run_id: str,
+    approvals: [openvein.core.ToolApprovalDecision],
+    check_config: (DurableConfig) -> Result<(), str>,
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+    respond: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> Result<PiAgentResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    let state = load_run_state(mut db, run_id)?
+    check_config(state.config)?
+    if state.finished is .Some(reason) {
+        if !approvals.is_empty() { return .Err("run already finished") }
+        return .Ok(durable_result(move state, reason))
+    }
+    durable_drive(mut router, mut db, move state, approvals, host_handler, respond)
+}
+
+pub fn resume_durable_agent(
+    mut router: openvein.router.Router,
+    mut db: CheckpointStore,
+    run_id: str,
+    approvals: [openvein.core.ToolApprovalDecision],
+    host_handler: (openvein.core.ToolCall) -> Result<str, str>,
+) -> Result<PiAgentResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    resume_durable_agent_with_mock(mut router, mut db, run_id, approvals, host_handler, agent_unused_mock)
+}

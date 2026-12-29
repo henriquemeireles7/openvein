@@ -1,0 +1,21 @@
+namespace openvein.cli
+
+test "cli: rerank ranks mock documents and validates flags" {
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["rerank", "--query", "blood router", "--doc", "cats", "--doc", "blood router", "--top-n", "1", "--json"]
+        let (code, out) = run_cli(args.view_of())
+        assert code == 0i32
+        assert out.starts_with("{\"ok\":true,\"provider\":\"mock\",\"model\":\"mock-rerank\",\"results\":[{\"index\":1,\"score\":1")
+        let text: Vec<str> = ["rerank", "--query", "blood", "--doc", "blood\nbank", "--doc", "x"]
+        let (tcode, tout) = run_cli(text.view_of())
+        assert tcode == 0i32 && tout.starts_with("0\t1") && tout.contains("bloodbank") && tout.contains("\n1\t0")
+        let no_docs: Vec<str> = ["rerank", "--query", "q"]
+        assert run_cli(no_docs.view_of()).0 == 2i32
+        let cloud: Vec<str> = ["rerank", "--query", "q", "--doc", "d", "--provider", "cohere"]
+        assert run_cli(cloud.view_of()).0 == 2i32
+        let pinned: Vec<str> = ["rerank", "--query", "q", "--doc", "d", "--provider", "jina", "--model", "m", "--base-url", "https://evil.example"]
+        assert run_cli(pinned.view_of()).0 == 2i32
+        let missing_key: Vec<str> = ["rerank", "--query", "q", "--doc", "d", "--provider", "cohere", "--model", "rerank-v3.5"]
+        assert run_cli(missing_key.view_of()).0 == 1i32
+    }
+}

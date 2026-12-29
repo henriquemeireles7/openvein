@@ -1,0 +1,508 @@
+namespace openvein.core
+
+// ---------------------------------------------------------------------------
+// Bounded JSON Repair Before Schema Validation (caps: [])
+// ---------------------------------------------------------------------------
+// Runs only on a reply that already failed strict validation, so clean replies
+// pay nothing. One scan drops trailing commas outside strings; one validation
+// pass in repair mode (VFail.repair) then turns whole-number strings in
+// integer/number fields into numbers and case-insensitive enum matches into the
+// canonical value, so the output is validated by the same pass that fixed it.
+// Every edit is reported. Fields are never invented or dropped, and an ambiguous value (an
+// enum that folds to two members, a padded or partial number, anything under
+// anyOf/oneOf) is left for the validator to reject.
+
+/// Largest candidate the repair pass will touch; bigger replies are validated as-is.
+pub const JSON_REPAIR_MAX_BYTES: u64 = 1_048_576u64
+
+priv const RP_SEG_PROP: u8 = 0u8
+priv const RP_SEG_INDEX: u8 = 1u8
+priv const RP_SEG_KEY: u8 = 2u8
+priv const RP_FOLD_AMBIG_BIT: u32 = 0x8000_0000u32
+priv const RP_FOLD_IDX_MASK: u32 = 0x7fff_ffffu32
+
+/// What one repair edit changed.
+@derive(Copy, Eq, Show)
+pub enum CoercionKind {
+    TrailingComma,
+    NumericString,
+    EnumCase,
+}
+
+/// One repair edit and the JSON pointer of the value (or container) it touched.
+@derive(Eq, Show)
+pub struct Coercion {
+    pub pointer: str = "$"
+    pub kind: CoercionKind
+}
+
+/// A repaired JSON payload and the edits that produced it (empty when none were needed).
+@derive(Eq, Show)
+pub struct RepairedOutput {
+    pub content: str = ""
+    pub coercions: Vec<Coercion> = []
+}
+
+priv struct RepairEdit {
+    lo: u64
+    hi: u64 = 0u64
+    text: str = ""
+    unquote: bool = false
+}
+
+priv struct CommaFrame {
+    is_obj: bool
+    index: u64 = 0u64
+    key_lo: u64 = 0u64
+    key_hi: u64 = 0u64
+}
+
+priv struct PathSeg {
+    kind: u8
+    n: u64 = 0u64
+    key: str = ""
+}
+
+@derive(Copy, Eq)
+priv struct FoldEnumCache {
+    enum_lo: u64
+    ht_lo: u32 = 0u32
+    ht_mask: u32 = 0u32
+}
+
+priv struct RepairLog {
+    edits: Vec<RepairEdit> = []
+    coercions: Vec<Coercion> = []
+    path: Vec<PathSeg> = []
+    fold_caches: Vec<FoldEnumCache> = []
+    fold_ht: Vec<u32> = []
+}
+
+@inline
+priv fn rp_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+// Index just past the closing quote of the string opening at `i`, or `bs.len + 1` when unterminated.
+priv fn rp_string_end(bs: [u8], i: u64) -> u64 {
+    let j = i + 1u64
+    while j < bs.len {
+        let at = std.bytes.find_byte2(bs, j, bs.len, '"', 92u8)
+        if at >= bs.len { break }
+        if bs[at] == '"' { return at + 1u64 }
+        j = at + 2u64
+    }
+    bs.len + 1u64
+}
+
+priv fn rp_next_sig(bs: [u8], from: u64) -> u8 {
+    let i = from
+    while i < bs.len && rp_is_ws(bs[i]) { i += 1u64 }
+    if i < bs.len { bs[i] } else { 0u8 }
+}
+
+// Cheap pre-check that ignores strings: without a `,` followed by `}` or `]`
+// there is no trailing comma, so the full scan is skipped.
+priv fn may_have_trailing_comma(bs: [u8]) -> bool {
+    let i = std.bytes.find_byte(bs, 0u64, bs.len, ',')
+    while i < bs.len {
+        let next = rp_next_sig(bs, i + 1u64)
+        if next == '}' || next == ']' { return true }
+        i = std.bytes.find_byte(bs, i + 1u64, bs.len, ',')
+    }
+    false
+}
+
+priv fn rp_decode_key(raw: [u8]) -> str {
+    let p = std.json.Pull.new(raw)
+    let key = try { p.read_str()? } catch { std.json.Bad { .. } => "?" }
+    key
+}
+
+priv fn comma_container_pointer(bs: [u8], stack: [CommaFrame]) -> str {
+    let out = "$"
+    let k: u64 = 0u64
+    while k + 1u64 < stack.len {
+        let f = stack[k]
+        if f.is_obj {
+            out = "${out}${pointer_key_segment(rp_decode_key(bs[f.key_lo..f.key_hi]))}"
+        } else {
+            out = "${out}[${f.index}]"
+        }
+        k += 1u64
+    }
+    out
+}
+
+priv fn note_key(mut stack: Vec<CommaFrame>, expect_key: bool, lo: u64, hi: u64) -> bool {
+    let top = stack.len()
+    if top == 0u64 || !expect_key || !stack[top - 1u64].is_obj { return expect_key }
+    stack[top - 1u64].key_lo = lo
+    stack[top - 1u64].key_hi = hi
+    false
+}
+
+// A comma is trailing when the next significant byte closes the container and
+// the previous one is a value (not `[`, `{` or another comma).
+priv fn on_comma(bs: [u8], i: u64, prev: u8, mut stack: Vec<CommaFrame>, mut log: RepairLog) -> bool {
+    let next = rp_next_sig(bs, i + 1u64)
+    let top = stack.len()
+    if (next == '}' || next == ']') && prev != '[' && prev != '{' && prev != ',' {
+        log.edits.push(RepairEdit { lo: i, hi: i + 1u64 })
+        log.coercions.push(Coercion { pointer: comma_container_pointer(bs, stack.view_of()), kind: .TrailingComma })
+        return false
+    }
+    if top == 0u64 { return false }
+    if stack[top - 1u64].is_obj { return true }
+    stack[top - 1u64].index += 1u64
+    false
+}
+
+// Records each trailing comma as a one-byte deletion; false means the
+// candidate nests deeper than the validator allows or is not balanced.
+priv fn scan_trailing_commas(bs: [u8], mut log: RepairLog) -> bool {
+    let stack: Vec<CommaFrame> = []
+    let expect_key = false
+    let prev: u8 = 0u8
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b == '"' {
+            let j = rp_string_end(bs, i)
+            if j > bs.len { return false }
+            expect_key = note_key(mut stack, expect_key, i, j)
+            prev = b
+            i = j
+            continue
+        }
+        if b == '{' || b == '[' {
+            stack.push(CommaFrame { is_obj: b == '{' })
+            if stack.len() > JSON_SCHEMA_MAX_DEPTH + 1u64 { return false }
+            expect_key = b == '{'
+        } else if b == '}' || b == ']' {
+            if stack.is_empty() { return false }
+            stack.truncate(stack.len() - 1u64)
+            expect_key = false
+        } else if b == ',' {
+            expect_key = on_comma(bs, i, prev, mut stack, mut log)
+        }
+        if !rp_is_ws(b) { prev = b }
+        i += 1u64
+    }
+    stack.is_empty()
+}
+
+priv fn rp_digits(bs: [u8], from: u64) -> u64 {
+    let i = from
+    while i < bs.len && bs[i] >= '0' && bs[i] <= '9' { i += 1u64 }
+    i
+}
+
+priv fn rp_int_end(bs: [u8], from: u64) -> u64 {
+    if from >= bs.len { return from }
+    if bs[from] == '0' { return from + 1u64 }
+    rp_digits(bs, from)
+}
+
+priv fn rp_exp_end(bs: [u8], from: u64) -> u64 {
+    if from >= bs.len || (bs[from] != 'e' && bs[from] != 'E') { return from }
+    let i = from + 1u64
+    if i < bs.len && (bs[i] == '+' || bs[i] == '-') { i += 1u64 }
+    let end = rp_digits(bs, i)
+    if end == i { return from }
+    end
+}
+
+/// Whole-string RFC 8259 number check; `int_only` also refuses a fraction or exponent.
+priv fn is_whole_json_number(bs: [u8], int_only: bool) -> bool {
+    let i: u64 = if bs.len > 0u64 && bs[0u64] == '-' { 1u64 } else { 0u64 }
+    let int_end = rp_int_end(bs, i)
+    if int_end == i { return false }
+    if int_end == bs.len { return true }
+    if int_only { return false }
+    let end = int_end
+    if bs[end] == '.' {
+        let frac_end = rp_digits(bs, end + 1u64)
+        if frac_end == end + 1u64 { return false }
+        end = frac_end
+    }
+    rp_exp_end(bs, end) == bs.len
+}
+
+@inline
+priv fn rp_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ascii_fold_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        if rp_lower(a[i]) != rp_lower(b[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+priv fn ascii_fold_hash(bs: [u8]) -> u64 {
+    let h = FNV1A_64_OFFSET_BASIS
+    let i: u64 = 0u64
+    while i < bs.len {
+        h = (h ^ rp_lower(bs[i]).to_u64()).wrapping_mul(FNV1A_64_PRIME)
+        i += 1u64
+    }
+    h = h ^ (h >> 33u64)
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccdu64)
+    h ^ (h >> 33u64)
+}
+
+priv fn find_fold_cache_pos(caches: [FoldEnumCache], enum_lo: u64) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi = caches.len
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let cur = caches[mid].enum_lo
+        if cur == enum_lo { return (true, mid) }
+        if cur < enum_lo { lo = mid + 1u64 } else { hi = mid }
+    }
+    (false, lo)
+}
+
+priv fn insert_fold_cache(mut caches: Vec<FoldEnumCache>, pos: u64, entry: FoldEnumCache) {
+    caches.push(entry)
+    let i = caches.len() - 1u64
+    while i > pos {
+        caches[i] = caches[i - 1u64]
+        i -= 1u64
+    }
+    caches[pos] = entry
+}
+
+priv fn count_str_enums(sch: CompiledSchema, lo: u64, hi: u64) -> u64 {
+    let count: u64 = 0u64
+    let i = lo
+    while i < hi {
+        if sch.enums[i].is_str { count += 1u64 }
+        i += 1u64
+    }
+    count
+}
+
+priv fn insert_fold_enum_slot(sch: CompiledSchema, mut ht: Vec<u32>, base: u64, mask: u64, ei: u64) {
+    let text: [u8] = sch.enums[ei].text
+    let slot = ascii_fold_hash(text) & mask
+    loop {
+        let entry = ht[base + slot]
+        if entry == 0u32 {
+            ht[base + slot] = (ei + 1u64).to_u32()
+            return
+        }
+        let existing = ((entry & RP_FOLD_IDX_MASK) - 1u32).to_u64()
+        if ascii_fold_eq(sch.enums[existing].text, text) {
+            ht[base + slot] = entry | RP_FOLD_AMBIG_BIT
+            return
+        }
+        slot = (slot + 1u64) & mask
+    }
+}
+
+priv fn build_fold_cache(sch: CompiledSchema, n: SchemaNode, mut log: RepairLog) -> FoldEnumCache {
+    let str_count = count_str_enums(sch, n.enum_lo, n.enum_hi)
+    if str_count == 0u64 { return FoldEnumCache { enum_lo: n.enum_lo } }
+    let cap = next_hash_cap(str_count)
+    let mask = cap - 1u64
+    let base = reserve_zero_slots(mut log.fold_ht, cap)
+    let ei = n.enum_lo
+    while ei < n.enum_hi {
+        if sch.enums[ei].is_str {
+            insert_fold_enum_slot(sch, mut log.fold_ht, base, mask, ei)
+        }
+        ei += 1u64
+    }
+    FoldEnumCache { enum_lo: n.enum_lo, ht_lo: base.to_u32(), ht_mask: mask.to_u32() }
+}
+
+priv fn get_or_build_fold_cache(sch: CompiledSchema, n: SchemaNode, mut log: RepairLog) -> FoldEnumCache {
+    let (found, pos) = find_fold_cache_pos(log.fold_caches.view_of(), n.enum_lo)
+    if found { return log.fold_caches[pos] }
+    let entry = build_fold_cache(sch, n, mut log)
+    insert_fold_cache(mut log.fold_caches, pos, entry)
+    entry
+}
+
+priv fn lookup_fold_cache(sch: CompiledSchema, ht: [u32], cache: FoldEnumCache, s: [u8]) -> Option<u64> {
+    if cache.ht_mask == 0u32 { return .None }
+    let base = cache.ht_lo.to_u64()
+    let mask = cache.ht_mask.to_u64()
+    let slot = ascii_fold_hash(s) & mask
+    loop {
+        let entry = ht[base + slot]
+        if entry == 0u32 { return .None }
+        let ei = ((entry & RP_FOLD_IDX_MASK) - 1u32).to_u64()
+        if ascii_fold_eq(sch.enums[ei].text, s) {
+            if (entry & RP_FOLD_AMBIG_BIT) != 0u32 || std.bytes.eq(sch.enums[ei].text, s) {
+                return .None
+            }
+            return .Some(ei)
+        }
+        slot = (slot + 1u64) & mask
+    }
+}
+
+// The single string enum member `s` folds to; none on an exact hit or a tie.
+priv fn unique_enum_fold(sch: CompiledSchema, n: SchemaNode, s: [u8]) -> Option<u64> {
+    let hit: Option<u64> = .None
+    let i = n.enum_lo
+    while i < n.enum_hi {
+        let e = sch.enums[i]
+        if e.is_str && std.bytes.eq(e.text, s) { return .None }
+        if e.is_str && ascii_fold_eq(e.text, s) {
+            if hit is .Some(_) { return .None }
+            hit = .Some(i)
+        }
+        i += 1u64
+    }
+    hit
+}
+
+priv fn unique_enum_fold_cached(sch: CompiledSchema, n: SchemaNode, s: [u8], mut log: RepairLog) -> Option<u64> {
+    if n.enum_hi - n.enum_lo <= JS_INDEX_THRESHOLD {
+        return unique_enum_fold(sch, n, s)
+    }
+    let cache = get_or_build_fold_cache(sch, n, mut log)
+    lookup_fold_cache(sch, log.fold_ht.view_of(), cache, s)
+}
+
+priv fn repair_pointer(sch: CompiledSchema, path: [PathSeg]) -> str {
+    let out = "$"
+    for seg in path {
+        if seg.kind == RP_SEG_PROP {
+            out = "${out}${pointer_key_segment(sch.props[seg.n].key)}"
+        } else if seg.kind == RP_SEG_INDEX {
+            out = "${out}[${seg.n}]"
+        } else {
+            out = "${out}${pointer_key_segment(seg.key)}"
+        }
+    }
+    out
+}
+
+priv fn log_coercion(sch: CompiledSchema, mut log: RepairLog, move edit: RepairEdit, kind: CoercionKind) {
+    log.edits.push(move edit)
+    log.coercions.push(Coercion { pointer: repair_pointer(sch, log.path.view_of()), kind: kind })
+}
+
+priv fn fix_path_pop(mut log: RepairLog) {
+    log.path.truncate(log.path.len() - 1u64)
+}
+
+@inline
+priv fn numeric_target(n: SchemaNode) -> bool {
+    n.types != 0u16 && (n.types & TM_STR) == 0u16 && (n.types & (TM_NUMBER | TM_INTEGER)) != 0u16
+}
+
+priv fn numeric_string_ok(sch: CompiledSchema, n: SchemaNode, raw: [u8], mut err: VFail) -> bool {
+    let int_only = (n.types & TM_NUMBER) == 0u16
+    let inner = raw[1u64..raw.len - 1u64]
+    let plain = std.bytes.find_byte(inner, 0u64, inner.len, 92u8) >= inner.len
+    if !plain || !is_whole_json_number(inner, int_only) { return set_fail(mut err, VC_TYPE, type_mask_names(n.types)) }
+    check_number_raw(sch, n, inner, int_only, mut err)
+}
+
+// Repair mode, string in a numeric field: accepted (and recorded as an unquote
+// edit) only when the whole string is a valid number that meets the schema.
+priv fn fix_numeric_string(mut p: std.json.Pull, sch: CompiledSchema, n: SchemaNode, mut err: VFail) -> bool fails { std.json.Bad } {
+    let lo = p.offset()
+    if !numeric_string_ok(sch, n, p.read_raw()?, mut err) { return false }
+    log_coercion(sch, mut err.fix, RepairEdit { lo: lo, unquote: true }, .NumericString)
+    true
+}
+
+// Repair mode, enum miss: accepted when `s` case-folds to exactly one member.
+priv fn fix_enum_case(sch: CompiledSchema, n: SchemaNode, s: [u8], lo: u64, mut err: VFail) -> bool {
+    let .Some(ei) = unique_enum_fold_cached(sch, n, s, mut err.fix) else { return false }
+    log_coercion(sch, mut err.fix, RepairEdit { lo: lo, text: std.json.encode(sch.enums[ei].text) }, .EnumCase)
+    true
+}
+
+// Splices `edits` into `src[lo..hi]`. Comma edits carry exact offsets; value
+// edits (`seek`) carry the offset where the validator met the value, so the
+// string literal is found from there.
+priv fn apply_edits(src: str, lo: u64, hi: u64, edits: [RepairEdit], seek: bool) -> str {
+    let bs: [u8] = src
+    let out = std.text.Builder.with_capacity(hi - lo + 16u64)
+    let at = lo
+    for ed in edits {
+        let a = if seek { std.bytes.find_byte(bs, lo + ed.lo, hi, '"') } else { lo + ed.lo }
+        let b = if seek { rp_string_end(bs, a) } else { lo + ed.hi }
+        out.push_str_range(src, at, a - at)
+        if ed.unquote { out.push_str_range(src, a + 1u64, b - a - 2u64) } else { out.push_str(ed.text) }
+        at = b
+    }
+    out.push_str_range(src, at, hi - at)
+    out.finish()
+}
+
+priv fn validate_object_repaired(raw: str, s: u64, e: u64) -> Result<RepairedOutput, ValidationError> {
+    let bs: [u8] = raw
+    let first = match validate_json_object_bytes(bs[s..e]) {
+        .Ok(_) => return .Ok(RepairedOutput { content: raw[s..e].clone() })
+        .Err(err) => err
+    }
+    let log = RepairLog {}
+    if e - s > JSON_REPAIR_MAX_BYTES || !scan_trailing_commas(bs[s..e], mut log) || log.edits.is_empty() {
+        return .Err(first)
+    }
+    let fixed = apply_edits(raw, s, e, log.edits.view_of(), false)
+    let _ = validate_json_object_bytes(fixed)?
+    .Ok(RepairedOutput { content: move fixed, coercions: move log.coercions })
+}
+
+// Repair-mode validation of `src[lo..hi]`: one pass that both validates and
+// records the numeric/enum edits; the edits are then spliced in.
+priv fn coerce_and_validate(src: str, lo: u64, hi: u64, sch: CompiledSchema, mut coercions: Vec<Coercion>) -> Result<str, ValidationError> {
+    let bs: [u8] = src
+    let err = VFail { repair: true }
+    let _ = validate_candidate_with(bs[lo..hi], sch, mut err)?
+    coercions.append_move(move err.fix.coercions)
+    if err.fix.edits.is_empty() { return .Ok(src[lo..hi].clone()) }
+    .Ok(apply_edits(src, lo, hi, err.fix.edits.view_of(), true))
+}
+
+priv fn validate_schema_repaired(raw: str, s: u64, e: u64, schema_json: str) -> Result<RepairedOutput, ValidationError> {
+    if s >= e { return .Err(not_json_error("empty JSON payload")) }
+    let sch = match compile_schema(schema_json) {
+        .Ok(c) => c
+        .Err(msg) => return .Err(schema_error(msg))
+    }
+    let bs: [u8] = raw
+    let first = match validate_candidate_schema(bs[s..e], sch) {
+        .Ok(_) => return .Ok(RepairedOutput { content: raw[s..e].clone() })
+        .Err(err) => err
+    }
+    if e - s > JSON_REPAIR_MAX_BYTES { return .Err(first) }
+    let log = RepairLog {}
+    if may_have_trailing_comma(bs[s..e]) && !scan_trailing_commas(bs[s..e], mut log) { return .Err(first) }
+    let coercions = move log.coercions
+    if log.edits.is_empty() {
+        let content = coerce_and_validate(raw, s, e, sch, mut coercions)?
+        return .Ok(RepairedOutput { content: move content, coercions: move coercions })
+    }
+    let unfixed = apply_edits(raw, s, e, log.edits.view_of(), false)
+    let content = coerce_and_validate(unfixed, 0u64, unfixed.len(), sch, mut coercions)?
+    .Ok(RepairedOutput { content: move content, coercions: move coercions })
+}
+
+/// Same contract as `validate_structured_output_detailed`, plus one bounded
+/// repair pass for a reply that fails strict validation. The repaired payload
+/// is re-validated; `coercions` lists every edit (empty for a clean reply).
+pub fn validate_structured_output_repaired(raw: str, fmt: ResponseFormat) -> Result<RepairedOutput, ValidationError> {
+    if fmt is .Text { return .Ok(RepairedOutput { content: raw.clone() }) }
+    let bs: [u8] = raw
+    let (s, e) = strip_markdown_fence_bounds(bs)
+    match fmt {
+        .JsonSchema { name: _, schema_json, strict: _ } => validate_schema_repaired(raw, s, e, schema_json)
+        _ => validate_object_repaired(raw, s, e)
+    }
+}

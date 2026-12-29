@@ -1,0 +1,112 @@
+namespace openvein.router
+
+pub const MAX_RETRY_AFTER_MS: u64 = 86_400_000u64
+
+@inline
+pub fn parse_retry_after_ms(raw: str, now_unix_ms: i64) -> u64 {
+    bloodkit.resilience.parse_retry_after_ms(raw.trim(), now_unix_ms, MAX_RETRY_AFTER_MS)
+}
+
+// One record per configured vault label. Never retain a resolved credential.
+priv struct KeyHealth {
+    target: u64
+    label: str
+    used: u64 = 0u64
+    cooldown_until_ms: i64 = 0i64
+    failures: u64 = 0u64
+}
+
+priv fn pool_error(provider: openvein.core.ProviderKind) -> openvein.core.RouterError {
+    openvein.core.make_router_err("invalid_key_pool", "supply up to 32 unique nonempty labels with weights 1 through 100", provider, 400u16, false)
+}
+
+priv fn valid_label_pool(pool: [openvein.core.KeyLabel]) -> bool {
+    if pool.len > 32u64 { return false }
+    let i = 0u64
+    for entry in pool {
+        if entry.label.trim().is_empty() || entry.label.len() > 128u64 || entry.label != entry.label.trim() { return false }
+        if entry.weight == 0u64 || entry.weight > 100u64 { return false }
+        for earlier in pool[..i] {
+            if entry.label == earlier.label { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn key_health_index(mut health: Vec<KeyHealth>, idx: u64, label: str) -> u64 {
+    let i = 0u64
+    for entry in health {
+        if entry.target == idx && entry.label == label { return i }
+        i += 1u64
+    }
+    health.push(KeyHealth { target: idx, label: label.clone() })
+    i
+}
+
+// Keep health only for currently configured labels if a host rotates its vault.
+priv fn prune_keys(mut health: Vec<KeyHealth>, idx: u64, pool: [openvein.core.KeyLabel]) {
+    let i = 0u64
+    let kept = 0u64
+    while i < health.len() {
+        let keep = health[i].target != idx
+        if !keep {
+            for entry in pool {
+                if health[i].label == entry.label { keep = true; break }
+            }
+        }
+        if keep {
+            if kept != i { health[kept] = health[i].clone() }
+            kept += 1u64
+        }
+        i += 1u64
+    }
+    while health.len() > kept { let _ = try health.pop() }
+}
+
+priv fn choose_key(mut health: Vec<KeyHealth>, idx: u64, mut target: openvein.core.RouteTarget, now: i64)
+    -> Result<u64, openvein.core.RouterError>
+{
+    let pool = target.api_key_pool.view_of()
+    if !valid_label_pool(pool) || (!pool.is_empty() && !target.api_key_inline.is_empty()) { return .Err(pool_error(target.provider)) }
+    if !health.is_empty() { prune_keys(mut health, idx, pool) }
+    if pool.is_empty() { return .Ok(health.len()) }
+    let best = -1.0
+    let chosen = 0u64
+    let earliest = now + MAX_RETRY_AFTER_MS.to_i64()
+    for entry in pool {
+        let i = key_health_index(mut health, idx, entry.label)
+        let h = health[i]
+        if h.cooldown_until_ms > now {
+            earliest = std.num.min(earliest, h.cooldown_until_ms)
+            continue
+        }
+        let score = entry.weight.to_f64() / ((1.0 + h.used.to_f64()) * (1.0 + h.failures.to_f64()))
+        if score > best {
+            best = score
+            chosen = i
+        }
+    }
+    if best < 0.0 {
+        let err = openvein.core.make_router_err("pool_cooling", "all provider keys are cooling down", target.provider, 429u16, true)
+        err.retry_after_ms = (earliest - now).to_u64()
+        return .Err(move err)
+    }
+    target.vault_key_label = health[chosen].label.clone()
+    health[chosen].used += 1u64
+    .Ok(chosen)
+}
+
+priv fn record_key_result(mut health: Vec<KeyHealth>, i: u64, res: Result<openvein.core.CompletionResponse, openvein.core.RouterError>, now: i64) {
+    if i >= health.len() { return }
+    match res {
+        .Ok(_) => health[i].failures = 0u64
+        .Err(e) => {
+            health[i].failures = std.num.min(4u64, health[i].failures + 1u64)
+            if e.status == 429u16 {
+                let ms = if e.retry_after_ms == 0u64 { 1000u64 } else { std.num.min(MAX_RETRY_AFTER_MS, e.retry_after_ms) }
+                health[i].cooldown_until_ms = now + ms.to_i64()
+            }
+        }
+    }
+}

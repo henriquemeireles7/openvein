@@ -1,0 +1,574 @@
+namespace openvein.pi
+
+// ---------------------------------------------------------------------------
+// Jailed Read-Only Search Tools: `glob` (file names) and `grep` (literal text)
+// ---------------------------------------------------------------------------
+//
+// Both tools resolve their base through `resolve_workspace_path`, never follow
+// symlinks (so loops and escapes are impossible), skip VCS/vendor dirs, FIFOs,
+// devices and binary files, and stop at hard caps on walked entries, depth,
+// matches and output bytes. Grep uses literal matching (no regex backtracking)
+// and only reports a line when the pattern still matches after redaction, so a
+// search cannot be used as an oracle to recover redacted secrets byte by byte.
+
+pub const SEARCH_MAX_MATCHES: u64 = 200u64
+pub const SEARCH_MAX_WALK_ENTRIES: u64 = 20_000u64
+pub const SEARCH_MAX_DEPTH: u64 = 32u64
+pub const SEARCH_MAX_PATTERN_BYTES: u64 = 256u64
+pub const SEARCH_MAX_LINE_BYTES: u64 = 240u64
+pub const SEARCH_GREP_MAX_FILE_BYTES: u64 = 1_048_576u64
+
+priv struct SearchGlob {
+    segs: Vec<str> = []
+    basename_only: bool = false
+}
+
+priv struct SearchWalk {
+    files: Vec<str> = []
+    entries: u64 = 0u64
+    skipped_symlinks: u64 = 0u64
+    hit_cap: bool = false
+}
+
+priv struct SearchDirFrame {
+    abs: str
+    rel: str
+    depth: u64
+}
+
+priv struct SearchGrepOpts {
+    needle: str
+    ignore_case: bool = false
+    files_only: bool = false
+    limit: u64 = SEARCH_MAX_MATCHES
+    max_out: u64 = DEFAULT_MAX_TOOL_OUTPUT_BYTES
+    max_file: u64 = DEFAULT_MAX_FILE_BYTES
+}
+
+priv struct SearchGrepState {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    matches: u64 = 0u64
+    skipped_binary: u64 = 0u64
+    skipped_large: u64 = 0u64
+    full: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Glob Pattern Parsing & Matching (`*`, `?`, `**`)
+// ---------------------------------------------------------------------------
+
+priv fn search_split_segments(s: str) -> Vec<str> {
+    let bs: [u8] = s
+    let n = bs.len
+    let segs: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < n {
+        let end = pos
+        while end < n && bs[end] != '/' { end += 1u64 }
+        if end > pos {
+            let seg = s[pos..end].clone()
+            if seg != "." { segs.push(seg) }
+        }
+        pos = end + 1u64
+    }
+    segs
+}
+
+priv fn search_check_pattern(pattern: str) -> Result<bool, str> {
+    if pattern.trim().is_empty() {
+        return .Err("pattern must not be empty")
+    }
+    if pattern.len() > SEARCH_MAX_PATTERN_BYTES {
+        return .Err("pattern exceeds ${SEARCH_MAX_PATTERN_BYTES} bytes")
+    }
+    if tool_has_forbidden_path_chars(pattern) {
+        return .Err("pattern contains forbidden characters")
+    }
+    .Ok(true)
+}
+
+priv fn search_parse_glob(pattern: str) -> Result<SearchGlob, str> {
+    let _ = search_check_pattern(pattern)?
+    if pattern.starts_with("/") {
+        return .Err("glob pattern must be relative; use 'path' to pick a subdirectory")
+    }
+    if bloodkit.proc.has_dotdot_segment(pattern) {
+        return .Err("path traversal '..' is not allowed in glob pattern")
+    }
+    let segs = search_split_segments(pattern)
+    if segs.is_empty() {
+        return .Err("pattern must not be empty")
+    }
+    let basename_only = segs.len() == 1u64 && segs[0u64] != "**"
+    .Ok(SearchGlob { segs: segs, basename_only: basename_only })
+}
+
+/// Byte-level wildcard match for one path segment: `*` = any run, `?` = one byte.
+priv fn search_seg_match(pat: [u8], name: [u8]) -> bool {
+    let p: u64 = 0u64
+    let n: u64 = 0u64
+    let star_p: u64 = std.u64.MAX
+    let star_n: u64 = 0u64
+    while n < name.len {
+        if p < pat.len && pat[p] != '*' && (pat[p] == '?' || pat[p] == name[n]) {
+            p += 1u64
+            n += 1u64
+        } else if p < pat.len && pat[p] == '*' {
+            star_p = p
+            star_n = n
+            p += 1u64
+        } else if star_p != std.u64.MAX {
+            p = star_p + 1u64
+            star_n += 1u64
+            n = star_n
+        } else {
+            return false
+        }
+    }
+    while p < pat.len && pat[p] == '*' { p += 1u64 }
+    p == pat.len
+}
+
+/// Segment-level match where `**` spans zero or more whole path segments.
+priv fn search_path_match(pat: [str], path: [str]) -> bool {
+    let p: u64 = 0u64
+    let s: u64 = 0u64
+    let star_p: u64 = std.u64.MAX
+    let star_s: u64 = 0u64
+    while s < path.len {
+        if p < pat.len && pat[p] == "**" {
+            star_p = p
+            star_s = s
+            p += 1u64
+        } else if p < pat.len && search_seg_match(pat[p], path[s]) {
+            p += 1u64
+            s += 1u64
+        } else if star_p != std.u64.MAX {
+            p = star_p + 1u64
+            star_s += 1u64
+            s = star_s
+        } else {
+            return false
+        }
+    }
+    while p < pat.len && pat[p] == "**" { p += 1u64 }
+    p == pat.len
+}
+
+priv fn search_glob_matches(g: SearchGlob, base_rel: str, rel: str, name: str) -> bool {
+    let last = g.segs[g.segs.len() - 1u64]
+    if last != "**" && !search_seg_match(last, name) { return false }
+    if g.basename_only { return true }
+    let parts = search_split_segments(search_rel_from_base(base_rel, rel))
+    search_path_match(g.segs.view_of(), parts.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Bounded, Symlink-Free Workspace Walk
+// ---------------------------------------------------------------------------
+
+priv fn search_is_skipped_dir(name: str) -> bool {
+    match name {
+        ".git" | ".hg" | ".svn" | "node_modules" => true
+        _ => false
+    }
+}
+
+priv fn search_join_rel(base: str, name: str) -> str {
+    if base.is_empty() { name.clone() } else { "${base}/${name}" }
+}
+
+priv fn search_entry_kind(abs: str, kind: std.sys.FileKind) -> std.sys.FileKind needs { std.sys.Fs } {
+    if !(kind is .Other) { return kind }
+    let st = try std.sys.Fs.lstat(abs)
+    match st {
+        .Ok(meta) => meta.kind
+        .Err(_) => .Other
+    }
+}
+
+priv fn search_visit_entry(
+    mut walk: SearchWalk,
+    mut stack: Vec<SearchDirFrame>,
+    frame: SearchDirFrame,
+    entry: std.sys.DirEntry,
+    g: Option<SearchGlob>,
+    base_rel: str,
+    limit: u64,
+) needs { std.sys.Fs } {
+    // Names with control bytes / backslashes could forge extra output lines and
+    // are unreachable through `read` anyway, so they are never listed.
+    if tool_has_forbidden_path_chars(entry.name) { return }
+    let rel = search_join_rel(frame.rel, entry.name)
+    let kind = if entry.kind is .Other { search_entry_kind(tool_join_segment(frame.abs, entry.name), entry.kind) } else { entry.kind }
+    match kind {
+        .Symlink => walk.skipped_symlinks += 1u64
+        .Dir => {
+            if !search_is_skipped_dir(entry.name) && frame.depth + 1u64 < SEARCH_MAX_DEPTH {
+                stack.push(SearchDirFrame { abs: tool_join_segment(frame.abs, entry.name), rel: rel, depth: frame.depth + 1u64 })
+            }
+        }
+        .File => {
+            let keep = match g {
+                .Some(pat) => search_glob_matches(pat, base_rel, rel, entry.name)
+                .None => true
+            }
+            if keep {
+                if walk.files.len() >= limit {
+                    walk.hit_cap = true
+                } else {
+                    walk.files.push(rel)
+                }
+            }
+        }
+        .Other => {}
+    }
+}
+
+priv fn search_rel_from_base(base_rel: str, rel: str) -> str {
+    if base_rel.is_empty() { return rel.clone() }
+    rel[base_rel.len() + 1u64..rel.len()].clone()
+}
+
+/// Depth-first walk from `base_abs` (already jailed), never following symlinks.
+priv fn search_walk(
+    base_abs: str,
+    base_rel: str,
+    g: Option<SearchGlob>,
+    limit: u64,
+) -> SearchWalk needs { std.sys.Fs } {
+    let walk = SearchWalk {}
+    let stack: Vec<SearchDirFrame> = [SearchDirFrame { abs: base_abs.clone(), rel: base_rel.clone(), depth: 0u64 }]
+    while !stack.is_empty() && !walk.hit_cap {
+        let frame = try { stack.pop()? } catch { NotFound { .. } => break }
+        let listed = try std.sys.Fs.list(frame.abs)
+        let .Ok(entries) = listed else { continue }
+        for entry in entries {
+            walk.entries += 1u64
+            if walk.entries > SEARCH_MAX_WALK_ENTRIES || walk.hit_cap {
+                walk.hit_cap = true
+                break
+            }
+            search_visit_entry(mut walk, mut stack, frame, entry, g, base_rel, limit)
+        }
+    }
+    walk.files.sort_by { (a: str, b: str) -> Ordering => std.text.cmp(a, b) }
+    walk
+}
+
+priv fn search_resolve_base(cfg: PiAgentConfig, raw_path: str) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let clean_root = tool_normalize_root(cfg.workspace_root)?
+    let path = if raw_path.trim().is_empty() { "." } else { raw_path }
+    let resolved = resolve_workspace_path(cfg.workspace_root, path)?
+    let rel = if resolved == clean_root { "" } else { resolved[clean_root.len() + 1u64..resolved.len()].clone() }
+    for seg in search_split_segments(rel) {
+        if search_is_skipped_dir(seg) { return .Err("excluded directory") }
+    }
+    .Ok((resolved, rel))
+}
+
+priv fn search_opt_str_field(obj: std.json.Cursor, key: str) -> Result<str, str> {
+    let opt = try { obj.get_field(key)? } catch { std.json.Bad { .. } => return .Err("malformed JSON while reading '${key}'") }
+    if opt is .None { return .Ok("") }
+    tool_req_str_field(obj, key)
+}
+
+priv fn search_effective_limit(obj: std.json.Cursor) -> Result<u64, str> {
+    let raw = tool_opt_pos_u64_field(obj, "max_results", SEARCH_MAX_MATCHES)?
+    .Ok(if raw > SEARCH_MAX_MATCHES { SEARCH_MAX_MATCHES } else { raw })
+}
+
+// ---------------------------------------------------------------------------
+// Built-in `glob`
+// ---------------------------------------------------------------------------
+
+priv fn search_format_glob(walk: SearchWalk, max_out: u64) -> (str, bool) {
+    if walk.files.is_empty() {
+        let note = if walk.hit_cap { " (walk limit reached)" } else { "" }
+        return ("no files matched${note}", walk.hit_cap)
+    }
+    let out = std.bytes.Bytes.with_capacity(walk.files.len() * 32u64)
+    let shown: u64 = 0u64
+    for f in walk.files {
+        if out.len() + f.len() + 1u64 > max_out { break }
+        if shown > 0u64 { out.push_byte('\n') }
+        out.push_str(f)
+        shown += 1u64
+    }
+    let truncated = walk.hit_cap || shown < walk.files.len()
+    if truncated {
+        out.push_str("\n[truncated: showing first ${shown} matches]")
+    }
+    (std.bytes.Bytes.into_str_lossy(move out), truncated)
+}
+
+priv fn search_exec_glob_inner(
+    cfg: PiAgentConfig,
+    args_json: str,
+) -> Result<(str, bool), str> needs { std.sys.Fs } {
+    if !tool_access_allows_read(cfg.tool_access) {
+        return .Err("glob tool is disabled by tool_access policy")
+    }
+    let obj = tool_parse_json_obj(args_json)?
+    let pattern = tool_req_str_field(obj, "pattern")?
+    let g = search_parse_glob(pattern)?
+    let raw_path = search_opt_str_field(obj, "path")?
+    let limit = search_effective_limit(obj)?
+    let (base_abs, base_rel) = search_resolve_base(cfg, raw_path)?
+    let walk = search_walk(base_abs, base_rel, .Some(g), limit)
+    .Ok(search_format_glob(walk, tool_effective_max_output_bytes(cfg)))
+}
+
+/// Built-in jailed `glob`: lists workspace files whose path matches `pattern`.
+pub fn exec_builtin_glob(cfg: PiAgentConfig, args_json: str) -> Result<str, str> needs { std.sys.Fs } {
+    let (out, _) = search_exec_glob_inner(cfg, args_json)?
+    let (capped, _) = bloodkit.proc.truncate_output_utf8(openvein.router.redact_text(out), tool_effective_max_output_bytes(cfg))
+    .Ok(capped)
+}
+
+// ---------------------------------------------------------------------------
+// Built-in `grep` (literal, optional ASCII case folding)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn search_fold(b: u8, ignore_case: bool) -> u8 {
+    if ignore_case && b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn search_match_at(hay: [u8], pos: u64, needle: [u8], ignore_case: bool) -> bool {
+    if pos + needle.len > hay.len { return false }
+    if search_fold(hay[pos + needle.len - 1u64], ignore_case) != needle[needle.len - 1u64] { return false }
+    let j: u64 = 1u64
+    while j < needle.len {
+        if search_fold(hay[pos + j], ignore_case) != needle[j] { return false }
+        j += 1u64
+    }
+    true
+}
+
+/// Next index in `from..to` holding `b` (or its ASCII upper case when folding).
+@inline
+priv fn search_next_first(hay: [u8], from: u64, to: u64, b: u8, fold_upper: bool) -> u64 {
+    let lo = std.bytes.find_byte(hay, from, to, b)
+    if !fold_upper { return lo }
+    let hi = std.bytes.find_byte(hay, from, lo, b - 32u8)
+    if hi < lo { hi } else { lo }
+}
+
+/// Returns the first index >= `from` where `needle` (pre-folded) occurs, or `hay.len`.
+/// Candidates come from a memchr-style first-byte scan, then a full compare.
+priv fn search_find(hay: [u8], from: u64, needle: [u8], ignore_case: bool) -> u64 {
+    if needle.len == 0u64 || needle.len > hay.len || from > hay.len - needle.len { return hay.len }
+    let first = needle[0u64]
+    let fold_upper = ignore_case && first >= 'a' && first <= 'z'
+    let stop = hay.len - needle.len + 1u64
+    let i = search_next_first(hay, from, stop, first, fold_upper)
+    while i < stop {
+        if search_match_at(hay, i, needle, ignore_case) { return i }
+        i = search_next_first(hay, i + 1u64, stop, first, fold_upper)
+    }
+    hay.len
+}
+
+priv fn search_fold_str(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs { out.push_byte(search_fold(b, true)) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn search_has_nul(bs: [u8]) -> bool {
+    std.bytes.find_byte(bs, 0u64, bs.len, 0u8) < bs.len
+}
+
+/// Byte span of a line (`lo..hi`) plus whether more of the line exists on each side.
+priv struct SearchSpan {
+    lo: u64
+    hi: u64
+    more_left: bool = false
+    more_right: bool = false
+}
+
+/// `SEARCH_MAX_LINE_BYTES` slice of a `len`-byte line that keeps `at` visible (1/3 lead).
+priv fn search_clip_span(len: u64, at: u64) -> SearchSpan {
+    if len <= SEARCH_MAX_LINE_BYTES { return SearchSpan { lo: 0u64, hi: len } }
+    let lead = SEARCH_MAX_LINE_BYTES / 3u64
+    let lo = if at > lead { at - lead } else { 0u64 }
+    let hi = if len - lo > SEARCH_MAX_LINE_BYTES { lo + SEARCH_MAX_LINE_BYTES } else { len }
+    SearchSpan { lo: lo, hi: hi, more_left: lo > 0u64, more_right: hi < len }
+}
+
+/// Occurrence of `needle` in `hay` closest to `target`, or `hay.len` when absent.
+priv fn search_nearest(hay: [u8], needle: [u8], target: u64) -> u64 {
+    let best = hay.len
+    let pos = search_find(hay, 0u64, needle, false)
+    while pos < hay.len {
+        let d = if pos > target { pos - target } else { target - pos }
+        let bd = if best > target { best - target } else { target - best }
+        if best == hay.len || d < bd { best = pos }
+        if pos > target { break }
+        pos = search_find(hay, pos + 1u64, needle, false)
+    }
+    best
+}
+
+/// Redacts the entire bounded line BEFORE
+/// clipping, so the visible slice can never cut a secret away from the prefix
+/// that makes it recognisable. Returns `.None` when the pattern no longer
+/// matches after redaction (the hit was inside a secret; reporting it would leak).
+priv fn search_redacted_line(bs: [u8], line: SearchSpan, match_pos: u64, opts: SearchGrepOpts) -> Option<str> {
+    let wide = line
+    let raw = std.text.from_utf8_lossy(bs[wide.lo..wide.hi])
+    let redacted = openvein.router.redact_text(raw)
+    let hay = if opts.ignore_case { search_fold_str(redacted) } else { redacted.clone() }
+    let rb: [u8] = redacted
+    let at = search_nearest(hay, opts.needle, match_pos - wide.lo)
+    if at >= rb.len { return .None }
+    let cut = search_clip_span(rb.len, at)
+    let out = std.bytes.Bytes.with_capacity(cut.hi - cut.lo + 8u64)
+    if cut.more_left || wide.more_left { out.push_str("...") }
+    out.push_bytes(rb[cut.lo..cut.hi])
+    if cut.more_right || wide.more_right { out.push_str("...") }
+    .Some(openvein.router.strip_control_bytes(std.bytes.Bytes.into_str_lossy(move out)))
+}
+
+priv fn search_emit(mut st: SearchGrepState, opts: SearchGrepOpts, line: str) {
+    if st.matches >= opts.limit || st.out.len() + line.len() + 1u64 > opts.max_out {
+        st.full = true
+        return
+    }
+    if st.matches > 0u64 { st.out.push_byte('\n') }
+    st.out.push_str(line)
+    st.matches += 1u64
+}
+
+priv fn search_line_end(bs: [u8], pos: u64) -> u64 {
+    let e = pos
+    while e < bs.len && bs[e] != '\n' { e += 1u64 }
+    e
+}
+
+priv fn search_grep_buffer(mut st: SearchGrepState, opts: SearchGrepOpts, rel: str, bs: [u8], first: u64) {
+    let line_no: u64 = 1u64
+    let counted_to: u64 = 0u64
+    let line_start: u64 = 0u64
+    let pos = first
+    while pos < bs.len && !st.full {
+        while counted_to < pos {
+            if bs[counted_to] == '\n' {
+                line_no += 1u64
+                line_start = counted_to + 1u64
+            }
+            counted_to += 1u64
+        }
+        let line_end = search_line_end(bs, pos)
+        let span = SearchSpan { lo: line_start, hi: line_end }
+        if search_redacted_line(bs, span, pos, opts) is .Some(clean) {
+            if opts.files_only {
+                search_emit(mut st, opts, rel)
+                return
+            }
+            search_emit(mut st, opts, "${rel}:${line_no}:${clean}")
+        }
+        if line_end >= bs.len { return }
+        pos = search_find(bs, line_end + 1u64, opts.needle, opts.ignore_case)
+    }
+}
+
+/// One open + fstat + exact-size read: no-follow and non-blocking (a symlink or
+/// FIFO swapped in after the walk fails closed), regular files <= 1 MiB only.
+priv fn search_read_file(abs: str, max_file: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(abs, .ReadNonBlockNoFollow)
+    let .Ok(fd) = opened else { return .None }
+    let meta = try std.sys.Fs.stat_fd(fd)
+    let size = if meta is .Ok(m) && m.kind is .File && m.len <= max_file && m.len <= SEARCH_GREP_MAX_FILE_BYTES { m.len } else { std.u64.MAX }
+    let buf = std.bytes.Bytes.with_capacity(if size == std.u64.MAX { 0u64 } else { size })
+    let got: Result<u64, std.sys.IoError> = if size == std.u64.MAX { .Ok(0u64) } else { try std.sys.Fs.read_at(fd, 0u64, size, mut buf) }
+    let _ = try std.sys.Fs.close(move fd)
+    if size == std.u64.MAX || !(got is .Ok(_)) { return .None }
+    .Some(buf)
+}
+
+priv fn search_grep_file(mut st: SearchGrepState, opts: SearchGrepOpts, abs: str, rel: str) needs { std.sys.Fs } {
+    let .Some(buf) = search_read_file(abs, opts.max_file) else {
+        st.skipped_large += 1u64
+        return
+    }
+    let bs = buf.view_of()
+    let first = search_find(bs, 0u64, opts.needle, opts.ignore_case)
+    if first >= bs.len { return }
+    if search_has_nul(bs) {
+        st.skipped_binary += 1u64
+        return
+    }
+    search_grep_buffer(mut st, opts, rel, bs, first)
+}
+
+priv fn search_grep_footer(st: SearchGrepState, walk_capped: bool) -> str {
+    let out = ""
+    if st.full || walk_capped { out.push("\n[truncated: showing first ${st.matches} matches]") }
+    if st.skipped_binary > 0u64 { out.push("\n[skipped ${st.skipped_binary} binary file(s)]") }
+    if st.skipped_large > 0u64 { out.push("\n[skipped ${st.skipped_large} unreadable or oversized file(s)]") }
+    out
+}
+
+priv fn search_grep_targets(
+    cfg: PiAgentConfig,
+    obj: std.json.Cursor,
+) -> Result<(str, SearchWalk), str> needs { std.sys.Fs } {
+    let raw_path = search_opt_str_field(obj, "path")?
+    let file_glob = search_opt_str_field(obj, "glob")?
+    let (base_abs, base_rel) = search_resolve_base(cfg, raw_path)?
+    let st = try std.sys.Fs.lstat(base_abs)
+    if st is .Ok(meta) {
+        if meta.kind is .File {
+            let one = SearchWalk { files: [base_rel.clone()] }
+            return .Ok((tool_normalize_root(cfg.workspace_root)?, one))
+        }
+    }
+    let g: Option<SearchGlob> = if file_glob.is_empty() { .None } else { .Some(search_parse_glob(file_glob)?) }
+    let walk = search_walk(base_abs, base_rel, g, SEARCH_MAX_WALK_ENTRIES)
+    .Ok((tool_normalize_root(cfg.workspace_root)?, walk))
+}
+
+priv fn search_grep_opts(cfg: PiAgentConfig, obj: std.json.Cursor) -> Result<SearchGrepOpts, str> {
+    let pattern = tool_req_str_field(obj, "pattern")?
+    let _ = search_check_pattern(pattern)?
+    let ignore_case = tool_opt_bool_field(obj, "ignore_case", false)?
+    .Ok(SearchGrepOpts {
+        needle: if ignore_case { search_fold_str(pattern) } else { pattern.clone() },
+        ignore_case: ignore_case,
+        files_only: tool_opt_bool_field(obj, "files_only", false)?,
+        limit: search_effective_limit(obj)?,
+        max_out: tool_effective_max_output_bytes(cfg),
+        max_file: tool_effective_max_file_bytes(cfg),
+    })
+}
+
+priv fn search_exec_grep_inner(
+    cfg: PiAgentConfig,
+    args_json: str,
+) -> Result<(str, bool), str> needs { std.sys.Fs } {
+    if !tool_access_allows_read(cfg.tool_access) {
+        return .Err("grep tool is disabled by tool_access policy")
+    }
+    let obj = tool_parse_json_obj(args_json)?
+    let opts = search_grep_opts(cfg, obj)?
+    let (root, walk) = search_grep_targets(cfg, obj)?
+    let st = SearchGrepState { out: std.bytes.Bytes.with_capacity(1024u64) }
+    for rel in walk.files {
+        if st.full { break }
+        search_grep_file(mut st, opts, tool_join_segment(root, rel), rel)
+    }
+    let footer = search_grep_footer(st, walk.hit_cap)
+    let truncated = st.full || walk.hit_cap
+    let body = if st.matches == 0u64 { "no matches" } else { std.bytes.Bytes.into_str_lossy(move st.out) }
+    .Ok(("${body}${footer}", truncated))
+}
+
+/// Built-in jailed literal `grep` over workspace text files with redacted output lines.
+pub fn exec_builtin_grep(cfg: PiAgentConfig, args_json: str) -> Result<str, str> needs { std.sys.Fs } {
+    let (out, _) = search_exec_grep_inner(cfg, args_json)?
+    let (capped, _) = bloodkit.proc.truncate_output_utf8(openvein.router.redact_text(out), tool_effective_max_output_bytes(cfg))
+    .Ok(capped)
+}

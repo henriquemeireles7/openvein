@@ -1,0 +1,122 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Self-Healing Structured Output: Validate, Feed the Pointer Error Back, Retry
+// ---------------------------------------------------------------------------
+// With `RouterConfig.max_validation_retries > 0`, a structured request whose
+// reply fails its schema is re-asked: the failed reply and the exact JSON
+// pointer error are appended as a correction turn and the full fallback route
+// runs again. Usage, cost, attempts and latency of every round are summed.
+
+pub const MAX_VALIDATION_RETRIES_CAP: u32 = 3u32
+/// Longest failed reply echoed back in a correction turn; the rest is cut.
+pub const STRUCTURED_ECHO_MAX_BYTES: u64 = 16_384u64
+
+priv struct StructuredTotals {
+    usage: openvein.core.Usage = openvein.core.Usage {}
+    attempts: u32 = 0u32
+    latency_ms: u64 = 0u64
+}
+
+priv fn structured_retry_budget(cfg: RouterConfig) -> u32 {
+    if cfg.max_validation_retries > MAX_VALIDATION_RETRIES_CAP { return MAX_VALIDATION_RETRIES_CAP }
+    cfg.max_validation_retries
+}
+
+priv fn add_metered(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn add_round(mut t: StructuredTotals, resp: openvein.core.CompletionResponse) {
+    t.usage.input_tokens = add_metered(t.usage.input_tokens, resp.usage.input_tokens)
+    t.usage.output_tokens = add_metered(t.usage.output_tokens, resp.usage.output_tokens)
+    t.usage.cached_tokens = add_metered(t.usage.cached_tokens, resp.usage.cached_tokens)
+    t.usage.cache_write_tokens = add_metered(t.usage.cache_write_tokens, resp.usage.cache_write_tokens)
+    t.usage.cost_usd_micros = add_metered(t.usage.cost_usd_micros, resp.usage.cost_usd_micros)
+    t.attempts = if resp.attempts > std.u32.MAX - t.attempts { std.u32.MAX } else { t.attempts + resp.attempts }
+    t.latency_ms = add_metered(t.latency_ms, resp.latency_ms)
+}
+
+priv fn apply_totals(move resp: openvein.core.CompletionResponse, t: StructuredTotals) -> openvein.core.CompletionResponse {
+    let out = move resp
+    out.usage = t.usage.clone()
+    out.attempts = t.attempts
+    out.latency_ms = t.latency_ms
+    out
+}
+
+priv fn echo_failed_output(content: str) -> str {
+    if content.len() <= STRUCTURED_ECHO_MAX_BYTES { return content.clone() }
+    let cut = content.floor_char_boundary(STRUCTURED_ECHO_MAX_BYTES)
+    "${content[0u64..cut]}..."
+}
+
+/// The correction turn sent after a failed round: exact pointer, expectation, and detail.
+pub fn structured_correction_prompt(e: openvein.core.ValidationError) -> str {
+    "Your previous reply failed JSON schema validation at ${openvein.core.validation_error_text(e)} (${e.detail}). Reply again with only the corrected JSON document, without prose or markdown."
+}
+
+priv fn invalid_output_error(e: openvein.core.ValidationError, resp: openvein.core.CompletionResponse, rounds: u32) -> openvein.core.RouterError {
+    openvein.core.make_router_err(
+        "invalid_structured_output",
+        redact_text("${openvein.core.validation_error_text(e)} (${e.detail}) after ${rounds} attempt(s)"),
+        resp.provider,
+        resp.raw_status,
+        false,
+    )
+}
+
+priv fn precheck_response_format(fmt: openvein.core.ResponseFormat) -> Result<bool, openvein.core.RouterError> {
+    if fmt is .JsonSchema { name: _, schema_json, strict: _ } {
+        if openvein.core.check_json_schema(schema_json) is .Err(msg) {
+            return .Err(openvein.core.make_router_err("invalid_response_format", redact_text(msg), .Mock, 0u16, false))
+        }
+    }
+    .Ok(true)
+}
+
+/// Runs the fallback route, validating each reply and re-asking with the pointer
+/// error up to `min(max_validation_retries, 3)` times. A schema that does not
+/// compile fails fast before any provider call.
+priv fn complete_structured_with_retries(
+    mut r: Router,
+    req: openvein.core.CompletionRequest,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+    mock_fn: (openvein.core.RouteTarget, openvein.core.CompletionRequest) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let budget = structured_retry_budget(r.config)
+    let turn = req.clone()
+    let totals = StructuredTotals {}
+    let round: u32 = 0u32
+    loop {
+        let resp = match route_across_targets(mut r, turn, on_chunk, mock_fn) {
+            .Ok(v) => v
+            .Err(e) => {
+                let err = e
+                err.usage = totals.usage.clone()
+                return .Err(err)
+            }
+        }
+        add_round(mut totals, resp)
+        if !resp.tool_calls.is_empty() { return .Ok(apply_totals(move resp, totals)) }
+        match openvein.core.validate_structured_output_repaired(resp.content, turn.response_format) {
+            .Ok(clean) => {
+                resp.content = move clean.content
+                resp.structured_repairs = move clean.coercions
+                return .Ok(apply_totals(move resp, totals))
+            }
+            .Err(e) => {
+                if round >= budget {
+                    let err = invalid_output_error(e, resp, round + 1u32)
+                    err.usage = totals.usage.clone()
+                    return .Err(err)
+                }
+                turn.messages.push(openvein.core.msg_assistant(echo_failed_output(resp.content)))
+                turn.messages.push(openvein.core.msg_user(structured_correction_prompt(e)))
+                round += 1u32
+            }
+        }
+    }
+}

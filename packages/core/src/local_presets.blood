@@ -1,0 +1,74 @@
+namespace openvein.core
+
+/// A named loopback inference server. Every preset is local and $0; OpenAI-compatible
+/// servers reuse the llama.cpp wire (`/v1/chat/completions`, discovery via `/v1/models`).
+@derive(Eq, Show)
+pub struct LocalPreset {
+    pub name: str
+    pub provider: ProviderKind
+    pub batch_backend: LocalBatchBackend
+    pub base_url: str
+    /// Command that starts the server, shown when nothing listens at `base_url`.
+    pub start_hint: str
+    /// Speaks llama.cpp extensions: `/slots` for busy-slot discovery and GBNF `grammar`.
+    pub llama_native: bool = false
+}
+
+priv fn preset(name: str, provider: ProviderKind, backend: LocalBatchBackend, base_url: str, start_hint: str) -> LocalPreset {
+    LocalPreset { name: name.clone(), provider: provider, batch_backend: backend, base_url: base_url.clone(), start_hint: start_hint.clone() }
+}
+
+/// Built-in local presets, in the order help text lists them.
+pub fn local_presets() -> Vec<LocalPreset> {
+    let llama = preset("llamacpp", .LlamaCpp, .LlamaCpp, "http://127.0.0.1:8080/v1", "llama-server -m <model.gguf> --port 8080")
+    llama.llama_native = true
+    let blood = preset("bloodcpp", .LlamaCpp, .BloodCpp, "http://127.0.0.1:8080/v1", "start the blood.cpp server on port 8080")
+    blood.llama_native = true
+    [
+        preset("ollama", .Ollama, .Ollama, "http://127.0.0.1:11434", "ollama serve"),
+        move llama,
+        move blood,
+        preset("lmstudio", .LlamaCpp, .LlamaCpp, "http://127.0.0.1:1234/v1", "lms server start"),
+        preset("mlx", .LlamaCpp, .LlamaCpp, "http://127.0.0.1:8080/v1", "mlx_lm.server --model <model> --port 8080"),
+        preset("sglang", .LlamaCpp, .LlamaCpp, "http://127.0.0.1:30000/v1", "python -m sglang.launch_server --model-path <model> --port 30000"),
+    ]
+}
+
+priv fn canonical_preset_name(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "llama.cpp" | "llama-cpp" => "llamacpp"
+        "blood.cpp" => "bloodcpp"
+        "lm-studio" | "lms" => "lmstudio"
+        "mlx_lm" | "mlx-lm" => "mlx"
+        _ => low
+    }
+}
+
+/// Resolves a local backend name or alias (`lmstudio`, `mlx`, `sglang`, `llama.cpp`, ...).
+pub fn local_preset(raw: str) -> Option<LocalPreset> {
+    let name = canonical_preset_name(raw)
+    for p in local_presets() {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Names accepted by `--provider` / `--backend` for local servers, for error and help text.
+pub fn local_preset_names() -> str {
+    let out = ""
+    for p in local_presets() {
+        if !out.is_empty() { out.push("|") }
+        out.push(p.name)
+    }
+    out
+}
+
+/// What failed, why, and the fix, for a local server that refused the connection.
+pub fn local_down_message(name: str, base_url: str) -> str {
+    let hint = match local_preset(name) {
+        .Some(p) => "start it with `${p.start_hint}`"
+        .None => "start the server"
+    }
+    "${name} is not running: nothing accepted a connection at ${base_url}. Fix: ${hint}, or pass --base-url <url> if it listens elsewhere"
+}

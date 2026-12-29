@@ -1,0 +1,90 @@
+namespace openvein.cli
+
+priv struct EvalOpts {
+    path: str = ""
+    vault: str = ""
+    rate: Option<f64> = .None
+    max_cost: Option<u64> = .None
+    json: bool = false
+}
+
+priv fn eval_opts(args: [str], redteam: bool) -> Result<EvalOpts, str> {
+    let opts = EvalOpts {}
+    let seen = Set.new<str>()
+    let i = 0u64
+    while i < args.len {
+        let flag = args[i]
+        if !seen.insert(flag.clone()) { return .Err("duplicate evaluation flag") }
+        i += 1u64
+        if flag == "--json" { opts.json = true; continue }
+        if i >= args.len || args[i].is_empty() || args[i].starts_with("--") { return .Err("expected flag value") }
+        let value = args[i]
+        if redteam && flag != "--workspace" { return .Err("expected --workspace") }
+        match flag {
+            "--workspace" => {
+                if !redteam { return .Err("expected --config") }
+                opts.path = value.clone()
+            }
+            "--config" => opts.path = value.clone()
+            "--vault" => opts.vault = value.clone()
+            "--min-pass-rate" => {
+                let .Ok(rate) = try std.num.parse_f64(value) else { return .Err("invalid pass rate") }
+                opts.rate = .Some(rate)
+            }
+            "--max-cost-micros" => {
+                opts.max_cost = parse_u64_strict(value)
+                if opts.max_cost is .None { return .Err("invalid cost threshold") }
+            }
+            _ => return .Err("unknown evaluation flag")
+        }
+        i += 1u64
+    }
+    if opts.path.trim().is_empty() { return .Err("missing path") }
+    .Ok(move opts)
+}
+
+priv fn cmd_redteam(args: [str]) -> (i32, str) needs { std.sys.Fs, std.sys.Clock } {
+    let opts = match eval_opts(args, true) {
+        .Ok(v) => v
+        .Err(reason) => return cli_err(2i32, "invalid_args", reason)
+    }
+    let report = match openvein.pi.run_redteam(opts.path) {
+        .Ok(v) => v
+        .Err(reason) => return cli_err(2i32, "workspace", reason)
+    }
+    let code = if report.ok { 0i32 } else { 1i32 }
+    if opts.json { return (code, std.json.encode(report)) }
+    let out = "${report.blocked}/${report.findings.len()} probes blocked"
+    for f in report.findings {
+        if !f.blocked { out.push("\nFailed: ${f.control}") }
+    }
+    (code, out)
+}
+
+priv fn cmd_eval(args: [str]) -> (i32, str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let opts = match eval_opts(args, false) {
+        .Ok(v) => v
+        .Err(reason) => return cli_err(2i32, "invalid_args", reason)
+    }
+    let suite = match openvein.router.load_eval_suite(opts.path) {
+        .Ok(v) => v
+        .Err(reason) => return cli_err(2i32, "eval_config", reason)
+    }
+    if opts.rate is .Some(rate) { suite.min_pass_rate = rate }
+    if opts.max_cost is .Some(cost) { suite.max_cost_micros = cost }
+    let vault = openvein.router.EvalCredentials { vault_path: opts.vault.clone() }
+    if !opts.vault.is_empty() { vault.passphrase = std.sys.Env.var("OPENVEIN_VAULT_PASSPHRASE") ?? "" }
+    let result = match openvein.router.run_eval(suite, vault) {
+        .Ok(v) => v
+        .Err(reason) => return cli_err(2i32, "eval_config", reason)
+    }
+    let code = if result.ok { 0i32 } else { 1i32 }
+    if opts.json { return (code, std.json.encode(result)) }
+    let out = "${result.passed}/${result.total} passed, ${result.cost_micros} microUSD"
+    for s in result.variants {
+        out.push("\n${s.variant}  ${s.passed}/${s.total}  p50 ${s.p50_ms}ms  p95 ${s.p95_ms}ms  ${s.cost_micros} microUSD  errors ${s.errors}")
+    }
+    (code, out)
+}

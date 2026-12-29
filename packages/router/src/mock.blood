@@ -1,0 +1,500 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Deterministic Zero-Key Offline Mock Provider (caps: [])
+// ---------------------------------------------------------------------------
+
+priv const MOCK_MAX_SCHEMA_DEPTH: u32 = 4u32
+priv const MOCK_DEFAULT_CHUNK_SIZE: u64 = 16u64
+priv const MOCK_MAX_TAG_BYTES: u64 = 48u64
+priv const MOCK_FALLBACK_JSON: str = "{\"status\":\"ok\"}"
+
+@derive(Copy, Eq)
+priv enum JsonContainer {
+    Object,
+    Array,
+}
+
+@derive(Copy, Eq)
+priv enum StreamField {
+    Reasoning,
+    Content,
+}
+
+@derive(Eq, Show)
+pub struct MockRule {
+    pub prompt_contains: str = ""
+    pub response_content: str = ""
+    pub reasoning: str = ""
+    pub tool_calls: Vec<openvein.core.ToolCall> = []
+    pub fail_status: u16 = 0u16
+    pub fail_message: str = ""
+}
+
+@derive(Eq, Show)
+pub struct MockProvider {
+    pub rules: Vec<MockRule> = []
+    pub script: Vec<MockRule> = []
+    pub cursor: u64 = 0u64
+    pub default_reply: str = "mock-ok"
+    pub latency_ms: u64 = 1u64
+}
+
+pub fn MockProvider.new(rules: Vec<MockRule>) -> MockProvider {
+    MockProvider { rules: rules.clone() }
+}
+
+pub fn MockProvider.from_script(script: Vec<MockRule>) -> MockProvider {
+    MockProvider { script: script.clone() }
+}
+
+priv fn mock_resolve_model(target: openvein.core.RouteTarget, req: openvein.core.CompletionRequest) -> str {
+    let tm = target.model.trim()
+    if !tm.is_empty() { return tm.clone() }
+    let rm = req.model.trim()
+    if !rm.is_empty() { return rm.clone() }
+    "mock-default"
+}
+
+@inline
+priv fn mock_is_alnum_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+@inline
+priv fn mock_is_sep_byte(b: u8) -> bool {
+    b == '-' || b == '_' || b == '.'
+}
+
+// Clean means: short, only alnum/separator bytes, and nothing `redact_text` would touch.
+// Secret shapes come from bloodkit.vault so this gate cannot drift from the scrubber.
+@inline
+priv fn mock_is_fast_clean_tag(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len > MOCK_MAX_TAG_BYTES { return false }
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if !mock_is_alnum_byte(b) && !mock_is_sep_byte(b) { return false }
+        // Same `ovk_` gate as `redact_text`, folded into this pass.
+        if b == '_' && i >= 3u64 && bs[i - 3u64] == 'o' && bs[i - 2u64] == 'v' && bs[i - 1u64] == 'k' { return false }
+        i += 1u64
+    }
+    !bloodkit.vault.needs_redaction(s)
+}
+
+priv fn mock_is_safe_tag_byte(b: u8) -> bool {
+    mock_is_alnum_byte(b) || mock_is_sep_byte(b) || b == ':'
+}
+
+priv fn mock_sanitize_raw_slow(raw: str) -> str {
+    let scrubbed = redact_text(raw)
+    let bs: [u8] = scrubbed
+    let out = std.bytes.Bytes.with_capacity(MOCK_MAX_TAG_BYTES)
+    let written: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len && written < MOCK_MAX_TAG_BYTES {
+        if mock_is_safe_tag_byte(bs[i]) {
+            out.push_byte(bs[i])
+            written += 1u64
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn mock_sanitize_tag(req: openvein.core.CompletionRequest) -> str {
+    let ut = req.user_tag.trim()
+    let raw = if !ut.is_empty() { ut } else { req.session_id.trim() }
+    if raw.is_empty() { return "" }
+    if mock_is_fast_clean_tag(raw) { return raw.clone() }
+    mock_sanitize_raw_slow(raw)
+}
+
+priv fn mock_last_prompt_text(msgs: [openvein.core.Message]) -> str {
+    if msgs.len == 0u64 { return "" }
+    let i = msgs.len
+    while i > 0u64 {
+        i -= 1u64
+        let role = msgs[i].role
+        if role == .User || role == .Tool {
+            return msgs[i].content.clone()
+        }
+    }
+    msgs[msgs.len - 1u64].content.clone()
+}
+
+priv fn mock_select_rule(mut m: MockProvider, req: openvein.core.CompletionRequest) -> Option<MockRule> {
+    if m.cursor < m.script.len() {
+        let idx = m.cursor
+        m.cursor += 1u64
+        return .Some(m.script[idx].clone())
+    }
+    let prompt_low = std.text.ascii_lower_str(mock_last_prompt_text(req.messages.view_of()))
+    for rule in m.rules {
+        if rule.prompt_contains.is_empty()
+            || prompt_low.contains(std.text.ascii_lower_str(rule.prompt_contains))
+        {
+            return .Some(rule.clone())
+        }
+    }
+    .None
+}
+
+priv fn mock_error_code(status: u16) -> str {
+    match status {
+        401u16 => "unauthorized"
+        403u16 => "forbidden"
+        404u16 => "not_found"
+        408u16 => "timeout"
+        409u16 => "conflict"
+        429u16 => "rate_limited"
+        _ => if status >= 500u16 && status <= 599u16 { "upstream_error" } else { "mock_http_error" }
+    }
+}
+
+priv fn mock_rule_error(target: openvein.core.RouteTarget, rule: MockRule) -> openvein.core.RouterError {
+    let trimmed = rule.fail_message.trim()
+    let msg = if !trimmed.is_empty() {
+        trimmed.clone()
+    } else {
+        "mock provider failed with HTTP ${rule.fail_status}"
+    }
+    openvein.core.make_router_err(
+        mock_error_code(rule.fail_status),
+        msg,
+        target.provider,
+        rule.fail_status,
+        openvein.core.is_retryable_status(rule.fail_status),
+    )
+}
+
+priv fn mock_cursor_str_or(c: std.json.Cursor, key: str, def: str) -> str {
+    try { c.str_or(key, def)? } catch { std.json.Bad { .. } => def.clone() }
+}
+
+priv fn mock_opt_container(
+    c: std.json.Cursor,
+    key: str,
+    want: JsonContainer,
+) -> Option<std.json.Cursor> {
+    let .Some(vc) = (try { c.get_field(key)? } catch { std.json.Bad { .. } => return .None }) else {
+        return .None
+    }
+    let k = try { vc.kind()? } catch { std.json.Bad { .. } => return .None }
+    let matches = match want {
+        .Object => k is .Object
+        .Array => k is .Array
+    }
+    if matches { .Some(vc) } else { .None }
+}
+
+priv fn mock_first_enum_raw(prop_cur: std.json.Cursor) -> Option<str> {
+    let .Some(arr_cur) = mock_opt_container(prop_cur, "enum", .Array) else { return .None }
+    let cur = arr_cur
+    let first_opt = try { cur.next_elem()? } catch { std.json.Bad { .. } => return .None }
+    let .Some(el) = first_opt else { return .None }
+    let raw = try { std.text.from_utf8_lossy(el.raw()?) } catch { std.json.Bad { .. } => return .None }
+    if raw.trim().is_empty() { .None } else { .Some(raw) }
+}
+
+priv fn mock_vec_has(items: [str], needle: str) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    false
+}
+
+priv fn mock_write_raw_or_str(mut w: std.json.Writer, fname: str, raw_val: str, fallback: str) {
+    try {
+        w.field_raw(fname, raw_val)?
+    } catch {
+        std.json.Bad { .. } => w.field_str(fname, fallback)
+    }
+}
+
+priv fn mock_write_schema_field(
+    mut w: std.json.Writer,
+    fname: str,
+    prop_cur: std.json.Cursor,
+    depth: u32,
+) {
+    if mock_first_enum_raw(prop_cur) is .Some(enum_raw) {
+        mock_write_raw_or_str(mut w, fname, enum_raw, "mock_${fname}")
+        return
+    }
+    let ptype = mock_cursor_str_or(prop_cur, "type", "string")
+    match ptype {
+        "object" => {
+            w.key(fname)
+            mock_write_schema_object(mut w, prop_cur, depth)
+        }
+        "array" => {
+            w.key(fname)
+            w.begin_array()
+            w.end_array()
+        }
+        "integer" => w.field_i64(fname, 1i64)
+        "number" => w.field_f64(fname, 1.0)
+        "boolean" => w.field_bool(fname, true)
+        "null" => mock_write_raw_or_str(mut w, fname, "null", "")
+        _ => w.field_str(fname, "mock_${fname}")
+    }
+}
+
+priv fn mock_write_schema_props(
+    mut w: std.json.Writer,
+    schema_cur: std.json.Cursor,
+    depth: u32,
+    mut emitted: Vec<str>,
+) {
+    let .Some(props_cur) = mock_opt_container(schema_cur, "properties", .Object) else { return }
+    let cur = props_cur
+    loop {
+        let next = try { cur.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(field) = next else { break }
+        let fname = std.text.from_utf8_lossy(field.key_raw)
+        if fname.is_empty() || mock_vec_has(emitted.view_of(), fname) { continue }
+        mock_write_schema_field(mut w, fname, field.value, depth + 1u32)
+        emitted.push(fname)
+    }
+}
+
+priv fn mock_write_schema_required(
+    mut w: std.json.Writer,
+    schema_cur: std.json.Cursor,
+    mut emitted: Vec<str>,
+) {
+    let .Some(req_cur) = mock_opt_container(schema_cur, "required", .Array) else { return }
+    let cur = req_cur
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(el) = next else { break }
+        let key = try { el.as_str()? } catch { std.json.Bad { .. } => "" }
+        if key.is_empty() || mock_vec_has(emitted.view_of(), key) { continue }
+        w.field_str(key, "mock_${key}")
+        emitted.push(key)
+    }
+}
+
+priv fn mock_write_schema_object(mut w: std.json.Writer, schema_cur: std.json.Cursor, depth: u32) {
+    w.begin_object()
+    if depth >= MOCK_MAX_SCHEMA_DEPTH {
+        w.end_object()
+        return
+    }
+    let emitted: Vec<str> = []
+    mock_write_schema_props(mut w, schema_cur, depth, mut emitted)
+    mock_write_schema_required(mut w, schema_cur, mut emitted)
+    w.end_object()
+}
+
+priv fn mock_scalar_root_json(root_type: str) -> str {
+    match root_type {
+        "array" => "[]"
+        "string" => "\"mock\""
+        "integer" => "1"
+        "number" => "1.0"
+        "boolean" => "true"
+        "null" => "null"
+        _ => MOCK_FALLBACK_JSON
+    }
+}
+
+priv fn mock_synthesize_json_schema(schema_json: str) -> str {
+    let trimmed = schema_json.trim()
+    if trimmed.is_empty() { return MOCK_FALLBACK_JSON }
+    let root = std.json.Cursor.new(trimmed)
+    let kind = try { root.kind()? } catch { std.json.Bad { .. } => return MOCK_FALLBACK_JSON }
+    if !(kind is .Object) { return MOCK_FALLBACK_JSON }
+    let root_type = mock_cursor_str_or(root, "type", "object")
+    if !root_type.is_empty() && root_type != "object" {
+        return mock_scalar_root_json(root_type)
+    }
+    let w = std.json.Writer.with_capacity(128u64)
+    mock_write_schema_object(mut w, root, 0u32)
+    w.finish()
+}
+
+priv fn mock_synthesize_json_object(tag: str) -> str {
+    let w = std.json.Writer.with_capacity(96u64)
+    w.begin_object()
+    w.field_str("status", "ok")
+    if !tag.is_empty() {
+        w.field_str("tag", tag)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn mock_synthesize_for_format(
+    fmt: openvein.core.ResponseFormat,
+    move fallback_text: str,
+    tag: str,
+) -> str {
+    match fmt {
+        .Text => move fallback_text
+        .JsonObject => mock_synthesize_json_object(tag)
+        .JsonSchema { name: _, schema_json, strict: _ } => mock_synthesize_json_schema(schema_json)
+    }
+}
+
+priv fn mock_build_response(
+    target: openvein.core.RouteTarget,
+    req: openvein.core.CompletionRequest,
+    move content: str,
+    move reasoning: str,
+    move tool_calls: Vec<openvein.core.ToolCall>,
+    latency_ms: u64,
+) -> openvein.core.CompletionResponse {
+    let input_tokens = openvein.core.estimate_messages_tokens(req.messages.view_of())
+    let output_tokens = openvein.core.estimate_tokens(content)
+    if !reasoning.is_empty() { output_tokens += openvein.core.estimate_tokens(reasoning) }
+    if !tool_calls.is_empty() { output_tokens += openvein.core.estimate_tool_calls_tokens(tool_calls.view_of()) }
+    let finish = if !tool_calls.is_empty() {
+        openvein.core.FinishReason.ToolCalls
+    } else {
+        openvein.core.FinishReason.Stop
+    }
+    openvein.core.CompletionResponse {
+        provider: target.provider,
+        model: mock_resolve_model(target, req),
+        content: move content,
+        reasoning: move reasoning,
+        tool_calls: move tool_calls,
+        finish_reason: finish,
+        usage: openvein.core.Usage {
+            input_tokens: input_tokens,
+            output_tokens: output_tokens,
+            cached_tokens: 0u64,
+            cost_usd_micros: 0u64,
+        },
+        latency_ms: latency_ms,
+        ttft_ms: latency_ms,
+        raw_status: 200u16,
+    }
+}
+
+/// Evaluates the next scripted turn or matching rule and builds a deterministic
+/// zero-cost `CompletionResponse` (or simulated `RouterError` when `fail_status > 0`).
+pub fn MockProvider.respond(
+    mut m: MockProvider,
+    target: openvein.core.RouteTarget,
+    req: openvein.core.CompletionRequest,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    let fallback_reply = if m.default_reply.is_empty() { "mock-ok" } else { m.default_reply.clone() }
+    let tag = mock_sanitize_tag(req)
+    let matched_opt = mock_select_rule(mut m, req)
+    let .Some(rule) = matched_opt else {
+        let content = mock_synthesize_for_format(req.response_format, move fallback_reply, tag)
+        return .Ok(mock_build_response(target, req, move content, "", [], m.latency_ms))
+    }
+    if rule.fail_status > 0u16 {
+        return .Err(mock_rule_error(target, rule))
+    }
+    let content = if !rule.response_content.is_empty() || !rule.tool_calls.is_empty() {
+        rule.response_content.clone()
+    } else {
+        mock_synthesize_for_format(req.response_format, move fallback_reply, tag)
+    }
+    .Ok(mock_build_response(target, req, move content, rule.reasoning.clone(), rule.tool_calls.clone(), m.latency_ms))
+}
+
+priv fn mock_utf8_chunk_end(bs: [u8], pos: u64, step: u64) -> u64 {
+    if pos >= bs.len { return bs.len }
+    let rem = bs.len - pos
+    let limit = if step < rem { pos + step } else { bs.len }
+    if limit == bs.len { return bs.len }
+    let end = limit
+    while end > pos && (bs[end] & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    if end > pos { return end }
+    end = pos + 1u64
+    while end < bs.len && (bs[end] & 0xC0u8) == 0x80u8 {
+        end += 1u64
+    }
+    end
+}
+
+priv fn mock_emit_text_stream(
+    text: str,
+    step: u64,
+    field: StreamField,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+) -> bool {
+    let bs: [u8] = text
+    let pos: u64 = 0u64
+    while pos < bs.len {
+        let end = mock_utf8_chunk_end(bs, pos, step)
+        let piece = text[pos..end].clone()
+        let chunk = match field {
+            .Reasoning => openvein.core.StreamChunk { reasoning_delta: piece }
+            .Content => openvein.core.StreamChunk { delta_text: piece }
+        }
+        if !on_chunk(chunk) { return false }
+        pos = end
+    }
+    true
+}
+
+/// Streams deterministic UTF-8-safe `StreamChunk`s (honoring early-stop when
+/// `on_chunk` returns `false`), then returns the complete `CompletionResponse`.
+pub fn MockProvider.stream_chunks(
+    mut m: MockProvider,
+    target: openvein.core.RouteTarget,
+    req: openvein.core.CompletionRequest,
+    chunk_size: u64,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    let resp = MockProvider.respond(mut m, target, req)?
+    let _ = replay_response_chunks(resp, chunk_size, on_chunk)
+    .Ok(resp)
+}
+
+/// Replays a finished response as UTF-8-safe chunks (reasoning, then content,
+/// then one `done` chunk carrying tool calls and usage). Returns `false` when
+/// `on_chunk` asked to stop early.
+pub fn replay_response_chunks(
+    resp: openvein.core.CompletionResponse,
+    chunk_size: u64,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+) -> bool {
+    let step = if chunk_size == 0u64 { MOCK_DEFAULT_CHUNK_SIZE } else { chunk_size }
+    if !resp.reasoning.is_empty() && !mock_emit_text_stream(resp.reasoning, step, .Reasoning, on_chunk) {
+        return false
+    }
+    if !resp.content.is_empty() && !mock_emit_text_stream(resp.content, step, .Content, on_chunk) {
+        return false
+    }
+    on_chunk(openvein.core.StreamChunk {
+        tool_calls: resp.tool_calls.clone(),
+        finish_reason: .Some(resp.finish_reason),
+        usage: .Some(resp.usage.clone()),
+        done: true,
+    })
+}
+
+/// Stateless deterministic zero-key mock handler ready to pass directly into
+/// `Router.complete_with_mock` or `openvein.pi.run_agent_with_mock`.
+pub fn deterministic_mock_reply(
+    target: openvein.core.RouteTarget,
+    req: openvein.core.CompletionRequest,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    if req.response_format is .Text {
+        let ut = req.user_tag.trim()
+        let raw = if !ut.is_empty() { ut } else { req.session_id.trim() }
+        let content = if raw.is_empty() {
+            "mock-ok"
+        } else if mock_is_fast_clean_tag(raw) {
+            "mock-ok[${raw}]"
+        } else {
+            let tag = mock_sanitize_raw_slow(raw)
+            if tag.is_empty() { "mock-ok" } else { "mock-ok[${tag}]" }
+        }
+        return .Ok(mock_build_response(target, req, move content, "", [], 1u64))
+    }
+    let tag = mock_sanitize_tag(req)
+    let content = mock_synthesize_for_format(req.response_format, "", tag)
+    .Ok(mock_build_response(target, req, move content, "", [], 1u64))
+}

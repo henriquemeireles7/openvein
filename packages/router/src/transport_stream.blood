@@ -1,0 +1,765 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// True Incremental Streaming HTTP/1.1 Transport (Pure Blood TCP + Curl IoChild)
+// ---------------------------------------------------------------------------
+
+const MAX_STREAM_HEADER_BYTES: u64 = 65_536u64
+const MAX_STREAM_ERROR_BYTES: u64 = 16_384u64
+const STREAM_ERROR_TRUNCATED: str = " ...[truncated]"
+const MAX_CHUNK_SIZE_LINE_BYTES: u64 = 256u64
+const STREAM_READ_BUF_BYTES: u64 = 8_192u64
+const MAX_INTERIM_RESPONSES: u8 = 8u8
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS: i64 = 30_000i64
+
+const CHUNK_STATE_SIZE: u8 = 0u8
+const CHUNK_STATE_PAYLOAD: u8 = 1u8
+const CHUNK_STATE_CRLF: u8 = 2u8
+const CHUNK_STATE_DONE: u8 = 3u8
+
+@inline
+priv fn resolve_stream_idle_ms(eff_timeout: i64, idle_timeout_ms: i64) -> i64 {
+    if idle_timeout_ms > 0i64 { return std.num.min(eff_timeout, idle_timeout_ms) }
+    std.num.min(eff_timeout, DEFAULT_STREAM_IDLE_TIMEOUT_MS)
+}
+
+@derive(Eq, Show)
+pub struct StreamHttpResult {
+    pub retry_after_ms: u64 = 0u64
+    pub status: u16
+    pub error_body: str
+    pub elapsed_ms: u64
+    pub aborted: bool
+}
+
+priv struct StreamHeadInfo {
+    retry_after: str = ""
+    reusable: bool = false
+    status: u16
+    is_chunked: bool
+    has_content_length: bool
+    content_length: u64
+}
+
+pub struct ChunkedStreamDecoder {
+    priv state: u8
+    priv remaining: u64
+    priv saw_cr: bool
+    priv total_bytes: u64
+    priv max_bytes: u64
+    priv line_buf: std.bytes.Bytes
+}
+
+pub fn ChunkedStreamDecoder.new(max_bytes: u64) -> ChunkedStreamDecoder {
+    ChunkedStreamDecoder {
+        state: CHUNK_STATE_SIZE,
+        remaining: 0u64,
+        saw_cr: false,
+        total_bytes: 0u64,
+        max_bytes: max_bytes,
+        line_buf: std.bytes.Bytes.with_capacity(32u64),
+    }
+}
+
+pub fn ChunkedStreamDecoder.is_done(dec: ChunkedStreamDecoder) -> bool {
+    dec.state == CHUNK_STATE_DONE
+}
+
+pub fn ChunkedStreamDecoder.decoded_bytes(dec: ChunkedStreamDecoder) -> u64 {
+    dec.total_bytes
+}
+
+priv fn step_chunk_size_line(mut dec: ChunkedStreamDecoder, data: [u8], pos: u64) -> Result<u64, str> {
+    let nl = std.bytes.find_byte(data, pos, data.len, '\n')
+    if nl >= data.len {
+        let add = data.len - pos
+        if dec.line_buf.len() + add > MAX_CHUNK_SIZE_LINE_BYTES {
+            return .Err("chunked size line exceeded safety limit")
+        }
+        dec.line_buf.push_bytes(data[pos..data.len])
+        return .Ok(data.len)
+    }
+    let chunk_len = if dec.line_buf.is_empty() {
+        parse_hex_chunk_size(data, pos, nl)?
+    } else {
+        let add = nl - pos
+        if dec.line_buf.len() + add > MAX_CHUNK_SIZE_LINE_BYTES {
+            return .Err("chunked size line exceeded safety limit")
+        }
+        if add > 0u64 { dec.line_buf.push_bytes(data[pos..nl]) }
+        let line_v = dec.line_buf.view_of()
+        let parsed = parse_hex_chunk_size(line_v, 0u64, line_v.len)?
+        dec.line_buf.clear()
+        parsed
+    }
+    if chunk_len == 0u64 {
+        dec.state = CHUNK_STATE_DONE
+    } else {
+        dec.remaining = chunk_len
+        dec.state = CHUNK_STATE_PAYLOAD
+    }
+    .Ok(nl + 1u64)
+}
+
+priv fn step_chunk_crlf(mut dec: ChunkedStreamDecoder, b: u8) -> Result<bool, str> {
+    if !dec.saw_cr {
+        if b == '\r' { dec.saw_cr = true; return .Ok(true) }
+        if b == '\n' { dec.state = CHUNK_STATE_SIZE; return .Ok(true) }
+        return .Err("missing CRLF after chunk payload")
+    }
+    if b == '\n' {
+        dec.saw_cr = false
+        dec.state = CHUNK_STATE_SIZE
+        return .Ok(true)
+    }
+    .Err("missing LF after CR in chunk payload")
+}
+
+/// Incrementally decodes HTTP/1.1 `Transfer-Encoding: chunked` bytes across
+/// arbitrary packet splits, invoking `on_chunk` as soon as payload bytes arrive.
+/// Returns `Ok(false)` when `on_chunk` returns `false` (early cancel).
+pub fn ChunkedStreamDecoder.feed(
+    mut dec: ChunkedStreamDecoder,
+    data: [u8],
+    on_chunk: ([u8]) -> bool,
+) -> Result<bool, str> {
+    let pos: u64 = 0u64
+    while pos < data.len && dec.state != CHUNK_STATE_DONE {
+        if dec.state == CHUNK_STATE_SIZE {
+            pos = step_chunk_size_line(mut dec, data, pos)?
+        } else if dec.state == CHUNK_STATE_PAYLOAD {
+            let take = std.num.min(data.len - pos, dec.remaining)
+            if dec.total_bytes + take > dec.max_bytes {
+                return .Err("decoded chunked body exceeded max_response_bytes")
+            }
+            dec.total_bytes += take
+            dec.remaining -= take
+            let end = pos + take
+            if !on_chunk(data[pos..end]) { return .Ok(false) }
+            pos = end
+            if dec.remaining == 0u64 {
+                dec.saw_cr = false
+                dec.state = CHUNK_STATE_CRLF
+            }
+        } else {
+            let _ = step_chunk_crlf(mut dec, data[pos])?
+            pos += 1u64
+        }
+    }
+    .Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Incremental HTTP Response Header Parser (Supports HTTP/1.0, 1.1, 2, 3 & 1xx)
+// ---------------------------------------------------------------------------
+
+priv fn find_crlf_crlf_from(bs: [u8], start: u64) -> Option<u64> {
+    if bs.len < 4u64 { return .None }
+    let i = start
+    let lim = bs.len - 3u64
+    while i < lim {
+        if bs[i] == '\r' && bs[i + 1u64] == '\n' && bs[i + 2u64] == '\r' && bs[i + 3u64] == '\n' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn trim_http_ws(bs: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s = start
+    let e = end
+    while s < e && (bs[s] == ' ' || bs[s] == '\t' || bs[s] == '\r') { s += 1u64 }
+    while e > s && (bs[e - 1u64] == ' ' || bs[e - 1u64] == '\t' || bs[e - 1u64] == '\r') { e -= 1u64 }
+    (s, e)
+}
+
+priv fn parse_status_u16(bs: [u8], s: u64, e: u64) -> Result<u16, str> {
+    if e - s != 3u64 { return .Err("invalid HTTP status code") }
+    let acc: u64 = 0u64
+    let i = s
+    while i < e {
+        let c = bs[i]
+        if c < '0' || c > '9' { return .Err("non-digit HTTP status code") }
+        acc = acc * 10u64 + (c - '0').to_u64()
+        i += 1u64
+    }
+    if acc < 100u64 || acc > 599u64 { return .Err("HTTP status code out of range") }
+    .Ok(acc.to_u16())
+}
+
+priv fn parse_u64_strict(bs: [u8], s: u64, e: u64) -> Result<u64, str> {
+    if s >= e || e - s > 20u64 { return .Err("invalid Content-Length header") }
+    let acc: u64 = 0u64
+    let i = s
+    while i < e {
+        let c = bs[i]
+        if c < '0' || c > '9' { return .Err("non-digit in Content-Length header") }
+        let d = (c - '0').to_u64()
+        if acc > (18_446_744_073_709_551_615u64 - d) / 10u64 {
+            return .Err("Content-Length overflow")
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Ok(acc)
+}
+
+priv fn parse_stream_head_line(mut info: StreamHeadInfo, bs: [u8], pos: u64, lf: u64) -> Result<bool, str> {
+    let (ls, le) = trim_http_ws(bs, pos, lf)
+    let ci = find_byte_in(bs, ls, le, ':')
+    if ci <= ls || ci >= le || pos != ls {
+        info.reusable = false
+        return .Ok(false)
+    }
+    let (ns, ne) = trim_http_ws(bs, ls, ci)
+    if ne != ci { info.reusable = false }
+    let (vs, ve) = trim_http_ws(bs, ci + 1u64, le)
+    let name = lower_bytes_to_str(bs, ns, ne)
+    if name == "retry-after" {
+        if ve - vs <= 29u64 { info.retry_after = std.text.from_utf8_lossy(bs[vs..ve]) }
+    } else if name == "connection" {
+        if lower_bytes_to_str(bs, vs, ve) != "keep-alive" { info.reusable = false }
+    } else if name == "transfer-encoding" {
+        info.reusable = false
+        if lower_bytes_to_str(bs, vs, ve).contains("chunked") { info.is_chunked = true }
+    } else if name == "content-length" && !info.is_chunked {
+        if info.has_content_length { return .Err("duplicate Content-Length") }
+        info.content_length = parse_u64_strict(bs, vs, ve)?
+        info.has_content_length = true
+    }
+    .Ok(true)
+}
+
+priv fn is_valid_http_version(bs: [u8], s: u64, e: u64) -> bool {
+    let n = e - s
+    if n == 6u64 {
+        return std.bytes.eq(bs[s..e], "HTTP/2") || std.bytes.eq(bs[s..e], "HTTP/3")
+    }
+    if n == 8u64 {
+        return std.bytes.eq(bs[s..e], "HTTP/1.1")
+            || std.bytes.eq(bs[s..e], "HTTP/1.0")
+            || std.bytes.eq(bs[s..e], "HTTP/2.0")
+    }
+    false
+}
+
+priv fn parse_stream_head_block(bs: [u8], sep: u64) -> Result<StreamHeadInfo, str> {
+    let line0_end = find_byte_in(bs, 0u64, sep, '\n')
+    let (s0, e0) = trim_http_ws(bs, 0u64, line0_end)
+    if s0 != 0u64 || e0 - s0 < 9u64 {
+        return .Err("malformed HTTP status line")
+    }
+    let sp1 = find_byte_in(bs, s0, e0, ' ')
+    if sp1 >= e0 || !is_valid_http_version(bs, s0, sp1) {
+        return .Err("malformed HTTP status line")
+    }
+    let (cs, ce) = trim_http_ws(bs, sp1 + 1u64, e0)
+    let sp2 = find_byte_in(bs, cs, ce, ' ')
+    let status = parse_status_u16(bs, cs, sp2)?
+    let info = StreamHeadInfo {
+        status: status,
+        reusable: sp1 == 8u64 && std.bytes.eq(bs[0u64..8u64], "HTTP/1.1"),
+        is_chunked: false,
+        has_content_length: false,
+        content_length: 0u64,
+    }
+    let pos = if line0_end < sep { line0_end + 1u64 } else { sep }
+    while pos < sep {
+        let lf = find_byte_in(bs, pos, sep, '\n')
+        let _ = parse_stream_head_line(mut info, bs, pos, lf)?
+        pos = if lf < sep { lf + 1u64 } else { sep }
+    }
+    if info.is_chunked { info.has_content_length = false; info.content_length = 0u64 }
+    .Ok(move info)
+}
+
+// ---------------------------------------------------------------------------
+// Unified Incremental Wire-to-Body Framing State Machine
+// ---------------------------------------------------------------------------
+
+priv struct StreamWireState {
+    retry_after: str = ""
+    reusable: bool = false
+    interim_count: u8 = 0u8
+    header_done: bool
+    decode_chunked_te: bool
+    status: u16
+    is_chunked: bool
+    has_content_length: bool
+    content_length: u64
+    max_bytes: u64
+    body_bytes: u64
+    body_done: bool
+    aborted: bool
+    hdr_buf: std.bytes.Bytes
+    err_buf: std.bytes.Bytes
+    chunked: ChunkedStreamDecoder
+}
+
+priv fn new_stream_wire_state(max_bytes: u64, decode_chunked_te: bool) -> StreamWireState {
+    StreamWireState {
+        header_done: false,
+        decode_chunked_te: decode_chunked_te,
+        status: 0u16,
+        is_chunked: false,
+        has_content_length: false,
+        content_length: 0u64,
+        max_bytes: max_bytes,
+        body_bytes: 0u64,
+        body_done: false,
+        aborted: false,
+        hdr_buf: std.bytes.Bytes.with_capacity(512u64),
+        err_buf: std.bytes.Bytes.new(),
+        chunked: ChunkedStreamDecoder.new(max_bytes),
+    }
+}
+
+priv fn is_2xx_status(status: u16) -> bool {
+    status >= 200u16 && status < 300u16
+}
+
+priv fn dispatch_decoded_body(
+    mut st: StreamWireState,
+    chunk: [u8],
+    elapsed_ms: u64,
+    on_body: ([u8], u64, bool) -> bool,
+) -> bool {
+    if chunk.len == 0u64 { return true }
+    if !is_2xx_status(st.status) {
+        st.err_buf.push_bytes(chunk)
+        return true
+    }
+    if !on_body(chunk, elapsed_ms, false) {
+        st.aborted = true
+        return false
+    }
+    true
+}
+
+priv fn feed_chunked_body_slice(
+    mut st: StreamWireState,
+    slice: [u8],
+    elapsed_ms: u64,
+    on_body: ([u8], u64, bool) -> bool,
+) -> Result<bool, str> {
+    let ok_status = is_2xx_status(st.status)
+    let aborted_here = false
+    let err_tmp = std.bytes.Bytes.new()
+    let keep = ChunkedStreamDecoder.feed(mut st.chunked, slice, |decoded| {
+        if decoded.len == 0u64 { return true }
+        if !ok_status {
+            err_tmp.push_bytes(decoded)
+            return true
+        }
+        if !on_body(decoded, elapsed_ms, false) {
+            aborted_here = true
+            return false
+        }
+        true
+    })?
+    if !err_tmp.is_empty() { st.err_buf.push_bytes(err_tmp.view_of()) }
+    if aborted_here { st.aborted = true }
+    st.body_bytes = ChunkedStreamDecoder.decoded_bytes(st.chunked)
+    if ChunkedStreamDecoder.is_done(st.chunked) { st.body_done = true }
+    .Ok(keep && !st.body_done)
+}
+
+priv fn feed_body_slice(
+    mut st: StreamWireState,
+    slice: [u8],
+    elapsed_ms: u64,
+    on_body: ([u8], u64, bool) -> bool,
+) -> Result<bool, str> {
+    if slice.len == 0u64 || st.body_done || st.aborted {
+        return .Ok(!st.body_done && !st.aborted)
+    }
+    if st.decode_chunked_te && st.is_chunked {
+        return feed_chunked_body_slice(mut st, slice, elapsed_ms, on_body)
+    }
+    let take = if st.has_content_length {
+        let rem = if st.content_length > st.body_bytes { st.content_length - st.body_bytes } else { 0u64 }
+        std.num.min(slice.len, rem)
+    } else {
+        slice.len
+    }
+    if take != slice.len { st.reusable = false }
+    if st.body_bytes + take > st.max_bytes {
+        return .Err("streaming HTTP response exceeded max_response_bytes")
+    }
+    st.body_bytes += take
+    let keep = dispatch_decoded_body(mut st, slice[0u64..take], elapsed_ms, on_body)
+    if st.has_content_length && st.body_bytes >= st.content_length {
+        st.body_done = true
+    }
+    .Ok(keep && !st.body_done)
+}
+
+priv fn consume_headers_loop(
+    mut st: StreamWireState,
+    elapsed_ms: u64,
+    on_body: ([u8], u64, bool) -> bool,
+) -> Result<bool, str> {
+    loop {
+        let hv = st.hdr_buf.view_of()
+        let .Some(sep) = find_crlf_crlf_from(hv, 0u64) else {
+            if hv.len > MAX_STREAM_HEADER_BYTES {
+                return .Err("HTTP response headers exceeded safety limit")
+            }
+            return .Ok(true)
+        }
+        let info = parse_stream_head_block(hv, sep)?
+        let body_start = sep + 4u64
+        let rest_len = hv.len - body_start
+        if info.status >= 100u16 && info.status < 200u16 {
+            if st.interim_count >= MAX_INTERIM_RESPONSES {
+                return .Err("too many 1xx interim HTTP responses")
+            }
+            st.interim_count += 1u8
+            let next_buf = std.bytes.Bytes.with_capacity(rest_len + 64u64)
+            if rest_len > 0u64 { next_buf.push_bytes(hv[body_start..hv.len]) }
+            st.hdr_buf = move next_buf
+            continue
+        }
+        st.header_done = true
+        st.retry_after = info.retry_after.clone()
+        st.reusable = info.reusable && rest_len <= info.content_length
+        st.status = info.status
+        st.is_chunked = info.is_chunked
+        st.has_content_length = info.has_content_length
+        st.content_length = info.content_length
+        if st.has_content_length && st.content_length == 0u64 {
+            st.body_done = true
+            st.hdr_buf.clear()
+            return .Ok(false)
+        }
+        if rest_len == 0u64 {
+            st.hdr_buf.clear()
+            return .Ok(true)
+        }
+        let tail = std.bytes.Bytes.into_vec(move st.hdr_buf)
+        st.hdr_buf = std.bytes.Bytes.new()
+        let tail_v = tail.view_of()
+        return feed_body_slice(mut st, tail_v[body_start..tail_v.len], elapsed_ms, on_body)
+    }
+}
+
+priv fn feed_wire_chunk(
+    mut st: StreamWireState,
+    raw: [u8],
+    elapsed_ms: u64,
+    on_body: ([u8], u64, bool) -> bool,
+) -> Result<bool, str> {
+    if raw.len == 0u64 { return .Ok(!st.body_done && !st.aborted) }
+    if st.header_done {
+        return feed_body_slice(mut st, raw, elapsed_ms, on_body)
+    }
+    if st.hdr_buf.len() + raw.len > MAX_STREAM_HEADER_BYTES + STREAM_READ_BUF_BYTES {
+        return .Err("HTTP response headers exceeded safety limit")
+    }
+    st.hdr_buf.push_bytes(raw)
+    consume_headers_loop(mut st, elapsed_ms, on_body)
+}
+
+priv fn verify_stream_eof(st: StreamWireState) -> Result<bool, str> {
+    if st.aborted { return .Ok(true) }
+    if !st.header_done {
+        return .Err("HTTP stream closed before response headers completed")
+    }
+    if st.decode_chunked_te && st.is_chunked && !ChunkedStreamDecoder.is_done(st.chunked) {
+        return .Err("HTTP chunked stream truncated before final chunk")
+    }
+    if st.has_content_length && st.body_bytes < st.content_length {
+        return .Err("HTTP stream truncated before Content-Length")
+    }
+    .Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Pure Blood Loopback TCP Streaming Client
+// ---------------------------------------------------------------------------
+
+priv fn recv_stream_with_deadline(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    want: u64,
+    deadline_ms: i64,
+) -> i64 needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut buf, want)?) } catch { e => .Err(e) }
+        match got {
+            .Ok(n) => return n.to_i64()
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    if now_ms() >= deadline_ms { return -1i64 }
+                    wait_readable_until(fd, deadline_ms)
+                    continue
+                }
+                return -2i64
+            }
+        }
+    }
+}
+
+priv fn finalize_stream_http_result(
+    move st: StreamWireState,
+    t0: u64,
+    on_body: ([u8], u64, bool) -> bool,
+) -> StreamHttpResult needs { std.sys.Clock } {
+    let elapsed = elapsed_since_ms(t0)
+    let aborted = st.aborted
+    if is_2xx_status(st.status) && !aborted {
+        let empty: [u8] = ""
+        if !on_body(empty, elapsed, true) { aborted = true }
+    }
+    let err_body = if is_2xx_status(st.status) { "" } else { std.bytes.Bytes.into_str_lossy(move st.err_buf) }
+    StreamHttpResult {
+        status: st.status,
+        error_body: err_body,
+        retry_after_ms: if st.retry_after.is_empty() { 0u64 } else { bloodkit.resilience.parse_retry_after_ms(st.retry_after.trim(), router_wall_ms(), MAX_RETRY_AFTER_MS) },
+        elapsed_ms: elapsed,
+        aborted: aborted,
+    }
+}
+
+/// Pure Blood incremental TCP HTTP/1.1 POST streaming client with explicit
+/// per-read idle stall timeout (`idle_timeout_ms <= 0` defaults to `min(timeout_ms, 30_000)`).
+pub fn http_post_local_stream_with_idle(
+    url: str,
+    headers: [bloodkit.http.HttpHeader],
+    body: str,
+    timeout_ms: i64,
+    idle_timeout_ms: i64,
+    max_response_bytes: u64,
+    on_body: ([u8], u64, bool) -> bool,
+) -> Result<StreamHttpResult, str> needs { std.sys.Net, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let cap = if max_response_bytes == 0u64 { DEFAULT_MAX_RESPONSE_BYTES } else { max_response_bytes }
+    let (fd, eff_timeout) = connect_and_send_local_post(url, headers, body, timeout_ms)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let eff_idle = resolve_stream_idle_ms(eff_timeout, idle_timeout_ms)
+    let st = new_stream_wire_state(cap, true)
+    let read_buf = std.bytes.Bytes.with_capacity(STREAM_READ_BUF_BYTES)
+    let total_deadline = now_ms() + eff_timeout
+    loop {
+        let now = now_ms()
+        if now >= total_deadline { return .Err("local HTTP stream timed out") }
+        let read_deadline = std.num.min(total_deadline, now + eff_idle)
+        read_buf.clear()
+        let n = recv_stream_with_deadline(fd, mut read_buf, STREAM_READ_BUF_BYTES, read_deadline)
+        if n == -1i64 {
+            if now_ms() >= total_deadline { return .Err("local HTTP stream timed out") }
+            return .Err("local HTTP stream read-idle timed out")
+        }
+        if n == -2i64 { return .Err("local HTTP stream connection reset") }
+        if n == 0i64 { break }
+        let keep = feed_wire_chunk(mut st, read_buf.view_of(), elapsed_since_ms(t0), on_body)?
+        if !keep { break }
+    }
+    let _ = verify_stream_eof(st)?
+    .Ok(finalize_stream_http_result(move st, t0, on_body))
+}
+
+/// Pure Blood incremental TCP HTTP/1.1 POST streaming client for loopback providers.
+/// Parses headers immediately on `\r\n\r\n`, decodes chunked TE on the fly, invokes
+/// `on_body` as soon as bytes arrive, and closes the TCP socket immediately on cancel.
+pub fn http_post_local_stream(
+    url: str,
+    headers: [bloodkit.http.HttpHeader],
+    body: str,
+    timeout_ms: i64,
+    max_response_bytes: u64,
+    on_body: ([u8], u64, bool) -> bool,
+) -> Result<StreamHttpResult, str> needs { std.sys.Net, std.sys.Clock } {
+    http_post_local_stream_with_idle(url, headers, body, timeout_ms, 0i64, max_response_bytes, on_body)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming HTTPS Curl Transport (`-N --no-buffer -i` + `std.sys.IoChild`)
+// ---------------------------------------------------------------------------
+
+priv fn build_curl_stream_command(
+    curl_bin: str,
+    eff_ms: i64,
+    cap: u64,
+    body_path: str,
+) -> std.sys.Command needs { std.sys.Env } {
+    let max_time_s = (eff_ms + 999i64) / 1000i64
+    let connect_s = std.num.min(max_time_s, 10i64)
+    let cmd = std.sys.command(curl_bin)
+    cmd.args = [
+        "-sS",
+        "-N",
+        "--no-buffer",
+        "-i",
+        "-X", "POST",
+        "--proto", "=https",
+        "--proto-redir", "=https",
+        "--tlsv1.2",
+        "--max-redirs", "0",
+        "--max-filesize", "${cap}",
+        "--max-time", "${max_time_s}",
+        "--connect-timeout", "${connect_s}",
+        "--config", "-",
+    ]
+    finish_curl_command(mut cmd, body_path, eff_ms)
+    cmd
+}
+
+priv fn stream_curl_child_loop(
+    mut child: std.sys.IoChild,
+    mut st: StreamWireState,
+    t0: u64,
+    total_deadline_ms: i64,
+    idle_timeout_ms: i64,
+    on_body: ([u8], u64, bool) -> bool,
+) -> Result<bool, str> needs { std.sys.Clock } {
+    let read_buf = std.bytes.Bytes.with_capacity(STREAM_READ_BUF_BYTES)
+    loop {
+        let now = now_ms()
+        if now >= total_deadline_ms { return .Err("provider HTTPS stream timed out") }
+        let wait_ms = std.num.min(total_deadline_ms - now, idle_timeout_ms)
+        let rem_ns = wait_ms.to_u64() * 1_000_000u64
+        read_buf.clear()
+        let got: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.IoChild.read_stdout_within(mut child, mut read_buf, rem_ns)?)
+        } catch { e => .Err(e) }
+        match got {
+            .Ok(0u64) => return .Ok(true)
+            .Ok(_) => {
+                let keep = feed_wire_chunk(mut st, read_buf.view_of(), elapsed_since_ms(t0), on_body)?
+                if !keep { return .Ok(false) }
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .TimedOut {
+                    if now_ms() >= total_deadline_ms {
+                        return .Err("provider HTTPS stream timed out")
+                    }
+                    return .Err("provider HTTPS stream read-idle timed out")
+                }
+                return .Err("provider HTTPS stream read failed: ${kind}")
+            }
+        }
+    }
+}
+
+priv fn run_stream_io_child(
+    cmd: std.sys.Command,
+    cfg_stdin: str,
+    headers: [bloodkit.http.HttpHeader],
+    eff_ms: i64,
+    idle_ms: i64,
+    cap: u64,
+    mut spawned_pid: u32,
+    on_body: ([u8], u64, bool) -> bool,
+) -> Result<StreamHttpResult, str> needs { std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: false,
+    }
+    let child_res = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move child_res else {
+        return .Err("failed spawning streaming curl process")
+    }
+    spawned_pid = std.sys.IoChild.pid(child)
+    if !cfg_stdin.is_empty() {
+        let cfg_bs: [u8] = cfg_stdin
+        let wr = try std.sys.IoChild.write_all(mut child, cfg_bs)
+        if wr is .Err(_) {
+            std.sys.IoChild.abort(move child)
+            return .Err("failed writing curl --config stdin")
+        }
+    }
+    std.sys.IoChild.close_stdin(mut child)
+
+    let st = new_stream_wire_state(cap, false)
+    let total_deadline = now_ms() + eff_ms
+    let loop_res = stream_curl_child_loop(mut child, mut st, t0, total_deadline, idle_ms, on_body)
+    match loop_res {
+        .Err(msg) => {
+            std.sys.IoChild.abort(move child)
+            return .Err(redact_with_headers(msg, headers))
+        }
+        .Ok(false) => {
+            std.sys.IoChild.abort(move child)
+            return .Ok(finalize_stream_http_result(move st, t0, on_body))
+        }
+        .Ok(true) => {}
+    }
+    let out = match try std.sys.IoChild.close(move child) {
+        .Ok(o) => o
+        .Err(std.sys.IoError { kind, .. }) => return .Err(redact_with_headers("curl stream transport failed: ${kind}", headers))
+    }
+    if out.timed_out { return .Err("provider HTTPS stream timed out") }
+    if !exit_code_is_zero(out.status) {
+        let raw_err = out.stderr.trim()
+        let msg = if raw_err.is_empty() { "curl HTTPS stream failed" } else { raw_err }
+        return .Err(redact_with_headers(msg, headers))
+    }
+    let _ = verify_stream_eof(st)?
+    .Ok(finalize_stream_http_result(move st, t0, on_body))
+}
+
+priv fn http_post_https_curl_stream(
+    url: str,
+    headers: [bloodkit.http.HttpHeader],
+    body: str,
+    timeout_ms: i64,
+    idle_timeout_ms: i64,
+    max_response_bytes: u64,
+    on_body: ([u8], u64, bool) -> bool,
+) -> Result<StreamHttpResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let base_cfg = build_curl_config_stdin(headers, url)?
+    let cfg_stdin = "${base_cfg}header = \"Expect:\"\n"
+    let (eff_ms, cap) = resolve_curl_limits(timeout_ms, max_response_bytes)
+    let eff_idle = resolve_stream_idle_ms(eff_ms, idle_timeout_ms)
+    let body_path = maybe_write_temp_body(body)?
+    defer cleanup_temp_body(body_path)
+    let cmd = build_curl_stream_command(resolve_curl_bin(), eff_ms, cap, body_path)
+    let pid: u32 = 0u32
+    run_stream_io_child(cmd, cfg_stdin, headers, eff_ms, eff_idle, cap, mut pid, on_body)
+}
+
+/// Validates `url` via `validate_provider_url`, then dispatches loopback `http://`
+/// to incremental pure Blood TCP and remote `https://` to native `bloodkit.http` streaming
+/// (with `OPENVEIN_HTTPS_TRANSPORT=curl` one-release fallback).
+pub fn http_post_provider_stream_with_idle(
+    url: str,
+    headers: [bloodkit.http.HttpHeader],
+    body: str,
+    allow_local_http: bool,
+    timeout_ms: i64,
+    idle_timeout_ms: i64,
+    max_response_bytes: u64,
+    on_body: ([u8], u64, bool) -> bool,
+) -> Result<StreamHttpResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let safe_url = validate_provider_url(url, allow_local_http)?
+    if safe_url.starts_with("http://") {
+        return http_post_local_stream_with_idle(safe_url, headers, body, timeout_ms, idle_timeout_ms, max_response_bytes, on_body)
+    }
+    // TEMP(openvein): remove curl fallback one release after native bloodkit.http ships.
+    if use_curl_https_fallback() {
+        return http_post_https_curl_stream(safe_url, headers, body, timeout_ms, idle_timeout_ms, max_response_bytes, on_body)
+    }
+    http_post_native_stream(safe_url, headers, body, false, timeout_ms, max_response_bytes, on_body)
+}
+
+/// Validates `url` via `validate_provider_url`, then dispatches loopback `http://`
+/// to incremental pure Blood TCP (`http_post_local_stream`) and remote `https://`
+/// to native `bloodkit.http` streaming (with `OPENVEIN_HTTPS_TRANSPORT=curl` fallback).
+pub fn http_post_provider_stream(
+    url: str,
+    headers: [bloodkit.http.HttpHeader],
+    body: str,
+    allow_local_http: bool,
+    timeout_ms: i64,
+    max_response_bytes: u64,
+    on_body: ([u8], u64, bool) -> bool,
+) -> Result<StreamHttpResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    http_post_provider_stream_with_idle(url, headers, body, allow_local_http, timeout_ms, 0i64, max_response_bytes, on_body)
+}

@@ -1,0 +1,162 @@
+namespace openvein.router
+
+priv fn rotating_mock(
+    target: openvein.core.RouteTarget,
+    _req: openvein.core.CompletionRequest,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    if target.vault_key_label == "first" {
+        let err = openvein.core.make_router_err("limit", "rate limited", .Mock, 429u16, true)
+        err.retry_after_ms = 2000u64
+        return .Err(move err)
+    }
+    .Ok(openvein.core.CompletionResponse { model: "test", provider: .Mock, content: target.vault_key_label.clone() })
+}
+
+test "pool: a 429 rotates immediately even with zero ordinary retries and leaves the breaker closed" {
+    provide { std.sys.Host } {
+        let t = mock_test_target("test")
+        t.api_key_pool = [openvein.core.KeyLabel { label: "first" }, openvein.core.KeyLabel { label: "second" }]
+        let r = Router.new(RouterConfig { targets: [t], circuit_failure_threshold: 1u32 })
+        let .Ok(reply) = Router.complete_with_mock(mut r, mw_test_req(), noop_chunk_cb, rotating_mock) else { assert false; return }
+        assert reply.content == "second" && reply.attempts == 2u32
+        assert Router.target_circuit_state(r, 0u64) is .Some(.Closed)
+        let .Ok(again) = Router.complete_with_mock(mut r, mw_test_req(), noop_chunk_cb, rotating_mock) else { assert false; return }
+        assert again.content == "second" && again.attempts == 1u32
+    }
+}
+
+test "pool: weighted fairness, cooldown expiry and duplicate labels" {
+    let t = mock_test_target("test")
+    t.api_key_pool = [openvein.core.KeyLabel { label: "first", weight: 2u64 }, openvein.core.KeyLabel { label: "second" }]
+    let h: Vec<KeyHealth> = []
+    let i = 0u64
+    while i < 30u64 {
+        assert choose_key(mut h, 0u64, mut t, 1000i64).is_ok()
+        i += 1u64
+    }
+    assert h[0u64].used == 20u64 && h[1u64].used == 10u64
+    h[0u64].cooldown_until_ms = 2000i64
+    h[1u64].cooldown_until_ms = 3000i64
+    let .Err(err) = choose_key(mut h, 0u64, mut t, 1500i64) else { assert false; return }
+    assert err.retry_after_ms == 500u64
+    assert choose_key(mut h, 0u64, mut t, 2000i64).is_ok()
+    assert t.vault_key_label == "first"
+    t.api_key_pool[1u64].label = "first"
+    assert choose_key(mut h, 0u64, mut t, 3000i64).is_err()
+}
+
+test "retry-after: seconds, UTC HTTP dates, expired and malformed values, bounded waits" {
+    assert parse_retry_after_ms(" 2 ", 100i64) == 2000u64
+    assert parse_retry_after_ms("\t5\r\n", 100i64) == 5000u64
+    assert parse_retry_after_ms("0", 100i64) == 0u64
+    assert parse_retry_after_ms("Thu, 01 Jan 1970 00:01:00 GMT", 58000i64) == 2000u64
+    assert parse_retry_after_ms("Thu, 01 Jan 1970 00:00:00 GMT", 1000i64) == 0u64
+    assert parse_retry_after_ms("Thu, 29 Feb 2024 12:00:00 GMT", 1_709_207_990_000i64) == 10_000u64
+    assert parse_retry_after_ms("Wed, 29 Feb 2023 12:00:00 GMT", 0i64) == 0u64
+    assert parse_retry_after_ms("Fri, 01 Jan 2099 00:00:00 GMT", 1_700_000_000_000i64) == MAX_RETRY_AFTER_MS
+    assert parse_retry_after_ms("2x", 0i64) == 0u64
+    assert parse_retry_after_ms("-5", 0i64) == 0u64
+    assert parse_retry_after_ms("999999999", 0i64) == MAX_RETRY_AFTER_MS
+    assert parse_retry_after_ms("99999999999999999999999", 0i64) == MAX_RETRY_AFTER_MS
+    assert parse_retry_after_ms("éééééé", 0i64) == 0u64
+    assert parse_retry_after_ms("", 0i64) == 0u64
+    // Direct parity with bloodkit.resilience.parse_retry_after_ms
+    let samples: Vec<(str, i64)> = [
+        (" 12 ", 0i64),
+        ("Thu, 01 Jan 1970 00:01:00 GMT", 58_000i64),
+        ("Thu, 01 Jan 1970 00:00:00 GMT", 1_000i64),
+        ("999999999", 0i64),
+        ("bad", 0i64),
+    ]
+    for (raw, now) in samples {
+        assert parse_retry_after_ms(raw, now) == bloodkit.resilience.parse_retry_after_ms(raw, now, MAX_RETRY_AFTER_MS)
+    }
+}
+
+test "pool: only explicit single-length HTTP 1.1 framing is reusable" {
+    let wire = "HTTP/1.1 429 Rate Limited\r\nContent-Length: 3\r\nRetry-After: 2"
+    let .Ok(head) = parse_stream_head_block(wire, wire.len()) else { assert false; return }
+    assert head.reusable && head.retry_after == "2"
+    let closed = "${wire}\r\nConnection: close"
+    let .Ok(other) = parse_stream_head_block(closed, closed.len()) else { assert false; return }
+    assert !other.reusable
+    let duplicate = "${wire}\r\nContent-Length: 2"
+    assert parse_stream_head_block(duplicate, duplicate.len()).is_err()
+}
+
+test "pool: refuse nonlocal and malformed URLs without opening a socket" {
+    provide { std.sys.Host } {
+        let pool = ConnPool.new()
+        defer ConnPool.close(move pool)
+        assert ConnPool.post(mut pool, "http://192.0.2.1:80/api", [], "{}", 50i64, 2048u64).is_err()
+        assert ConnPool.post(mut pool, "http://127.0.0.1:bad/api", [], "{}", 50i64, 2048u64).is_err()
+        assert pool.connections == 0u64
+    }
+}
+
+priv fn serve_two_pool_calls(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => return }
+    defer std.sys.Net.close_quiet(move conn)
+    let _ = try std.sys.Net.set_nonblocking(conn, true)
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    let i = 0u64
+    while i < 2u64 {
+        buf.clear()
+        let deadline = now_ms() + 3000i64
+        while !std.text.from_utf8_lossy(buf.view_of()).ends_with("\r\n\r\n{}") {
+            if buf.len() > 4096u64 || recv_stream_with_deadline(conn, mut buf, 2048u64, deadline) <= 0i64 { return }
+        }
+        let wire = if i == 0u64 {
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        } else {
+            "HTTP/1.1 429 Rate Limited\r\nContent-Length: 4\r\nConnection: close\r\nRetry-After: 2\r\n\r\nwait"
+        }
+        let _ = try std.sys.Net.send(conn, wire)
+        i += 1u64
+    }
+}
+
+test "pool: reuse a live loopback socket once, honor Retry-After, then discard on close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${port}/v1"
+        let p = ConnPool.new()
+        defer ConnPool.close(move p)
+        let (a, b) = scope {
+            let srv = fork { serve_two_pool_calls(listener) }
+            let first = ConnPool.post(mut p, url, [], "{}", 2000i64, 4096u64)
+            let second = ConnPool.post(mut p, url, [], "{}", 2000i64, 4096u64)
+            let _ = std.tasks.Task.join(move srv)
+            (move first, move second)
+        }
+        let .Ok(one) = a else { assert false; return }
+        let .Ok(two) = b else { assert false; return }
+        assert one.status == 200u16 && one.body == "ok"
+        assert two.status == 429u16 && two.retry_after_ms == 2000u64
+        assert p.connections == 1u64 && p.reuses == 1u64 && p.idle.is_none()
+    }
+}
+
+test "pool: label replacement discards stale counters and preserves other targets" {
+    let h: Vec<KeyHealth> = [KeyHealth { target: 0u64, label: "retired" }, KeyHealth { target: 1u64, label: "live", used: 3u64 }]
+    let t = mock_test_target("test")
+    t.api_key_pool = [openvein.core.KeyLabel { label: "current" }]
+    assert choose_key(mut h, 0u64, mut t, 3000i64).is_ok()
+    assert h.len() == 2u64 && h[0u64].label == "live" && h[0u64].used == 3u64
+    assert h[1u64].label == "current" && h[1u64].used == 1u64
+}
+
+test "pool: a quota rejection does not consume the next half-open probe" {
+    provide { std.sys.Host } {
+        let t = mock_test_target("test")
+        t.api_key_pool = [openvein.core.KeyLabel { label: "first" }]
+        let r = Router.new(RouterConfig { targets: [t], circuit_failure_threshold: 1u32, circuit_recovery_ms: 1i64 })
+        bloodkit.resilience.CircuitBreaker.record_failure(mut r.breakers[0u64], router_now_ms() - 10i64)
+        let .Err(err) = Router.complete_with_mock(mut r, mw_test_req(), noop_chunk_cb, rotating_mock) else { assert false; return }
+        assert err.status == 429u16 && err.retry_after_ms == 2000u64
+        r.config.targets[0u64].api_key_pool.push(openvein.core.KeyLabel { label: "second" })
+        let .Ok(reply) = Router.complete_with_mock(mut r, mw_test_req(), noop_chunk_cb, rotating_mock) else { assert false; return }
+        assert reply.content == "second" && Router.target_circuit_state(r, 0u64) is .Some(.Closed)
+    }
+}

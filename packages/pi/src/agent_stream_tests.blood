@@ -1,0 +1,187 @@
+namespace openvein.pi
+
+// run_agent_stream: event order (TextDelta before ToolCallStart) and cooperative cancel.
+
+priv fn stream_test_router() -> openvein.router.Router {
+    openvein.router.Router.new(openvein.router.RouterConfig {
+        targets: [openvein.core.RouteTarget { provider: .Mock, model: "mock-pi", max_retries: 0u32 }],
+        retry_sleep_enabled: false,
+    })
+}
+
+priv fn stream_test_cfg() -> PiAgentConfig {
+    PiAgentConfig {
+        workspace_root: "/nonexistent-ov-stream",
+        model: "mock-pi",
+        tool_access: .ReadOnly,
+        custom_tools: [openvein.core.ToolDef {
+            name: "calc_double",
+            description: "Doubles an integer input.",
+            parameters_schema_json: "{\"type\":\"object\",\"required\":[\"n\"],\"properties\":{\"n\":{\"type\":\"integer\"}}}",
+            read_only: true,
+        }],
+        max_steps: 6u32,
+    }
+}
+
+priv fn stream_test_host(call: openvein.core.ToolCall) -> Result<str, str> {
+    if call.name == "calc_double" { return .Ok("result=42") }
+    .Err("unknown host tool")
+}
+
+priv fn stream_tool_turn(content: str, ids: [str]) -> openvein.core.CompletionResponse {
+    let calls: Vec<openvein.core.ToolCall> = []
+    for id in ids {
+        calls.push(openvein.core.ToolCall { id: id.clone(), name: "calc_double", arguments_json: "{\"n\":21}" })
+    }
+    openvein.core.CompletionResponse {
+        provider: .Mock,
+        model: "mock-pi",
+        content: content.clone(),
+        reasoning: "think first",
+        finish_reason: .ToolCalls,
+        tool_calls: move calls,
+        usage: openvein.core.Usage { input_tokens: 10u64, output_tokens: 5u64 },
+    }
+}
+
+priv fn stream_final_turn(content: str) -> openvein.core.CompletionResponse {
+    openvein.core.CompletionResponse {
+        provider: .Mock,
+        model: "mock-pi",
+        content: content.clone(),
+        finish_reason: .Stop,
+        usage: openvein.core.Usage { input_tokens: 12u64, output_tokens: 4u64 },
+    }
+}
+
+priv fn ev_kind(e: AgentEvent) -> str {
+    match e {
+        .StepStart { step: _ } => "step_start"
+        .TextDelta { text: _ } => "text"
+        .ReasoningDelta { text: _ } => "reasoning"
+        .ToolCallStart { id: _, name: _ } => "tool_start"
+        .ToolCallEnd { id: _, name: _, ok: _ } => "tool_end"
+        .Compacted { messages: _ } => "compacted"
+        .StepFinish { step: _, tool_calls: _, usage: _ } => "step_finish"
+        .Completed { stop_reason: _, final_text: _ } => "completed"
+        .Cancelled { step: _ } => "cancelled"
+    }
+}
+
+priv fn first_index(kinds: [str], want: str) -> u64 {
+    let i: u64 = 0u64
+    for k in kinds {
+        if k == want { return i }
+        i += 1u64
+    }
+    kinds.len
+}
+
+test "agent stream: deltas arrive before tool calls and events follow step order" {
+    provide { std.sys.Host } {
+        let router = stream_test_router()
+        let kinds: Vec<str> = []
+        let text = ""
+        let tool_ok = false
+        let turn: u32 = 0u32
+        let res = run_agent_stream_with_mock(mut router, stream_test_cfg(), "double 21", stream_test_host, |_t, _req| {
+            turn += 1u32
+            if turn == 1u32 { return .Ok(stream_tool_turn("Let me compute that for you now.", ["c1"])) }
+            .Ok(stream_final_turn("The answer is 42."))
+        }, |ev| {
+            if ev is .TextDelta { text: t } { text = "${text}${t}" }
+            if ev is .ToolCallEnd { id: _, name: _, ok } { tool_ok = ok }
+            kinds.push(ev_kind(ev))
+            true
+        })
+        assert res.stop_reason == .Completed
+        assert res.final_text == "The answer is 42."
+        assert res.steps == 2u32
+        assert res.tool_calls_executed == 1u32
+        assert tool_ok
+        assert text == "Let me compute that for you now.The answer is 42."
+        let ks = kinds.view_of()
+        assert ks[0u64] == "step_start"
+        assert first_index(ks, "reasoning") < first_index(ks, "text")
+        assert first_index(ks, "text") < first_index(ks, "tool_start")
+        assert first_index(ks, "step_finish") < first_index(ks, "tool_start")
+        assert first_index(ks, "tool_start") < first_index(ks, "tool_end")
+        assert ks[ks.len - 1u64] == "completed"
+        assert first_index(ks, "cancelled") == ks.len
+    }
+}
+
+test "agent stream: returning false mid-stream cancels before any tool runs" {
+    provide { std.sys.Host } {
+        let router = stream_test_router()
+        let calls: u32 = 0u32
+        let deltas: u32 = 0u32
+        let kinds: Vec<str> = []
+        let host_runs: u32 = 0u32
+        let long_text = "streamed words ".repeat(20u64)
+        let res = run_agent_stream_with_mock(mut router, stream_test_cfg(), "go", |call| {
+            host_runs += 1u32
+            stream_test_host(call)
+        }, |_t, _req| {
+            calls += 1u32
+            .Ok(stream_tool_turn(long_text, ["c1"]))
+        }, |ev| {
+            kinds.push(ev_kind(ev))
+            if ev is .TextDelta { text: _ } {
+                deltas += 1u32
+                return deltas < 2u32
+            }
+            true
+        })
+        assert res.stop_reason == .Cancelled
+        assert stop_reason_name(res.stop_reason) == "cancelled"
+        assert calls == 1u32
+        assert deltas == 2u32
+        assert res.total_usage.input_tokens == 10u64
+        assert host_runs == 0u32
+        assert res.tool_calls_executed == 0u32
+        assert res.steps == 0u32
+        let ks = kinds.view_of()
+        assert first_index(ks, "tool_start") == ks.len
+        assert ks[ks.len - 1u64] == "cancelled"
+    }
+}
+
+test "agent stream: cancel at ToolCallStart closes out remaining calls without running them" {
+    provide { std.sys.Host } {
+        let router = stream_test_router()
+        let host_runs: u32 = 0u32
+        let res = run_agent_stream_with_mock(mut router, stream_test_cfg(), "go", |call| {
+            host_runs += 1u32
+            stream_test_host(call)
+        }, |_t, _req| {
+            .Ok(stream_tool_turn("calling", ["c1", "c2"]))
+        }, |ev| !(ev is .ToolCallStart { id: _, name: _ }))
+        assert res.stop_reason == .Cancelled
+        assert host_runs == 0u32
+        assert res.steps == 1u32
+        let tool_msgs: u32 = 0u32
+        for m in res.messages {
+            if m.role == .Tool {
+                tool_msgs += 1u32
+                assert m.content.contains("cancelled")
+            }
+        }
+        assert tool_msgs == 2u32
+    }
+}
+
+test "agent stream: run_agent_with_mock keeps legacy non-streaming behaviour" {
+    provide { std.sys.Host } {
+        let router = stream_test_router()
+        let saw_stream = false
+        let res = run_agent_with_mock(mut router, stream_test_cfg(), "hi", stream_test_host, |_t, req| {
+            if req.stream { saw_stream = true }
+            .Ok(stream_final_turn("plain"))
+        })
+        assert res.stop_reason == .Completed
+        assert res.final_text == "plain"
+        assert !saw_stream
+    }
+}

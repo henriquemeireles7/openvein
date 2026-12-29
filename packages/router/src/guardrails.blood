@@ -1,0 +1,207 @@
+namespace openvein.router
+
+@derive(Copy, Eq, Show)
+pub enum GuardrailAction {
+    Block,
+    Redact,
+    Warn,
+}
+
+@derive(Copy, Eq, Show)
+pub enum GuardrailCheck {
+    Injection,
+    SensitiveData,
+    RegexDeny,
+    RegexAllow,
+    InputLimit,
+    OutputLimit,
+}
+
+@derive(Eq, Show)
+pub struct GuardrailRule {
+    pub check: GuardrailCheck
+    pub action: GuardrailAction = .Block
+    pub pattern: str = ""
+}
+
+@derive(Eq, Show)
+pub struct GuardrailConfig {
+    pub before: Vec<GuardrailRule> = []
+    pub after: Vec<GuardrailRule> = []
+    pub max_input_tokens: u64 = 0u64
+    pub max_output_tokens: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum GuardrailStage {
+    Request,
+    Response,
+}
+
+/// Includes only rule index, stage and disposition. No prompt or provider data.
+@derive(Eq, Show)
+pub struct GuardrailEvent {
+    pub stage: GuardrailStage
+    pub check: GuardrailCheck
+    pub action: GuardrailAction
+    pub rule_index: u64
+}
+
+@derive(Eq, Show)
+pub struct GuardrailDecision {
+    pub text: str
+    pub events: Vec<GuardrailEvent> = []
+    pub blocked: bool = false
+}
+
+pub fn default_guardrails() -> GuardrailConfig {
+    let rules: Vec<GuardrailRule> = [
+        GuardrailRule { check: .Injection },
+        GuardrailRule { check: .SensitiveData, action: .Redact },
+    ]
+    GuardrailConfig { before: rules.clone(), after: move rules }
+}
+
+priv fn guard_output_active(g: GuardrailConfig) -> bool {
+    !g.after.is_empty() || g.max_output_tokens > 0u64
+}
+
+priv fn guard_active(g: GuardrailConfig) -> bool {
+    !g.before.is_empty() || g.max_input_tokens > 0u64 || guard_output_active(g)
+}
+
+priv fn guard_hit(rule: GuardrailRule, text: str, framed: bool) -> Result<Option<str>, str> {
+    match rule.check {
+        .Injection => {
+            let input = if framed && text.starts_with("<tool_result name=") && text.ends_with("\n</tool_result>") {
+                text[..(text.len() - 15u64)]
+            } else { text }
+            if openvein.core.detect_prompt_injection_markers(input) is .Some(_) { return .Ok(.Some(REDACTED_MARKER)) }
+        }
+        .SensitiveData => {
+            let bytes: [u8] = text
+            if std.bytes.find_byte3(bytes, 0u64, bytes.len, ':', '=', '-') == bytes.len {
+                if !text.contains("ovk_") && !bloodkit.vault.needs_redaction(text) { return .Ok(.None) }
+            }
+            let clean = redact_text(text)
+            if clean != text { return .Ok(.Some(move clean)) }
+        }
+        .InputLimit | .OutputLimit => return .Err("set token ceilings in GuardrailConfig")
+        .RegexDeny | .RegexAllow => {
+            let matched = openvein.core.policy_regex_search(rule.pattern, text)?
+            if matched == (rule.check == .RegexDeny) { return .Ok(.Some(REDACTED_MARKER)) }
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn guard_record(mut events: Vec<GuardrailEvent>, stage: GuardrailStage, i: u64, rule: GuardrailRule, action: GuardrailAction) {
+    if events.len() < 64u64 {
+        events.push(GuardrailEvent { stage: stage, check: rule.check, action: action, rule_index: i })
+    }
+}
+
+priv fn guard_scan(mut text: str, rules: [GuardrailRule], stage: GuardrailStage, framed: bool, mut events: Vec<GuardrailEvent>) -> bool {
+    if rules.len > 32u64 || text.len() > 4_194_304u64 { return false }
+    let i = 0u64
+    for rule in rules {
+        let hit = match guard_hit(rule, text, framed) {
+            .Ok(result) => result
+            .Err(_) => {
+                guard_record(mut events, stage, i, rule, .Block)
+                return false
+            }
+        }
+        if hit is .Some(clean) {
+            guard_record(mut events, stage, i, rule, rule.action)
+            if rule.action == .Block { return false }
+            if rule.action == .Redact { text = clean.clone() }
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn check_guardrails(text: str, rules: [GuardrailRule], stage: GuardrailStage) -> GuardrailDecision {
+    let out = GuardrailDecision { text: text.clone() }
+    if !guard_scan(mut out.text, rules, stage, false, mut out.events) {
+        out.blocked = true
+        out.text = ""
+    }
+    out
+}
+
+priv fn guard_calls(mut calls: Vec<openvein.core.ToolCall>, rules: [GuardrailRule], stage: GuardrailStage, mut events: Vec<GuardrailEvent>) -> bool {
+    let i = 0u64
+    while i < calls.len() {
+        let args = calls[i].arguments_json.clone()
+        if !guard_scan(mut args, rules, stage, false, mut events) { return false }
+        // Never rewrite JSON arguments or identifiers on a tool call.
+        if args != calls[i].arguments_json { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn guard_message(mut msg: openvein.core.Message, rules: [GuardrailRule], mut events: Vec<GuardrailEvent>) -> bool {
+    if !msg.content.is_empty() && !guard_scan(mut msg.content, rules, .Request, msg.role == .Tool, mut events) { return false }
+    if !guard_calls(mut msg.tool_calls, rules, .Request, mut events) { return false }
+    let i = 0u64
+    while i < msg.parts.len() {
+        if msg.parts[i] is .Text { text: raw } {
+            let part = raw.clone()
+            if !guard_scan(mut part, rules, .Request, false, mut events) { return false }
+            msg.parts[i] = .Text { text: move part }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn guard_limit(stage: GuardrailStage, check: GuardrailCheck, mut events: Vec<GuardrailEvent>) -> bool {
+    guard_record(mut events, stage, 0u64, GuardrailRule { check: check }, .Block)
+    false
+}
+
+priv fn guard_input_tokens(req: openvein.core.CompletionRequest) -> u64 {
+    let n = openvein.core.estimate_messages_tokens(req.messages.view_of())
+    for tool in req.tools {
+        n += openvein.core.estimate_tokens(tool.name) + openvein.core.estimate_tokens(tool.description)
+        n += openvein.core.estimate_tokens(tool.parameters_schema_json)
+    }
+    n
+}
+
+priv fn guard_before(g: GuardrailConfig, mut req: openvein.core.CompletionRequest, mut events: Vec<GuardrailEvent>) -> bool {
+    if g.max_input_tokens > 0u64 && guard_input_tokens(req) > g.max_input_tokens {
+        return guard_limit(.Request, .InputLimit, mut events)
+    }
+    if g.max_output_tokens > 0u64 && (req.max_tokens == 0u32 || req.max_tokens.to_u64() > g.max_output_tokens) {
+        return guard_limit(.Request, .OutputLimit, mut events)
+    }
+    if g.before.is_empty() { return true }
+    let i = 0u64
+    while i < req.messages.len() {
+        if !guard_message(mut req.messages[i], g.before.view_of(), mut events) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn guard_after(g: GuardrailConfig, mut resp: openvein.core.CompletionResponse, mut events: Vec<GuardrailEvent>) -> bool {
+    if g.max_output_tokens > 0u64 {
+        let est = openvein.core.estimate_tokens(resp.content) + openvein.core.estimate_tokens(resp.reasoning) + openvein.core.estimate_tool_calls_tokens(resp.tool_calls.view_of())
+        if resp.usage.output_tokens > g.max_output_tokens || est > g.max_output_tokens {
+            return guard_limit(.Response, .OutputLimit, mut events)
+        }
+    }
+    let rules = g.after.view_of()
+    if rules.is_empty() { return true }
+    if !guard_scan(mut resp.content, rules, .Response, false, mut events) { return false }
+    if !resp.reasoning.is_empty() && !guard_scan(mut resp.reasoning, rules, .Response, false, mut events) { return false }
+    guard_calls(mut resp.tool_calls, rules, .Response, mut events)
+}
+
+priv fn guard_error() -> openvein.core.RouterError {
+    openvein.core.make_router_err("guardrail_blocked", "content rejected by router policy", .Mock, 400u16, false)
+}

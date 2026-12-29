@@ -1,0 +1,153 @@
+namespace openvein.pi
+
+// The session log is single-writer. IDs are one-based line numbers. Parents
+// must precede children, so traversal is bounded even on untrusted input.
+pub const SESSION_MAX_BYTES: u64 = 16_777_216u64
+pub const SESSION_MAX_NODES: u64 = 50_000u64
+
+@derive(std.Json, Eq, Show)
+pub struct SessionNode {
+    pub node_id: u64
+    pub parent_id: u64
+    pub kind: str
+    pub timestamp_ms: i64
+    pub message: str
+    pub label: str = ""
+    pub usage: openvein.core.Usage = openvein.core.Usage {}
+}
+
+pub struct SessionTree {
+    pub path: str
+    pub nodes: Vec<SessionNode> = []
+    pub leaf_id: u64 = 0u64
+    pub bytes: u64 = 0u64
+}
+
+priv fn session_valid_kind(kind: str) -> bool {
+    kind == "user" || kind == "assistant" || kind == "fork"
+}
+
+pub fn open_session(path: str) -> Result<SessionTree, str> needs { std.sys.Fs } {
+    if path.trim().is_empty() { return .Err("empty session path") }
+    let tree = SessionTree { path: path.clone() }
+    let stat = try std.sys.Fs.lstat(path)
+    if stat is .Err(_) { return .Ok(tree) }
+    let bytes = try std.sys.Fs.read_regular_bounded_nofollow(path, SESSION_MAX_BYTES)
+    let .Ok(buf) = bytes else { return .Err("session must be a regular file <= 16 MiB") }
+    let raw = try buf.to_str()
+    let .Ok(text) = raw else { return .Err("invalid session encoding") }
+    tree.bytes = text.len()
+    if !text.is_empty() && !text.ends_with("\n") { return .Err("incomplete session record") }
+    let raw_bytes: [u8] = text
+    let pos = 0u64
+    while pos < raw_bytes.len {
+        let end = std.bytes.find_byte(raw_bytes, pos, raw_bytes.len, '\n')
+        let decoded = try std.json.decode<SessionNode>(text[pos..end])
+        pos = end + 1u64
+        let .Ok(node) = decoded else { return .Err("invalid session record") }
+        if node.node_id != tree.nodes.len() + 1u64 || node.parent_id >= node.node_id {
+            return .Err("invalid session ancestry")
+        }
+        if !session_valid_kind(node.kind) || node.node_id > SESSION_MAX_NODES { return .Err("invalid session node") }
+        tree.leaf_id = node.node_id
+        tree.nodes.push(move node)
+    }
+    .Ok(tree)
+}
+
+priv fn session_write(tree: SessionTree, line: str) -> Result<(), str> needs { std.sys.Fs } {
+    if tree.bytes > SESSION_MAX_BYTES || line.len() > SESSION_MAX_BYTES - tree.bytes { return .Err("session full") }
+    let info = try std.sys.Fs.lstat(tree.path)
+    if info is .Ok(m) && (!(m.kind is .File) || m.len != tree.bytes) {
+        return .Err("session file changed, reopen before appending")
+    }
+    if info is .Err(_) && tree.bytes != 0u64 { return .Err("session disappeared") }
+    let result = try std.sys.Fs.open(tree.path, .Append)
+    let .Ok(fd) = move result else { return .Err("cannot append session") }
+    let wr = try std.sys.Fs.write_all(fd, line)
+    let cl = try std.sys.Fs.close(move fd)
+    if wr is .Err(_) || cl is .Err(_) { return .Err("session write failed") }
+    .Ok(())
+}
+
+pub fn append_session(
+    mut tree: SessionTree,
+    kind: str,
+    message: str,
+    usage: openvein.core.Usage,
+    label: str,
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+    if tree.nodes.len() >= SESSION_MAX_NODES || tree.leaf_id > tree.nodes.len() { return .Err("invalid session position") }
+    if !session_valid_kind(kind) { return .Err("invalid session kind") }
+    let node = SessionNode {
+        node_id: tree.nodes.len() + 1u64,
+        parent_id: tree.leaf_id,
+        kind: kind.clone(),
+        timestamp_ms: std.sys.Clock.wall().ns / 1_000_000i64,
+        message: openvein.router.redact_text(message),
+        usage: usage.clone(),
+        label: openvein.router.redact_text(label),
+    }
+    let line = std.json.encode(node)
+    line.push("\n")
+    session_write(tree, line)?
+    tree.bytes += line.len()
+    tree.leaf_id = node.node_id
+    tree.nodes.push(move node)
+    .Ok(tree.leaf_id)
+}
+
+pub fn fork_session(mut tree: SessionTree, from_id: u64, label: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+    if from_id == 0u64 || from_id > tree.nodes.len() { return .Err("unknown fork point") }
+    let old = tree.leaf_id
+    tree.leaf_id = from_id
+    let r = append_session(mut tree, "fork", "", openvein.core.Usage {}, label)
+    if r is .Err(_) { tree.leaf_id = old }
+    r
+}
+
+pub fn active_path(tree: SessionTree, leaf_id: u64) -> Result<Vec<u64>, str> {
+    if leaf_id > tree.nodes.len() { return .Err("unknown session node") }
+    let rev: Vec<u64> = []
+    let id = leaf_id
+    while id > 0u64 {
+        rev.push(id)
+        let parent = tree.nodes[id - 1u64].parent_id
+        if parent >= id { return .Err("invalid session ancestry") }
+        id = parent
+    }
+    let ids = Vec.with_capacity<u64>(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        ids.push(rev[i])
+    }
+    .Ok(ids)
+}
+
+pub fn reconstruct_messages(tree: SessionTree, leaf_id: u64) -> Result<Vec<openvein.core.Message>, str> {
+    let ids = active_path(tree, leaf_id)?
+    let messages = Vec.with_capacity<openvein.core.Message>(ids.len())
+    for id in ids {
+        let n = tree.nodes[id - 1u64]
+        match n.kind {
+            "user" => messages.push(openvein.core.msg_user(n.message))
+            "assistant" => messages.push(openvein.core.msg_assistant(n.message))
+            "fork" => {}
+            _ => return .Err("invalid session kind")
+        }
+    }
+    .Ok(messages)
+}
+
+pub fn list_branches(tree: SessionTree) -> Vec<u64> {
+    let parents = Vec.filled(tree.nodes.len() + 1u64, false)
+    for n in tree.nodes {
+        if n.parent_id < parents.len() { parents[n.parent_id] = true }
+    }
+    let out: Vec<u64> = []
+    for n in tree.nodes {
+        if n.node_id < parents.len() && !parents[n.node_id] { out.push(n.node_id) }
+    }
+    out
+}

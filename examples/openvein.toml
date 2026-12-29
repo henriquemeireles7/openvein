@@ -1,0 +1,25 @@
+[providers.control]
+kind = "mock"
+model = "baseline"
+
+[providers.test]
+kind = "mock"
+model = "candidate"
+
+[routes.default]
+target = "control"
+
+[cache]
+ttl_s = 60
+
+[guardrails]
+local_only = true
+max_input_bytes = 65536
+
+[functions.answer.variants.a]
+target = "default"
+weight = 80
+
+[functions.answer.variants.b]
+target = "test"
+weight = 20

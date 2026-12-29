@@ -1,0 +1,291 @@
+namespace openvein.core
+
+// ---------------------------------------------------------------------------
+// Partial JSON Completion for Streaming Structured Output (caps: [])
+// ---------------------------------------------------------------------------
+// `complete_partial_json` turns a streamed prefix such as `{"a":[1,{"b":"hel`
+// into the closest parseable document (`{"a":[1,{"b":"hel"}]}`). The scan is
+// one linear pass: it remembers the last byte offset where cutting and then
+// appending the open closers yields valid JSON, so dangling keys, colons,
+// commas, partial literals and unfinished escapes are dropped, never guessed.
+
+pub const JSON_PARTIAL_MAX_DEPTH: u64 = 64u64
+
+priv const PS_KEY: u8 = 0u8
+priv const PS_COLON: u8 = 1u8
+priv const PS_VALUE: u8 = 2u8
+priv const PS_AFTER: u8 = 3u8
+
+priv struct PartialScan {
+    closers: std.bytes.Bytes = std.bytes.Bytes.new()
+    st: u8 = PS_VALUE
+    i: u64 = 0u64
+    safe_end: u64 = 0u64
+    safe_quote: bool = false
+    stop: bool = false
+}
+
+@inline
+priv fn ps_mark_safe(mut s: PartialScan, end: u64) {
+    s.safe_end = end
+    s.safe_quote = false
+}
+
+priv fn ps_value_done(mut s: PartialScan, end: u64) {
+    s.st = PS_AFTER
+    ps_mark_safe(mut s, end)
+}
+
+priv fn ps_push(mut s: PartialScan, closer: u8) {
+    if s.closers.len() >= JSON_PARTIAL_MAX_DEPTH {
+        s.stop = true
+        return
+    }
+    s.closers.push_byte(closer)
+    s.st = if closer == '}' { PS_KEY } else { PS_VALUE }
+    s.i += 1u64
+    ps_mark_safe(mut s, s.i)
+}
+
+priv fn ps_pop(mut s: PartialScan, closer: u8) {
+    let depth = s.closers.len()
+    let empty_ok = s.st == PS_AFTER || (closer == '}' && s.st == PS_KEY) || (closer == ']' && s.st == PS_VALUE)
+    if depth == 0u64 || s.closers.byte(depth - 1u64) != closer || !empty_ok {
+        s.stop = true
+        return
+    }
+    s.closers.truncate(depth - 1u64)
+    s.i += 1u64
+    ps_value_done(mut s, s.i)
+    if depth == 1u64 { s.stop = true }
+}
+
+priv fn ps_comma(mut s: PartialScan) {
+    if s.st != PS_AFTER || s.closers.is_empty() {
+        s.stop = true
+        return
+    }
+    let top = s.closers.byte(s.closers.len() - 1u64)
+    s.st = if top == '}' { PS_KEY } else { PS_VALUE }
+    s.i += 1u64
+}
+
+priv fn utf8_tail_len(lead: u8) -> u64 {
+    if lead >= 0xF0u8 { return 3u64 }
+    if lead >= 0xE0u8 { return 2u64 }
+    if lead >= 0xC0u8 { return 1u64 }
+    0u64
+}
+
+priv fn hex_digit_value(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u32() + 10u32) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u32() + 10u32) }
+    .None
+}
+
+// Returns the end offset of the `\uXXXX` escape starting at `at` (the
+// backslash), or 0 when it is truncated or malformed.
+priv fn unicode_escape_end(bs: [u8], at: u64) -> u64 {
+    if at + 6u64 > bs.len { return 0u64 }
+    let v: u32 = 0u32
+    let k = at + 2u64
+    while k < at + 6u64 {
+        let .Some(d) = hex_digit_value(bs[k]) else { return 0u64 }
+        v = v * 16u32 + d
+        k += 1u64
+    }
+    if v < 0xD800u32 || v > 0xDBFFu32 { return at + 6u64 }
+    // A high surrogate is only safe once its low half is complete too.
+    if at + 12u64 > bs.len || bs[at + 6u64] != '\\' || bs[at + 7u64] != 'u' { return 0u64 }
+    unicode_escape_end(bs, at + 6u64)
+}
+
+priv fn escape_end(bs: [u8], at: u64) -> u64 {
+    if at + 1u64 >= bs.len { return 0u64 }
+    let e = bs[at + 1u64]
+    if e == 'u' { return unicode_escape_end(bs, at) }
+    if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' { return at + 2u64 }
+    0u64
+}
+
+// Scans a string starting at the opening quote. A value string that runs out
+// of input stays as a partial value: its last complete character becomes the
+// safe point and a closing quote is appended on output.
+priv fn ps_string(mut s: PartialScan, bs: [u8]) {
+    let is_value = s.st == PS_VALUE
+    if !is_value && s.st != PS_KEY {
+        s.stop = true
+        return
+    }
+    let j = s.i + 1u64
+    let safe = j
+    while j < bs.len {
+        let b = bs[j]
+        if b == '"' {
+            s.i = j + 1u64
+            if is_value { ps_value_done(mut s, s.i) } else { s.st = PS_COLON }
+            return
+        }
+        if b < 0x20u8 { break }
+        let next = if b == '\\' { escape_end(bs, j) } else { j + 1u64 + utf8_tail_len(b) }
+        if next == 0u64 || next > bs.len { break }
+        j = next
+        safe = j
+    }
+    if is_value {
+        s.safe_end = safe
+        s.safe_quote = true
+    }
+    s.stop = true
+}
+
+@inline
+priv fn is_number_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E'
+}
+
+@inline
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn skip_digits(bs: [u8], from: u64, hi: u64) -> u64 {
+    let i = from
+    while i < hi && is_digit(bs[i]) { i += 1u64 }
+    i
+}
+
+// Strict JSON number grammar: -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?
+priv fn is_json_number(bs: [u8], lo: u64, hi: u64) -> bool {
+    let i = if lo < hi && bs[lo] == '-' { lo + 1u64 } else { lo }
+    if i >= hi || !is_digit(bs[i]) { return false }
+    i = if bs[i] == '0' { i + 1u64 } else { skip_digits(bs, i, hi) }
+    if i < hi && bs[i] == '.' {
+        let j = skip_digits(bs, i + 1u64, hi)
+        if j == i + 1u64 { return false }
+        i = j
+    }
+    if i < hi && (bs[i] == 'e' || bs[i] == 'E') {
+        i += 1u64
+        if i < hi && (bs[i] == '+' || bs[i] == '-') { i += 1u64 }
+        let j = skip_digits(bs, i, hi)
+        if j == i { return false }
+        i = j
+    }
+    i == hi
+}
+
+priv fn ps_number(mut s: PartialScan, bs: [u8]) {
+    if s.st != PS_VALUE {
+        s.stop = true
+        return
+    }
+    let j = s.i
+    while j < bs.len && is_number_byte(bs[j]) { j += 1u64 }
+    let whole = is_json_number(bs, s.i, j)
+    if j == bs.len {
+        // Still streaming: keep it only if the visible part is a whole number.
+        if whole { ps_mark_safe(mut s, j) }
+        s.stop = true
+        return
+    }
+    if !whole {
+        s.stop = true
+        return
+    }
+    s.i = j
+    ps_value_done(mut s, j)
+}
+
+priv fn literal_for(b: u8) -> str {
+    if b == 't' { return "true" }
+    if b == 'f' { return "false" }
+    "null"
+}
+
+priv fn ps_literal(mut s: PartialScan, bs: [u8]) {
+    let lit: [u8] = literal_for(bs[s.i])
+    if s.st != PS_VALUE || s.i + lit.len > bs.len {
+        s.stop = true
+        return
+    }
+    let k: u64 = 0u64
+    while k < lit.len {
+        if bs[s.i + k] != lit[k] {
+            s.stop = true
+            return
+        }
+        k += 1u64
+    }
+    s.i += lit.len
+    ps_value_done(mut s, s.i)
+}
+
+priv fn ps_colon(mut s: PartialScan) {
+    if s.st != PS_COLON {
+        s.stop = true
+        return
+    }
+    s.st = PS_VALUE
+    s.i += 1u64
+}
+
+priv fn ps_step(mut s: PartialScan, bs: [u8]) {
+    let b = bs[s.i]
+    if b == ' ' || b == '\n' || b == '\r' || b == '\t' {
+        s.i += 1u64
+        return
+    }
+    if b == '{' || b == '[' {
+        if s.st != PS_VALUE {
+            s.stop = true
+            return
+        }
+        ps_push(mut s, if b == '{' { '}' } else { ']' })
+        return
+    }
+    match b {
+        '}' => ps_pop(mut s, '}'),
+        ']' => ps_pop(mut s, ']'),
+        ',' => ps_comma(mut s),
+        ':' => ps_colon(mut s),
+        '"' => ps_string(mut s, bs),
+        't' => ps_literal(mut s, bs),
+        'f' => ps_literal(mut s, bs),
+        'n' => ps_literal(mut s, bs),
+        _ => {
+            if (b >= '0' && b <= '9') || b == '-' { ps_number(mut s, bs) } else { s.stop = true }
+        }
+    }
+}
+
+priv fn first_container_start(bs: [u8]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == '{' || bs[i] == '[' { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Completes a streamed JSON prefix into the closest parseable document.
+/// Leading prose or a markdown fence before the first `{` / `[` is skipped;
+/// returns "" when no container has started yet. Nesting past
+/// `JSON_PARTIAL_MAX_DEPTH` is cut at the last safe point.
+pub fn complete_partial_json(prefix: str) -> str {
+    let bs: [u8] = prefix
+    let .Some(start) = first_container_start(bs) else { return "" }
+    let s = PartialScan { i: start, safe_end: start }
+    while !s.stop && s.i < bs.len { ps_step(mut s, bs) }
+    if s.safe_end == start { return "" }
+    let out = std.bytes.Bytes.with_capacity(s.safe_end - start + s.closers.len() + 1u64)
+    out.push_str_range(prefix, start, s.safe_end - start)
+    if s.safe_quote { out.push_byte('"') }
+    let d = s.closers.len()
+    while d > 0u64 {
+        d -= 1u64
+        out.push_byte(s.closers.byte(d))
+    }
+    out.into_str_lossy()
+}

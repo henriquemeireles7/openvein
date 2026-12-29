@@ -1,0 +1,49 @@
+namespace openvein.cli
+
+priv fn read_workspace_lock() -> str needs { std.sys.Fs } {
+    let paths: Vec<str> = ["package.lock", "../package.lock", "../../package.lock"]
+    for p in paths {
+        if std.sys.Fs.exists(p) ?? false { return std.sys.Fs.read_text(p) ?? "" }
+    }
+    ""
+}
+
+/// `name@rev12` for every linked (not test_only) bloodkit.* / clot.* entry in package.lock, in file order.
+priv fn lock_infra_pins(lock: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let name = ""
+    let rev = ""
+    let test_only = false
+    for raw in lock.split("\n") {
+        let line = raw.trim()
+        if line == "LockedDep {" {
+            name = ""
+            rev = ""
+            test_only = false
+        } else if line.starts_with("name: \"") && line.ends_with("\"") {
+            name = line[7u64..line.len() - 1u64].clone()
+        } else if line.starts_with("commit: \"") && line.len() >= 21u64 {
+            rev = line[9u64..21u64].clone()
+        } else if line == "test_only: true" {
+            test_only = true
+        } else if line == "}" && !test_only && !rev.is_empty() && (name.starts_with("bloodkit.") || name.starts_with("clot.")) {
+            out.push("${name}@${rev}")
+        }
+    }
+    out
+}
+
+test "cli doctor: infra pins equal package.lock revs and cover every linked bloodkit dep" {
+    provide { std.sys.Host } {
+        let lock = read_workspace_lock()
+        assert lock.contains("name: \"clot.lib\"")
+        let want = lock_infra_pins(lock)
+        let have = infra_packages()
+        assert want.len() == 8u64 && have.len() == want.len() + 3u64
+        for pin in want { assert have.contains(pin) }
+        let args: Vec<str> = ["doctor"]
+        let (code, out) = run_cli(args.view_of())
+        assert code == 0i32 && out.contains("\"openvein.pi\"") && out.contains("\"bloodkit.mcp@4321c17593df\"")
+        assert out.contains("\"clot.lib@3f3bc989e930\"")
+    }
+}

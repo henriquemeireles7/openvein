@@ -1,0 +1,773 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Live Loopback & Security Tests for Shared-Prefix KV Cache LocalBatchRouter
+// ---------------------------------------------------------------------------
+
+priv struct KvSimConn {
+    open: bool = false
+    fd_raw: i32 = -1i32
+    ready_to_reply: bool = false
+    send_at_ns: u64 = 0u64
+    reply_wire: str = ""
+    rx: std.bytes.Bytes
+}
+
+priv struct KvSimAudit {
+    served: u64 = 0u64
+    all_wire_ok: bool = true
+    saw_prime_ready: bool = false
+}
+
+priv fn parse_content_length(hdrs: str) -> u64 {
+    let low = std.text.ascii_lower_str(hdrs)
+    let needle = "content-length:"
+    let pos_opt: Option<u64> = try { .Some(low.find(needle)?) } catch { std.NotFound { .. } => .None }
+    let .Some(pos) = pos_opt else { return 0u64 }
+    let rest = low[(pos + needle.len())..low.len()]
+    let end_opt: Option<u64> = try { .Some(rest.find("\r\n")?) } catch { std.NotFound { .. } => .None }
+    let end = match end_opt {
+        .Some(e) => e
+        .None => rest.len()
+    }
+    let val_str = rest[0u64..end].trim()
+    try { std.num.parse_u64(val_str)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+}
+
+priv fn split_complete_http_request(raw: str) -> Option<(str, str)> {
+    let sep_opt: Option<u64> = try { .Some(raw.find("\r\n\r\n")?) } catch { std.NotFound { .. } => .None }
+    let .Some(sep) = sep_opt else { return .None }
+    let hdrs = raw[0u64..sep]
+    let body = raw[(sep + 4u64)..raw.len()]
+    let need = parse_content_length(hdrs)
+    if body.len() < need { return .None }
+    .Some((hdrs.clone(), body[0u64..need].clone()))
+}
+
+priv fn extract_last_user_content(body: str) -> str {
+    let root = std.json.Cursor.new(body)
+    let .Some(msgs_cur) = cursor_field_opt(root, "messages") else { return "unknown" }
+    let msgs = msgs_cur
+    let last = ""
+    loop {
+        let next = try { msgs.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(item) = next else { break }
+        if cursor_str_or(item, "role", "") == "user" {
+            last = cursor_str_or(item, "content", "")
+        }
+    }
+    last
+}
+
+priv fn check_llama_wire_contract(hdrs: str, body: str) -> bool {
+    hdrs.contains("X-Bloodserver-Lane: gpu_metal")
+        && hdrs.contains("X-Bloodserver-Node: mac-henry")
+        && hdrs.contains("X-Openvein-Prefix-Hash: ")
+        && hdrs.contains("X-Openvein-Slot-Id: ")
+        && body.contains("\"cache_prompt\":true")
+        && body.contains("\"prompt_cache_key\":\"")
+        && body.contains("\"id_slot\":")
+        && body.contains("\"stream\":false")
+}
+
+priv fn check_ollama_wire_contract(hdrs: str, body: str) -> bool {
+    hdrs.starts_with("POST /api/chat HTTP/1.1")
+        && hdrs.contains("X-Bloodserver-Lane: gpu_metal")
+        && hdrs.contains("X-Openvein-Prefix-Hash: ")
+        && body.contains("\"keep_alive\":\"15m\"")
+        && body.contains("\"stream\":false")
+}
+
+priv fn build_sim_json_response(is_ollama: bool, user_tag: str) -> str {
+    let body = if is_ollama {
+        "{\"model\":\"qwen2.5:7b\",\"message\":{\"role\":\"assistant\",\"content\":\"ollama:${user_tag}\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":80,\"eval_count\":16}"
+    } else {
+        "{\"model\":\"qwen2.5-7b-metal\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"reply:${user_tag}\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":90,\"completion_tokens\":18}}"
+    }
+    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+priv fn kv_sim_accept_all(
+    mut poller: std.sys.Poller,
+    listener: std.os.Fd,
+    mut conns: Vec<KvSimConn>,
+) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let got: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(conn) = move got else { break }
+        let _ = try std.sys.Net.set_nonblocking(conn, true)
+        let raw = std.os.into_raw(move conn)
+        let tok = std.sys.Token { raw: conns.len() + 2u64 }
+        let ok = try {
+            std.sys.Poll.register(mut poller, raw, tok, std.sys.Interest.of(.Readable))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if ok {
+            conns.push(KvSimConn { open: true, fd_raw: raw, rx: std.bytes.Bytes.with_capacity(1024u64) })
+        } else {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+        }
+    }
+}
+
+priv fn kv_sim_read_conn(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<KvSimConn>,
+    idx: u64,
+    is_ollama: bool,
+    delay_ns: u64,
+    mut audit: KvSimAudit,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if idx >= conns.len() || !conns[idx].open || conns[idx].ready_to_reply { return }
+    let fd = std.os.from_raw(conns[idx].fd_raw)
+    loop {
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut conns[idx].rx, 2048u64)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(n) = got else { break }
+        if n == 0u64 { break }
+    }
+    let kept = std.os.into_raw(move fd)
+    let raw = std.text.from_utf8_lossy(conns[idx].rx.view_of())
+    let .Some((hdrs, body)) = split_complete_http_request(raw) else { return }
+    let contract_ok = if is_ollama {
+        check_ollama_wire_contract(hdrs, body)
+    } else {
+        check_llama_wire_contract(hdrs, body)
+    }
+    if !contract_ok { audit.all_wire_ok = false }
+    let tag = extract_last_user_content(body)
+    if tag == "ready" { audit.saw_prime_ready = true }
+    conns[idx].ready_to_reply = true
+    conns[idx].reply_wire = build_sim_json_response(is_ollama, tag)
+    conns[idx].send_at_ns = std.sys.Clock.now() + delay_ns
+    try { std.sys.Poll.deregister(mut poller, kept)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn kv_sim_flush_ready(
+    mut conns: Vec<KvSimConn>,
+    now_ns: u64,
+) -> u64 needs { std.sys.Net } {
+    let sent: u64 = 0u64
+    let i: u64 = 0u64
+    while i < conns.len() {
+        if conns[i].open && conns[i].ready_to_reply && now_ns >= conns[i].send_at_ns {
+            let wire = conns[i].reply_wire.clone()
+            let fd = std.os.from_raw(conns[i].fd_raw)
+            conns[i].open = false
+            conns[i].fd_raw = -1i32
+            let _ = try std.sys.Net.set_nonblocking(fd, false)
+            let _ = try std.sys.Net.send(fd, std.bytes.of_str(wire).view_of())
+            std.sys.Net.close_quiet(move fd)
+            sent += 1u64
+        }
+        i += 1u64
+    }
+    sent
+}
+
+priv fn kv_sim_close_all(mut conns: Vec<KvSimConn>) needs { std.sys.Net } {
+    let i: u64 = 0u64
+    while i < conns.len() {
+        if conns[i].fd_raw >= 0i32 {
+            let raw = conns[i].fd_raw
+            conns[i].fd_raw = -1i32
+            conns[i].open = false
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+        }
+        i += 1u64
+    }
+}
+
+priv fn run_kv_sim_server(
+    listener: std.os.Fd,
+    expected: u64,
+    delay_ms: u64,
+    is_ollama: bool,
+) -> KvSimAudit needs { std.sys.Net, std.sys.Clock } {
+    let audit = KvSimAudit {}
+    provide { std.sys.Poll.Live } {
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return audit }
+        defer { try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () } }
+        let lraw = listener.borrow().raw_fd()
+        let armed = try {
+            std.sys.Poll.register(mut poller, lraw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !armed { return audit }
+
+        let conns = Vec.with_capacity<KvSimConn>(expected)
+        let evs = Vec.with_capacity<std.sys.PollEvent>(32u64)
+        let deadline = std.sys.Clock.now() + 10_000_000_000u64
+        let delay_ns = delay_ms * 1_000_000u64
+        while audit.served < expected && std.sys.Clock.now() < deadline {
+            let _ = try { std.sys.Poll.wait(mut poller, mut evs, .Some(4_000_000u64))? } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            for ev in evs.view_of() {
+                if ev.token.raw == 1u64 {
+                    kv_sim_accept_all(mut poller, listener, mut conns)
+                } else if ev.token.raw >= 2u64 {
+                    kv_sim_read_conn(mut poller, mut conns, ev.token.raw - 2u64, is_ollama, delay_ns, mut audit)
+                }
+            }
+            audit.served += kv_sim_flush_ready(mut conns, std.sys.Clock.now())
+        }
+        kv_sim_close_all(mut conns)
+    }
+    audit
+}
+
+priv fn make_shared_prefix_reqs(
+    model: str,
+    sys_prompt: str,
+    tag_prefix: str,
+    count: u64,
+) -> Vec<openvein.core.CompletionRequest> {
+    let out = Vec.with_capacity<openvein.core.CompletionRequest>(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(openvein.core.CompletionRequest {
+            model: model.clone(),
+            messages: [
+                openvein.core.msg_system(sys_prompt),
+                openvein.core.msg_user("${tag_prefix}-${i}"),
+            ],
+            temperature: 0.1,
+            max_tokens: 64u32,
+        })
+        i += 1u64
+    }
+    out
+}
+
+test "local_batch: 12-prompt live loopback LlamaCpp shared-prefix burst and hot 2nd burst" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let sys_prompt = "You are an Apple Silicon local agent dispatcher running on mac-henry. Classify each incoming support ticket into a single concise action label and return a crisp response with zero filler words or markdown."
+        let target = openvein.core.RouteTarget {
+            provider: .LlamaCpp,
+            model: "qwen2.5-7b-metal",
+            base_url: "http://127.0.0.1:${port}/v1",
+            timeout_ms: 5_000i64,
+        }
+        let cfg = openvein.core.LocalBatchConfig {
+            backend: .LlamaCpp,
+            max_concurrency: 8u32,
+            warmup_mode: .Auto,
+            slot_policy: .PinnedRoundRobin,
+            cache_prompt: true,
+            lane: openvein.core.LocalBatchLane {
+                lane_name: "gpu_metal",
+                node_id: "mac-henry",
+                keep_alive: "15m",
+            },
+        }
+        let .Ok(router) = LocalBatchRouter.new(target, cfg) else { assert false; return }
+        let burst1_reqs = make_shared_prefix_reqs("qwen2.5-7b-metal", sys_prompt, "cold", 12u64)
+        let burst2_reqs = make_shared_prefix_reqs("qwen2.5-7b-metal", sys_prompt, "hot", 8u64)
+
+        let (res1, res2, audit) = scope {
+            let srv = fork {
+                run_kv_sim_server(listener, 20u64, 20u64, false)
+            }
+            let r1 = LocalBatchRouter.run_batch(mut router, burst1_reqs.view_of())
+            let r2 = LocalBatchRouter.run_batch(mut router, burst2_reqs.view_of())
+            let aud = std.tasks.Task.join(move srv)?
+            (r1, r2, aud)
+        }
+
+        assert audit.served == 20u64
+        assert audit.all_wire_ok
+
+        let .Ok(b1) = res1 else { assert false; return }
+        assert b1.items.len() == 12u64
+        assert b1.metrics.total_items == 12u64
+        assert b1.metrics.succeeded == 12u64
+        assert b1.metrics.failed == 0u64
+        assert b1.metrics.prefix_groups == 1u64
+        assert b1.metrics.warmup_calls == 1u64
+        assert b1.metrics.prefix_cache_hits == 11u64
+        assert b1.metrics.peak_in_flight >= 4u32
+        assert b1.metrics.peak_in_flight <= 8u32
+        assert b1.metrics.total_cost_usd_micros == 0u64
+        assert b1.metrics.estimated_saved_prefill_tokens > 0u64
+        assert b1.metrics.total_cached_tokens > 0u64
+        assert b1.metrics.output_tok_per_sec > 0.0
+        assert b1.metrics.total_tok_per_sec > 0.0
+        assert b1.metrics.lane_name == "gpu_metal"
+        assert b1.metrics.node_id == "mac-henry"
+
+        let i: u64 = 0u64
+        while i < 12u64 {
+            assert b1.items[i].index == i
+            assert openvein.core.BatchItemResult.is_ok(b1.items[i])
+            assert b1.items[i].cache_warm == (i > 0u64)
+            let .Some(resp) = b1.items[i].response else { assert false; return }
+            assert resp.content == "reply:cold-${i}"
+            assert resp.usage.cost_usd_micros == 0u64
+            i += 1u64
+        }
+
+        let .Ok(b2) = res2 else { assert false; return }
+        assert b2.items.len() == 8u64
+        assert b2.metrics.succeeded == 8u64
+        assert b2.metrics.failed == 0u64
+        assert b2.metrics.warmup_calls == 0u64
+        assert b2.metrics.prefix_cache_hits == 8u64
+        assert b2.metrics.total_cost_usd_micros == 0u64
+        let j: u64 = 0u64
+        while j < 8u64 {
+            assert b2.items[j].index == j
+            assert b2.items[j].cache_warm
+            let .Some(resp) = b2.items[j].response else { assert false; return }
+            assert resp.content == "reply:hot-${j}"
+            assert resp.usage.cost_usd_micros == 0u64
+            j += 1u64
+        }
+        assert router.total_batches == 2u64
+        assert router.total_items_dispatched == 20u64
+    }
+}
+
+test "local_batch: BloodCpp and Ollama wire plans plus PrimeMinimal live loopback E2E" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sys_prompt = "You are a concise local code reviewer running on Apple Silicon Metal GPU. Return one short phrase per task."
+        let sample_req = openvein.core.CompletionRequest {
+            model: "qwen2.5:7b",
+            messages: [openvein.core.msg_system(sys_prompt), openvein.core.msg_user("check")],
+            temperature: 0.2,
+            max_tokens: 32u32,
+        }
+        let pkey = openvein.core.compute_prefix_key("qwen2.5:7b", sample_req.messages.view_of(), [], .Text)
+
+        // 1. BloodCpp wire format verification
+        let bcpp_target = openvein.core.RouteTarget {
+            provider: .LlamaCpp,
+            model: "qwen2.5-bloodcpp",
+            base_url: "http://127.0.0.1:8088/v1",
+        }
+        let bcpp_cfg = openvein.core.LocalBatchConfig {
+            backend: .BloodCpp,
+            cache_prompt: true,
+        }
+        let .Ok(bcpp_plan) = build_local_batch_http_plan(bcpp_target, bcpp_cfg, sample_req, pkey, 2i32) else {
+            assert false
+            return
+        }
+        assert bcpp_plan.url == "http://127.0.0.1:8088/v1/chat/completions"
+        assert bcpp_plan.body_json.contains("\"cache_prompt\":true")
+        assert bcpp_plan.body_json.contains("\"shared_prefix\":true")
+        assert bcpp_plan.body_json.contains("\"prefix_hash\":\"${pkey.hex}\"")
+        assert bcpp_plan.body_json.contains("\"id_slot\":2")
+        assert bcpp_plan.body_json.contains("\"stream\":false")
+
+        // 2. Ollama wire format verification
+        let oll_wire_target = openvein.core.RouteTarget {
+            provider: .Ollama,
+            model: "qwen2.5:7b",
+            base_url: "http://127.0.0.1:11434",
+        }
+        let oll_wire_cfg = openvein.core.LocalBatchConfig { backend: .Ollama }
+        let .Ok(oll_plan) = build_local_batch_http_plan(oll_wire_target, oll_wire_cfg, sample_req, pkey, -1i32) else {
+            assert false
+            return
+        }
+        assert oll_plan.url == "http://127.0.0.1:11434/api/chat"
+        assert oll_plan.body_json.contains("\"keep_alive\":\"15m\"")
+        assert oll_plan.body_json.contains("\"stream\":false")
+
+        // 3. Mock backend rejects HTTP wire plan building
+        let mock_target = openvein.core.RouteTarget { provider: .Mock, model: "m" }
+        let mock_plan = build_local_batch_http_plan(mock_target, openvein.core.LocalBatchConfig { backend: .Mock }, sample_req, pkey, 0i32)
+        assert mock_plan is .Err(e) && e.code == "unsupported_provider"
+
+        // 4. Live loopback 8-prompt Ollama batch with PrimeMinimal warmup
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let live_target = openvein.core.RouteTarget {
+            provider: .Ollama,
+            model: "qwen2.5:7b",
+            base_url: "http://127.0.0.1:${port}",
+            timeout_ms: 5_000i64,
+        }
+        let live_cfg = openvein.core.LocalBatchConfig {
+            backend: .Ollama,
+            max_concurrency: 8u32,
+            warmup_mode: .PrimeMinimal,
+            slot_policy: .AutoSlot,
+            lane: openvein.core.LocalBatchLane {
+                lane_name: "gpu_metal",
+                node_id: "mac-henry",
+                keep_alive: "15m",
+            },
+        }
+        let .Ok(router) = LocalBatchRouter.new(live_target, live_cfg) else { assert false; return }
+        let reqs = make_shared_prefix_reqs("qwen2.5:7b", sys_prompt, "oll", 8u64)
+
+        let (res, audit) = scope {
+            let srv = fork {
+                run_kv_sim_server(listener, 9u64, 15u64, true)
+            }
+            let r = LocalBatchRouter.run_batch(mut router, reqs.view_of())
+            let aud = std.tasks.Task.join(move srv)?
+            (r, aud)
+        }
+
+        assert audit.served == 9u64
+        assert audit.all_wire_ok
+        assert audit.saw_prime_ready
+
+        let .Ok(out) = res else { assert false; return }
+        assert out.metrics.warmup_calls == 1u64
+        assert out.metrics.succeeded == 8u64
+        assert out.metrics.failed == 0u64
+        assert out.metrics.prefix_cache_hits == 8u64
+        assert out.metrics.total_cost_usd_micros == 0u64
+        assert out.metrics.total_cached_tokens > 0u64
+
+        let k: u64 = 0u64
+        while k < 8u64 {
+            assert out.items[k].index == k
+            assert out.items[k].cache_warm
+            assert out.items[k].slot_id == -1i32
+            let .Some(resp) = out.items[k].response else { assert false; return }
+            assert resp.content == "ollama:oll-${k}"
+            assert resp.usage.cost_usd_micros == 0u64
+            k += 1u64
+        }
+    }
+}
+
+priv fn mock_batch_json_handler(
+    target: openvein.core.RouteTarget,
+    req: openvein.core.CompletionRequest,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    let tag = if req.messages.len() >= 2u64 { req.messages[1u64].content.clone() } else { "none" }
+    .Ok(openvein.core.CompletionResponse {
+        provider: target.provider,
+        model: req.model.clone(),
+        content: "```json\n{\"tag\":\"${tag}\",\"score\":7}\n```",
+        usage: openvein.core.Usage {
+            input_tokens: 60u64,
+            output_tokens: 12u64,
+            cached_tokens: 0u64,
+            cost_usd_micros: 999_999u64,
+        },
+        raw_status: 200u16,
+    })
+}
+
+test "local_batch: fail-closed security guards, bounded cache, and offline mock structured batch" {
+    provide { std.sys.Host } {
+        let default_cfg = openvein.core.LocalBatchConfig {}
+
+        // 1. All cloud providers refused with batch_cloud_forbidden
+        let cloud_provs: Vec<openvein.core.ProviderKind> = [
+            .OpenAI, .Anthropic, .Gemini, .OpenRouter, .DeepSeek,
+        ]
+        for prov in cloud_provs {
+            let t = openvein.core.RouteTarget { provider: prov, model: "cloud-m" }
+            let r = LocalBatchRouter.new(t, default_cfg)
+            assert r is .Err(e) && e.code == "batch_cloud_forbidden"
+        }
+
+        // 2. CRLF injection in lane_name, node_id, keep_alive refused with invalid_header
+        let local_t = openvein.core.RouteTarget {
+            provider: .LlamaCpp,
+            model: "local-qwen",
+            base_url: "http://127.0.0.1:8080/v1",
+        }
+        let bad_lane = openvein.core.LocalBatchConfig {
+            lane: openvein.core.LocalBatchLane { lane_name: "gpu_metal\r\nX-Evil: 1" },
+        }
+        assert LocalBatchRouter.new(local_t, bad_lane) is .Err(e) && e.code == "invalid_header"
+
+        let bad_node = openvein.core.LocalBatchConfig {
+            lane: openvein.core.LocalBatchLane { node_id: "mac-henry\nInject: 1" },
+        }
+        assert LocalBatchRouter.new(local_t, bad_node) is .Err(e) && e.code == "invalid_header"
+
+        let bad_ka = openvein.core.LocalBatchConfig {
+            lane: openvein.core.LocalBatchLane { keep_alive: "15m\r\nBad: 1" },
+        }
+        assert LocalBatchRouter.new(local_t, bad_ka) is .Err(e) && e.code == "invalid_header"
+
+        // 3. Non-loopback base_url refused with invalid_base_url
+        let priv_net_t = openvein.core.RouteTarget {
+            provider: .LlamaCpp,
+            model: "local-qwen",
+            base_url: "http://10.0.0.5:8080/v1",
+        }
+        assert LocalBatchRouter.new(priv_net_t, default_cfg) is .Err(e) && e.code == "invalid_base_url"
+
+        let remote_https_t = openvein.core.RouteTarget {
+            provider: .LlamaCpp,
+            model: "local-qwen",
+            base_url: "https://api.openai.com/v1",
+        }
+        assert LocalBatchRouter.new(remote_https_t, default_cfg) is .Err(e) && e.code == "invalid_base_url"
+
+        // 4. Mock offline batch with JsonSchema validation + mixed prefixes + $0 enforcement
+        let mock_t = openvein.core.RouteTarget { provider: .Mock, model: "offline-local" }
+        let mock_cfg = openvein.core.LocalBatchConfig {
+            backend: .Mock,
+            max_concurrency: 4u32,
+            warmup_mode: .Auto,
+            prefix_ttl_ms: 60_000i64,
+        }
+        let .Ok(mrouter) = LocalBatchRouter.new(mock_t, mock_cfg) else { assert false; return }
+
+        let schema_fmt = openvein.core.ResponseFormat.JsonSchema {
+            name: "tag_score",
+            schema_json: "{\"type\":\"object\",\"required\":[\"tag\",\"score\"],\"properties\":{\"tag\":{\"type\":\"string\"},\"score\":{\"type\":\"integer\"}}}",
+            strict: true,
+        }
+        let sys_a = "System prefix alpha for classification workers on local metal lane."
+        let sys_b = "System prefix beta for summarization workers on local metal lane."
+        let mixed: Vec<openvein.core.CompletionRequest> = [
+            openvein.core.CompletionRequest { model: "offline-local", messages: [openvein.core.msg_system(sys_a), openvein.core.msg_user("a0")], response_format: schema_fmt.clone() },
+            openvein.core.CompletionRequest { model: "offline-local", messages: [openvein.core.msg_system(sys_b), openvein.core.msg_user("b0")], response_format: schema_fmt.clone() },
+            openvein.core.CompletionRequest { model: "offline-local", messages: [openvein.core.msg_system(sys_a), openvein.core.msg_user("a1")], response_format: schema_fmt.clone() },
+            openvein.core.CompletionRequest { model: "offline-local", messages: [openvein.core.msg_system(sys_b), openvein.core.msg_user("b1")], response_format: schema_fmt.clone() },
+            openvein.core.CompletionRequest { model: "offline-local", messages: [openvein.core.msg_system(sys_a), openvein.core.msg_user("a2")], response_format: schema_fmt.clone() },
+        ]
+
+        // Mock target without mock handler refused on run_batch
+        assert LocalBatchRouter.run_batch(mut mrouter, mixed.view_of()) is .Err(e) && e.code == "mock_unconfigured"
+
+        let .Ok(res1) = LocalBatchRouter.run_batch_with_mock(mut mrouter, mixed.view_of(), mock_batch_json_handler) else {
+            assert false
+            return
+        }
+        assert res1.items.len() == 5u64
+        assert res1.metrics.succeeded == 5u64
+        assert res1.metrics.failed == 0u64
+        assert res1.metrics.prefix_groups == 2u64
+        assert res1.metrics.warmup_calls == 2u64
+        assert res1.metrics.prefix_cache_hits == 3u64
+        assert res1.metrics.total_cost_usd_micros == 0u64
+        assert res1.metrics.total_cached_tokens > 0u64
+        assert !res1.items[0u64].cache_warm
+        assert !res1.items[1u64].cache_warm
+        assert res1.items[2u64].cache_warm
+        assert res1.items[3u64].cache_warm
+        assert res1.items[4u64].cache_warm
+
+        let expected_tags: Vec<str> = ["a0", "b0", "a1", "b1", "a2"]
+        let idx: u64 = 0u64
+        while idx < 5u64 {
+            let .Some(resp) = res1.items[idx].response else { assert false; return }
+            assert resp.content == "{\"tag\":\"${expected_tags[idx]}\",\"score\":7}"
+            assert resp.usage.cost_usd_micros == 0u64
+            idx += 1u64
+        }
+
+        // Second offline burst reuses both warm prefixes with 0 warmup calls
+        let .Ok(res2) = LocalBatchRouter.run_batch_with_mock(mut mrouter, mixed.view_of(), mock_batch_json_handler) else {
+            assert false
+            return
+        }
+        assert res2.metrics.warmup_calls == 0u64
+        assert res2.metrics.prefix_cache_hits == 5u64
+        assert res2.metrics.total_cost_usd_micros == 0u64
+
+        // 5. Bounded prefix cache eviction (> 64 entries) + TTL expiry check
+        let c: u64 = 1u64
+        while c <= 70u64 {
+            mark_prefix_warm(mut mrouter, c, 1_000i64)
+            c += 1u64
+        }
+        assert !LocalBatchRouter.is_prefix_warm(mrouter, 1u64, 1_500i64)
+        assert LocalBatchRouter.is_prefix_warm(mrouter, 70u64, 1_500i64)
+        assert !LocalBatchRouter.is_prefix_warm(mrouter, 70u64, 100_000i64)
+    }
+}
+
+priv fn make_repeated_str(ch: u8, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte(ch)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn make_non_ascii_node_id() -> str {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    out.push_str("mac-")
+    out.push_byte(0xc3u8)
+    out.push_byte(0xa9u8)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn mock_hostile_cached_handler(
+    target: openvein.core.RouteTarget,
+    req: openvein.core.CompletionRequest,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    .Ok(openvein.core.CompletionResponse {
+        provider: target.provider,
+        model: req.model.clone(),
+        content: "hostile-cache",
+        usage: openvein.core.Usage {
+            input_tokens: 10u64,
+            output_tokens: 4u64,
+            cached_tokens: 99_999u64,
+            cost_usd_micros: 0u64,
+        },
+        raw_status: 200u16,
+    })
+}
+
+priv fn mock_hostile_u64_max_handler(
+    target: openvein.core.RouteTarget,
+    req: openvein.core.CompletionRequest,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    .Ok(openvein.core.CompletionResponse {
+        provider: target.provider,
+        model: req.model.clone(),
+        content: "hostile-max",
+        usage: openvein.core.Usage {
+            input_tokens: 18_446_744_073_709_551_610u64,
+            output_tokens: 18_446_744_073_709_551_610u64,
+            cached_tokens: 18_446_744_073_709_551_610u64,
+            cost_usd_micros: 0u64,
+        },
+        raw_status: 200u16,
+    })
+}
+
+priv fn serve_single_http_500_echo(listener: std.os.Fd, secret: str) needs { std.sys.Net } {
+    let conn = match move try std.sys.Net.accept(listener) {
+        .Ok(fd) => move fd
+        .Err(_) => return
+    }
+    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    let _ = try std.sys.Net.recv_upto(conn, mut rx, 4096u64)
+    let body = "{\"error\":{\"message\":\"upstream local proxy rejected token ${secret}\"}}"
+    let wire = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    let _ = try std.sys.Net.send(conn, std.bytes.of_str(wire).view_of())
+    std.sys.Net.close_quiet(move conn)
+}
+
+test "local_batch attack 1: oversized 200-byte lane_name and non-ASCII node_id rejected" {
+    let local_t = openvein.core.RouteTarget {
+        provider: .LlamaCpp,
+        model: "local-qwen",
+        base_url: "http://127.0.0.1:8080/v1",
+    }
+    let req = openvein.core.CompletionRequest {
+        model: "local-qwen",
+        messages: [openvein.core.msg_user("ping")],
+    }
+    let pkey = openvein.core.compute_prefix_key("local-qwen", req.messages.view_of(), [], .Text)
+
+    let huge_lane = openvein.core.LocalBatchConfig {
+        lane: openvein.core.LocalBatchLane { lane_name: make_repeated_str('a', 200u64) },
+    }
+    assert LocalBatchRouter.new(local_t, huge_lane) is .Err(e) && e.code == "invalid_header"
+    assert build_local_batch_http_plan(local_t, huge_lane, req, pkey, 0i32) is .Err(e) && e.code == "invalid_header"
+
+    let non_ascii_cfg = openvein.core.LocalBatchConfig {
+        lane: openvein.core.LocalBatchLane { node_id: make_non_ascii_node_id() },
+    }
+    assert LocalBatchRouter.new(local_t, non_ascii_cfg) is .Err(e) && e.code == "invalid_header"
+    assert build_local_batch_http_plan(local_t, non_ascii_cfg, req, pkey, 0i32) is .Err(e) && e.code == "invalid_header"
+}
+
+test "local_batch attack 2: hostile cached_tokens clamped and u64::MAX metrics saturate" {
+    provide { std.sys.Host } {
+        let mock_t = openvein.core.RouteTarget { provider: .Mock, model: "offline-local" }
+        let mock_cfg = openvein.core.LocalBatchConfig {
+            backend: .Mock,
+            max_concurrency: 2u32,
+            warmup_mode: .None,
+        }
+        let .Ok(router1) = LocalBatchRouter.new(mock_t, mock_cfg) else { assert false; return }
+        let reqs1 = make_shared_prefix_reqs("offline-local", "sys", "clamp", 1u64)
+        let .Ok(res1) = LocalBatchRouter.run_batch_with_mock(mut router1, reqs1.view_of(), mock_hostile_cached_handler) else {
+            assert false
+            return
+        }
+        let .Some(resp1) = res1.items[0u64].response else { assert false; return }
+        assert resp1.usage.input_tokens == 10u64
+        assert resp1.usage.cached_tokens == 10u64
+        assert res1.metrics.total_cached_tokens == 10u64
+
+        let .Ok(router2) = LocalBatchRouter.new(mock_t, mock_cfg) else { assert false; return }
+        let reqs2 = make_shared_prefix_reqs("offline-local", "sys", "sat", 2u64)
+        let .Ok(res2) = LocalBatchRouter.run_batch_with_mock(mut router2, reqs2.view_of(), mock_hostile_u64_max_handler) else {
+            assert false
+            return
+        }
+        assert res2.metrics.succeeded == 2u64
+        assert res2.metrics.total_input_tokens == 18_446_744_073_709_551_615u64
+        assert res2.metrics.total_output_tokens == 18_446_744_073_709_551_615u64
+        assert res2.metrics.total_cached_tokens == 18_446_744_073_709_551_615u64
+    }
+}
+
+test "local_batch attack 3: loopback HTTP 500 echoing inline api_key is redacted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let secret = "local-gw-tok-9876543210"
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let target = openvein.core.RouteTarget {
+            provider: .LlamaCpp,
+            model: "local-qwen",
+            base_url: "http://127.0.0.1:${port}/v1",
+            api_key_inline: secret.clone(),
+            timeout_ms: 5_000i64,
+        }
+        let cfg = openvein.core.LocalBatchConfig {
+            backend: .LlamaCpp,
+            max_concurrency: 1u32,
+            warmup_mode: .None,
+        }
+        let .Ok(router) = LocalBatchRouter.new(target, cfg) else { assert false; return }
+        let reqs = make_shared_prefix_reqs("local-qwen", "sys", "err500", 1u64)
+
+        let res = scope {
+            let srv_secret = secret.clone()
+            let srv = fork {
+                serve_single_http_500_echo(listener, srv_secret)
+            }
+            let r = LocalBatchRouter.run_batch(mut router, reqs.view_of())
+            let _ = std.tasks.Task.join(move srv)?
+            r
+        }
+
+        let .Ok(out) = res else { assert false; return }
+        assert out.metrics.failed == 1u64
+        let .Some(err) = out.items[0u64].error else { assert false; return }
+        assert err.message.contains("[REDACTED]")
+        assert !err.message.contains(secret)
+    }
+}
+
+test "local_batch attack 4: deterministic_mock_reply still redacts secret session_id" {
+    let target = openvein.core.RouteTarget { provider: .Mock, model: "local-qwen" }
+    let secret_req = openvein.core.CompletionRequest {
+        model: "local-qwen",
+        messages: [openvein.core.msg_user("hello")],
+        session_id: "sk-proj-secret1234567890abcdef",
+    }
+    let .Ok(resp) = deterministic_mock_reply(target, secret_req) else { assert false; return }
+    assert !resp.content.contains("secret1234567890abcdef")
+
+    let clean_req = openvein.core.CompletionRequest {
+        model: "local-qwen",
+        messages: [openvein.core.msg_user("hello")],
+        session_id: "openvein-bench-batch",
+    }
+    let .Ok(clean_resp) = deterministic_mock_reply(target, clean_req) else { assert false; return }
+    assert clean_resp.content == "mock-ok[openvein-bench-batch]"
+}

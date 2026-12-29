@@ -1,0 +1,632 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// 10WH De-Risking Suite for Incremental TCP & Curl SSE Streaming (cl-e61f)
+// Covers: split multibyte UTF-8, 100-Continue + HTTP/2 framing, full non-2xx
+// JSON error payloads, read-idle stall timeouts, and zero-zombie curl reaping.
+// ---------------------------------------------------------------------------
+
+priv fn send_raw_slice(conn: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(conn, bytes)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn chunk_hex_len(n: u64) -> str {
+    if n == 0u64 { return "0" }
+    let digits: [u8] = "0123456789abcdef"
+    let rev: Vec<u8> = []
+    let v = n
+    while v > 0u64 {
+        rev.push(digits[v & 0xFu64])
+        v = v >> 4u64
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(rev[i])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn feed_chunked_1byte(
+    provider: openvein.core.ProviderKind,
+    model: str,
+    chunked_wire: [u8],
+) -> openvein.core.CompletionResponse {
+    let cdec = ChunkedStreamDecoder.new(65_536u64)
+    let sdec = StreamDecoder.new(provider)
+    let i: u64 = 0u64
+    while i < chunked_wire.len {
+        let keep = ChunkedStreamDecoder.feed(mut cdec, chunked_wire[i..(i + 1u64)], |part| {
+            StreamDecoder.feed_at(mut sdec, part, 5u64, |_| true) == .Ok(true)
+        })
+        assert keep == .Ok(true)
+        i += 1u64
+    }
+    assert ChunkedStreamDecoder.is_done(cdec)
+    assert StreamDecoder.finish_eof(mut sdec, 10u64, |_| true) == .Ok(true)
+    StreamDecoder.into_response(move sdec, provider, model)
+}
+
+priv fn wrap_1byte_http_chunks(payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(payload.len * 6u64 + 8u64)
+    let i: u64 = 0u64
+    while i < payload.len {
+        out.push_str("1\r\n")
+        out.push_byte(payload[i])
+        out.push_str("\r\n")
+        i += 1u64
+    }
+    out.push_str("0\r\n\r\n")
+    out
+}
+
+priv fn resolve_ps_bin() -> str needs { std.sys.Fs } {
+    let candidates: [str; 2] = ["/usr/bin/ps", "/bin/ps"]
+    for c in candidates {
+        let ex = try { std.sys.Fs.exists(c)? } catch { std.sys.IoError { .. } => false }
+        if ex { return c.clone() }
+    }
+    "ps"
+}
+
+/// Proves `pid` is BOTH terminated AND already waitpid-reaped (zero zombie).
+/// On Linux, an unreaped zombie retains `/proc/<pid>/stat` (state `Z`) until waitpid.
+/// Cross-platform, `ps -o pid=,stat= -p <pid>` reports alive or `Z` if not reaped.
+priv fn assert_pid_reaped_no_zombie(pid: u32) needs { std.sys.Fs, std.sys.Process } {
+    assert pid > 0u32
+    if std.os.linux() {
+        let proc_stat = "/proc/${pid}/stat"
+        let exists = try { std.sys.Fs.exists(proc_stat)? } catch { std.sys.IoError { .. } => false }
+        assert !exists
+    }
+    let ps_cmd = std.sys.command(resolve_ps_bin())
+    ps_cmd.args = ["-o", "pid=,stat=", "-p", "${pid}"]
+    let ps_res: Result<std.sys.Output, str> = try {
+        .Ok(std.sys.Process.run(ps_cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("io")
+        std.sys.Nonzero { .. } => .Err("gone")
+    }
+    match ps_res {
+        .Ok(out) => assert out.stdout.trim().is_empty()
+        .Err(tag) => assert tag == "gone"
+    }
+}
+
+priv fn build_loopback_curl_stream_cmd(max_time_s: i64) -> std.sys.Command needs { std.sys.Fs, std.sys.Env } {
+    let cmd = std.sys.command(resolve_curl_bin())
+    cmd.args = [
+        "-sS",
+        "-N",
+        "--no-buffer",
+        "-i",
+        "-X", "POST",
+        "--proto", "=http",
+        "--max-redirs", "0",
+        "--max-time", "${max_time_s}",
+        "--connect-timeout", "5",
+        "--config", "-",
+        "--data-raw", "{}",
+    ]
+    std.sys.timeout(mut cmd, (max_time_s.to_u64() + 5u64) * 1_000_000_000u64)
+    bloodkit.proc.scrub_child_env(mut cmd)
+    cmd
+}
+
+priv fn make_local_stream_router(port: u16, model: str, timeout_ms: i64, idle_ms: i64) -> Router {
+    Router.new(RouterConfig {
+        targets: [openvein.core.RouteTarget {
+            provider: .LlamaCpp,
+            model: model.clone(),
+            base_url: "http://127.0.0.1:${port}/v1",
+            max_retries: 0u32,
+            timeout_ms: timeout_ms,
+            stream_idle_timeout_ms: idle_ms,
+        }],
+        retry_sleep_enabled: false,
+    })
+}
+
+priv fn drain_http_req_head(conn: std.os.Fd) needs { std.sys.Net } {
+    let rbuf = std.bytes.Bytes.with_capacity(512u64)
+    let _ = try std.sys.Net.recv_upto(conn, mut rbuf, 512u64)
+}
+
+test "stream_hardening: split 2/3/4-byte UTF-8 across 1-byte HTTP chunks (all 4 wire formats)" {
+    let text = "café łódź € 日本語 🚀🧪"
+    let oa_wire = wrap_1byte_http_chunks("data: {\"choices\":[{\"delta\":{\"content\":\"${text}\"}}]}\r\ndata: [DONE]\n")
+    let oa_resp = feed_chunked_1byte(.OpenAI, "gpt-4o-mini", oa_wire.view_of())
+    assert oa_resp.content == text && !oa_resp.content.contains("\u{FFFD}")
+
+    let an_wire = wrap_1byte_http_chunks("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"${text}\"}}\n\n")
+    let an_resp = feed_chunked_1byte(.Anthropic, "claude-sonnet-4", an_wire.view_of())
+    assert an_resp.content == text && !an_resp.content.contains("\u{FFFD}")
+
+    let gm_wire = wrap_1byte_http_chunks("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"${text}\"}]}}]}\n\n")
+    let gm_resp = feed_chunked_1byte(.Gemini, "gemini-2.5-flash", gm_wire.view_of())
+    assert gm_resp.content == text && !gm_resp.content.contains("\u{FFFD}")
+
+    let ol_wire = wrap_1byte_http_chunks("{\"message\":{\"content\":\"${text}\"},\"done\":true}")
+    let ol_resp = feed_chunked_1byte(.Ollama, "llama3.2", ol_wire.view_of())
+    assert ol_resp.content == text && !ol_resp.content.contains("\u{FFFD}")
+}
+
+test "stream_hardening: live TCP chunked TE splits 2/3/4-byte UTF-8 mid-codepoint" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let router = make_local_stream_router(port, "utf8-live", 5_000i64, 0i64)
+        let req = openvein.core.CompletionRequest {
+            model: "utf8-live",
+            messages: [openvein.core.msg_user("utf8")],
+            stream: true,
+        }
+        let res = scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                drain_http_req_head(conn)
+                let _ = send_raw_bytes(conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                let line = "data: {\"choices\":[{\"delta\":{\"content\":\"café 中 🚀!\"}}]}\n\n"
+                let lb: [u8] = line
+                // Split right inside 2-byte é, 3-byte 中, and 4-byte 🚀 across separate TCP sends
+                let cuts: [u64; 5] = [44u64, 46u64, 48u64, 50u64, lb.len]
+                let prev: u64 = 0u64
+                for end in cuts {
+                    let part = lb[prev..end]
+                    let _ = send_raw_bytes(conn, "${chunk_hex_len(part.len)}\r\n")
+                    let _ = send_raw_slice(conn, part)
+                    let _ = send_raw_bytes(conn, "\r\n")
+                    std.time.sleep(std.time.millis(8i64))
+                    prev = end
+                }
+                let _ = send_raw_bytes(conn, "e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n")
+            }
+            let r = Router.complete_stream(mut router, req, |_| true)
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        let .Ok(resp) = res else { assert false; return }
+        assert resp.content == "café 中 🚀!"
+        assert !resp.content.contains("\u{FFFD}")
+    }
+}
+
+test "stream_hardening: 100-Continue + 103 Early Hints + HTTP/2 framing (1-byte splits & caps)" {
+    // 1. Multiple 1xx interim blocks + HTTP/2 status without trailing space, fed 1 byte at a time
+    let wire: [u8] = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </pre.js>; rel=preload\r\n\r\nHTTP/2 200\r\ncontent-type: text/event-stream\r\n\r\ndata: {\"ok\":true}\n"
+    let st = new_stream_wire_state(4096u64, false)
+    let got = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < wire.len {
+        let keep = feed_wire_chunk(mut st, wire[i..(i + 1u64)], 3u64, |b, _, _| { got.push_bytes(b); true })
+        assert keep == .Ok(true)
+        i += 1u64
+    }
+    assert st.header_done && st.status == 200u16 && !st.reusable
+    assert std.text.from_utf8_lossy(got.view_of()) == "data: {\"ok\":true}\n"
+
+    // 2. HTTP/2 429 with lowercase retry-after & full JSON body (no reason phrase)
+    let h2_err: [u8] = "HTTP/2 429\r\nretry-after: 4\r\ncontent-type: application/json\r\n\r\n{\"error\":{\"message\":\"h2 rate limit\"}}"
+    let st_err = new_stream_wire_state(4096u64, false)
+    assert feed_wire_chunk(mut st_err, h2_err, 5u64, |_, _, _| true) == .Ok(true)
+    assert st_err.header_done && st_err.status == 429u16 && st_err.retry_after == "4"
+    assert std.text.from_utf8_lossy(st_err.err_buf.view_of()) == "{\"error\":{\"message\":\"h2 rate limit\"}}"
+
+    // 3. HTTP/2 200 with zero headers after status line
+    let h2_min: [u8] = "HTTP/2 200\r\n\r\ndata: ok\n"
+    let st_min = new_stream_wire_state(1024u64, false)
+    let min_body = std.bytes.Bytes.new()
+    assert feed_wire_chunk(mut st_min, h2_min, 1u64, |b, _, _| { min_body.push_bytes(b); true }) == .Ok(true)
+    assert st_min.header_done && st_min.status == 200u16
+    assert std.text.from_utf8_lossy(min_body.view_of()) == "data: ok\n"
+
+    // 4. Safety guards: EOF after 100 Continue, >8 interim blocks, and invalid HTTP version
+    let st_eof = new_stream_wire_state(1024u64, false)
+    let only_100: [u8] = "HTTP/1.1 100 Continue\r\n\r\n"
+    assert feed_wire_chunk(mut st_eof, only_100, 1u64, |_, _, _| true) == .Ok(true)
+    assert verify_stream_eof(st_eof) is .Err(_)
+
+    let st_many = new_stream_wire_state(4096u64, false)
+    let nine_100 = "HTTP/1.1 100 Continue\r\n\r\n".repeat(9u64)
+    assert feed_wire_chunk(mut st_many, nine_100, 1u64, |_, _, _| true) is .Err(_)
+
+    let st_badver = new_stream_wire_state(1024u64, false)
+    let badver: [u8] = "HTTP/9 200 OK\r\n\r\n"
+    assert feed_wire_chunk(mut st_badver, badver, 1u64, |_, _, _| true) is .Err(_)
+}
+
+test "stream_hardening: live TCP split 100-Continue followed by 200 OK SSE stream" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let router = make_local_stream_router(port, "live-100", 5_000i64, 0i64)
+        let req = openvein.core.CompletionRequest {
+            model: "live-100",
+            messages: [openvein.core.msg_user("continue")],
+            stream: true,
+        }
+        let res = scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                drain_http_req_head(conn)
+                let _ = send_raw_bytes(conn, "HTTP/1.1 100 Con")
+                std.time.sleep(std.time.millis(10i64))
+                let _ = send_raw_bytes(conn, "tinue\r\n\r\n")
+                std.time.sleep(std.time.millis(10i64))
+                let _ = send_raw_bytes(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                let _ = send_raw_bytes(conn, "data: {\"choices\":[{\"delta\":{\"content\":\"after-100\"}}]}\n\ndata: [DONE]\n\n")
+            }
+            let r = Router.complete_stream(mut router, req, |_| true)
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        let .Ok(resp) = res else { assert false; return }
+        assert resp.content == "after-100"
+    }
+}
+
+test "stream_hardening: full non-2xx JSON error bodies surfaced without silent truncation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Live chunked 400 JSON error > 1,500 bytes with multibyte UTF-8 & secret redaction
+        let (l_err, p_err) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l_err)
+        let router = make_local_stream_router(p_err, "err-full", 5_000i64, 0i64)
+        let req = openvein.core.CompletionRequest {
+            model: "err-full",
+            messages: [openvein.core.msg_user("fail")],
+            stream: true,
+        }
+        let filler = "detail_segment_".repeat(90u64)
+        let secret = "sk-proj-leakproof998877665544332211"
+        let json_body = "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"START_ERR ${filler} café 🚀 key=${secret} END_SENTINEL\"}}"
+        let res = scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(l_err)?
+                defer std.sys.Net.close_quiet(move conn)
+                drain_http_req_head(conn)
+                let _ = send_raw_bytes(conn, "HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n")
+                let jb: [u8] = json_body
+                let c1 = jb.len / 3u64
+                let c2 = (jb.len * 2u64) / 3u64
+                let chunks: [[u8]; 3] = [jb[0u64..c1], jb[c1..c2], jb[c2..jb.len]]
+                for ch in chunks {
+                    let _ = send_raw_bytes(conn, "${chunk_hex_len(ch.len)}\r\n")
+                    let _ = send_raw_slice(conn, ch)
+                    let _ = send_raw_bytes(conn, "\r\n")
+                    std.time.sleep(std.time.millis(5i64))
+                }
+                let _ = send_raw_bytes(conn, "0\r\n\r\n")
+            }
+            let r = Router.complete_stream(mut router, req, |_| {
+                assert false
+                false
+            })
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        let .Err(e) = res else { assert false; return }
+        assert e.status == 400u16 && e.code == "bad_request" && !e.retryable
+        assert e.message.contains("START_ERR") && e.message.contains("café 🚀") && e.message.contains("END_SENTINEL")
+        assert e.message.contains("[REDACTED]") && !e.message.contains("leakproof998877665544332211")
+
+        // 2. Truncated non-2xx Content-Length -> rejected as transport_error (never silent partial)
+        let (l_tr, p_tr) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l_tr)
+        let router_tr = make_local_stream_router(p_tr, "err-trunc", 2_000i64, 0i64)
+        let res_tr = scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(l_tr)?
+                defer std.sys.Net.close_quiet(move conn)
+                drain_http_req_head(conn)
+                let _ = send_raw_bytes(conn, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 400\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"cut")
+            }
+            let r = Router.complete_stream(mut router_tr, req, |_| true)
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        assert res_tr is .Err(te) && te.code == "transport_error"
+    }
+
+    // 3. Gemini JSON array error envelope & explicit truncation marker above 16 KiB
+    let gem_err = wire_http_error(.Gemini, 400u16, "[{\"error\":{\"code\":400,\"message\":\"gemini-stream-invalid-arg\"}}]")
+    assert gem_err.status == 400u16 && gem_err.message == "gemini-stream-invalid-arg"
+    let huge = "x".repeat(17_000u64)
+    let huge_err = wire_http_error(.OpenAI, 502u16, "{\"error\":{\"message\":\"${huge}\"}}")
+    assert huge_err.message.ends_with(" ...[truncated]")
+}
+
+test "stream_hardening: TCP read-idle stall timeout fires early while active drip succeeds" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let req = openvein.core.CompletionRequest {
+            model: "idle-test",
+            messages: [openvein.core.msg_user("idle")],
+            stream: true,
+        }
+        // 1. Stalled after chunk 1: idle=140ms fires well before total=5000ms
+        let (l_stall, p_stall) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l_stall)
+        let router_s = make_local_stream_router(p_stall, "idle-stall", 5_000i64, 140i64)
+        let t0 = std.sys.Clock.now()
+        let stall_ms: u64 = 0u64
+        let res_s = scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(l_stall)?
+                defer std.sys.Net.close_quiet(move conn)
+                drain_http_req_head(conn)
+                let _ = send_raw_bytes(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n\n")
+                std.time.sleep(std.time.millis(600i64))
+            }
+            let r = Router.complete_stream(mut router_s, req, |_| true)
+            stall_ms = elapsed_since_ms(t0)
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        let .Err(se) = res_s else { assert false; return }
+        assert se.code == "transport_error" && se.retryable
+        assert se.message.contains("read-idle timed out")
+        assert stall_ms < 500u64
+
+        // 2. Active stream lasting ~300ms (> 180ms idle timeout) with 50ms gaps SUCCEEDS
+        let (l_ok, p_ok) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l_ok)
+        let router_ok = make_local_stream_router(p_ok, "idle-ok", 5_000i64, 180i64)
+        let res_ok = scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(l_ok)?
+                defer std.sys.Net.close_quiet(move conn)
+                drain_http_req_head(conn)
+                let _ = send_raw_bytes(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                let idx: u64 = 0u64
+                while idx < 6u64 {
+                    let _ = send_raw_bytes(conn, "data: {\"choices\":[{\"delta\":{\"content\":\"${idx}\"}}]}\n\n")
+                    std.time.sleep(std.time.millis(50i64))
+                    idx += 1u64
+                }
+                let _ = send_raw_bytes(conn, "data: [DONE]\n\n")
+            }
+            let r = Router.complete_stream(mut router_ok, req, |_| true)
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        let .Ok(ok_resp) = res_ok else { assert false; return }
+        assert ok_resp.content == "012345"
+    }
+}
+
+priv fn run_curl_early_cancel_cycle() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (l_can, p_can) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+    defer std.sys.Net.close_quiet(move l_can)
+    let url = "http://127.0.0.1:${p_can}/v1/chat/completions"
+    let cfg_stdin = "url = \"${url}\"\nheader = \"Expect:\"\n"
+    let cmd = build_loopback_curl_stream_cmd(10i64)
+    let pid: u32 = 0u32
+    let t0 = std.sys.Clock.now()
+    let cancel_ms: u64 = 0u64
+    let res = scope {
+        let srv = fork {
+            let conn = std.sys.Net.accept(l_can)?
+            defer std.sys.Net.close_quiet(move conn)
+            drain_http_req_head(conn)
+            if send_raw_bytes(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n") {
+                let k: u64 = 0u64
+                while k < 20u64 {
+                    if !send_raw_bytes(conn, "data: {\"choices\":[{\"delta\":{\"content\":\"c${k}\"}}]}\n\n") { break }
+                    std.time.sleep(std.time.millis(80i64))
+                    k += 1u64
+                }
+            }
+        }
+        let r = run_stream_io_child(cmd, cfg_stdin, [], 5_000i64, 1_500i64, 65_536u64, mut pid, |chunk, _, _| {
+            chunk.len == 0u64
+        })
+        cancel_ms = elapsed_since_ms(t0)
+        assert_pid_reaped_no_zombie(pid)
+        let _ = std.tasks.Task.join(move srv)
+        r
+    }
+    let .Ok(hr) = res else { assert false; return }
+    assert hr.status == 200u16 && hr.aborted
+    assert cancel_ms < 500u64
+}
+
+test "stream_hardening: live curl early-cancel & SIGTERM-trapped SIGKILL zero-zombie reap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Live curl: 3 rapid early-cancel cycles -> zero zombie curl children
+        let cycle: u64 = 0u64
+        while cycle < 3u64 {
+            run_curl_early_cancel_cycle()?
+            cycle += 1u64
+        }
+
+        // 2. Explicit SIGKILL + waitpid proof: SIGTERM-ignoring child dies fast & leaves zero zombie
+        let trap_cmd = std.sys.command("/bin/sh")
+        trap_cmd.args = [
+            "-c",
+            "trap '' TERM; printf 'HTTP/1.1 200 OK\\r\\n\\r\\ndata: {\"choices\":[{\"delta\":{\"content\":\"sigkill-proof\"}}]}\\n\\n'; sleep 30",
+        ]
+        let trap_pid: u32 = 0u32
+        let tk0 = std.sys.Clock.now()
+        let trap_res = run_stream_io_child(trap_cmd, "", [], 5_000i64, 2_000i64, 65_536u64, mut trap_pid, |chunk, _, _| {
+            chunk.len == 0u64
+        })
+        let trap_ms = elapsed_since_ms(tk0)
+        assert_pid_reaped_no_zombie(trap_pid)
+        let .Ok(trap_hr) = trap_res else { assert false; return }
+        assert trap_hr.status == 200u16 && trap_hr.aborted
+        assert trap_ms < 500u64
+    }
+}
+
+test "stream_hardening: live curl read-idle stall timeout, 100-Continue & full non-2xx error body" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Live curl read-idle stall timeout -> aborts fast & reaps curl with zero zombies
+        let (l_idle, p_idle) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l_idle)
+        let idle_cfg = "url = \"http://127.0.0.1:${p_idle}/v1/chat/completions\"\nheader = \"Expect:\"\n"
+        let idle_cmd = build_loopback_curl_stream_cmd(10i64)
+        let idle_pid: u32 = 0u32
+        let ti0 = std.sys.Clock.now()
+        let idle_elapsed: u64 = 0u64
+        let idle_res = scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(l_idle)?
+                defer std.sys.Net.close_quiet(move conn)
+                drain_http_req_head(conn)
+                let _ = send_raw_bytes(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n")
+                std.time.sleep(std.time.millis(700i64))
+            }
+            let r = run_stream_io_child(idle_cmd, idle_cfg, [], 5_000i64, 160i64, 65_536u64, mut idle_pid, |_, _, _| true)
+            idle_elapsed = elapsed_since_ms(ti0)
+            assert_pid_reaped_no_zombie(idle_pid)
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        let .Err(imsg) = idle_res else { assert false; return }
+        assert imsg.contains("read-idle timed out")
+        assert idle_elapsed < 600u64
+
+        // 2. Live curl: 100-Continue + full >1,200-byte non-2xx chunked JSON error body
+        let (l_c400, p_c400) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l_c400)
+        let c400_cfg = "url = \"http://127.0.0.1:${p_c400}/v1/chat/completions\"\nheader = \"Expect:\"\n"
+        let c400_cmd = build_loopback_curl_stream_cmd(10i64)
+        let c400_pid: u32 = 0u32
+        let pad = "curl_err_detail_".repeat(80u64)
+        let err_json = "{\"error\":{\"message\":\"CURL_START ${pad} 🚀 CURL_END\"}}"
+        let c400_res = scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(l_c400)?
+                defer std.sys.Net.close_quiet(move conn)
+                drain_http_req_head(conn)
+                let _ = send_raw_bytes(conn, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n")
+                let eb: [u8] = err_json
+                let mid = eb.len / 2u64
+                let _ = send_raw_bytes(conn, "${chunk_hex_len(mid)}\r\n")
+                let _ = send_raw_slice(conn, eb[0u64..mid])
+                let _ = send_raw_bytes(conn, "\r\n${chunk_hex_len(eb.len - mid)}\r\n")
+                let _ = send_raw_slice(conn, eb[mid..eb.len])
+                let _ = send_raw_bytes(conn, "\r\n0\r\n\r\n")
+            }
+            let r = run_stream_io_child(c400_cmd, c400_cfg, [], 5_000i64, 2_000i64, 65_536u64, mut c400_pid, |_, _, _| true)
+            assert_pid_reaped_no_zombie(c400_pid)
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        let .Ok(c400_hr) = c400_res else { assert false; return }
+        assert c400_hr.status == 400u16 && !c400_hr.aborted
+        assert c400_hr.error_body == err_json
+    }
+}
+
+priv fn serve_fixed_http_replies(listener: std.os.Fd, replies: [str]) needs { std.sys.Net, std.sys.Clock } {
+    for wire in replies {
+        let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => return }
+        defer std.sys.Net.close_quiet(move conn)
+        drain_http_req_head(conn)
+        let _ = send_raw_bytes(conn, wire)
+    }
+}
+
+test "native bloodkit.http parity: non-streaming 200, 429 Retry-After, no-redirect, SSRF & secret redaction" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${port}/v1/chat/completions"
+        let ok_body = "{\"ok\":\"yes!\"}"
+        let rl_body = "{\"error\":{\"message\":\"rl\"}}"
+        let ok_wire = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${ok_body.len()}\r\nConnection: close\r\n\r\n${ok_body}"
+        let rl_wire = "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 7\r\nContent-Length: ${rl_body.len()}\r\nConnection: close\r\n\r\n${rl_body}"
+        let redir_wire = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:${port}/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let replies: Vec<str> = [
+            ok_wire.clone(), ok_wire.clone(),
+            rl_wire.clone(), rl_wire.clone(),
+            redir_wire.clone(),
+        ]
+        let hdrs: Vec<bloodkit.http.HttpHeader> = [
+            bloodkit.http.HttpHeader { name: "Content-Type", value: "application/json" },
+        ]
+        let (loc_ok, nat_ok, loc_rl, nat_rl, nat_redir) = scope {
+            let srv = fork { serve_fixed_http_replies(listener, replies.view_of()) }
+            let r1 = http_post_local(url.clone(), hdrs.view_of(), "{}", 3_000i64, 65_536u64)
+            let r2 = http_post_native(url.clone(), hdrs.view_of(), "{}", true, 3_000i64, 65_536u64)
+            let r3 = http_post_local(url.clone(), hdrs.view_of(), "{}", 3_000i64, 65_536u64)
+            let r4 = http_post_native(url.clone(), hdrs.view_of(), "{}", true, 3_000i64, 65_536u64)
+            let r5 = http_post_native(url.clone(), hdrs.view_of(), "{}", true, 3_000i64, 65_536u64)
+            let _ = std.tasks.Task.join(move srv)
+            (r1, r2, r3, r4, r5)
+        }
+        let .Ok(a1) = loc_ok else { assert false; return }
+        let .Ok(a2) = nat_ok else { assert false; return }
+        assert a1.status == 200u16 && a2.status == a1.status && a2.body == a1.body && a2.retry_after_ms == a1.retry_after_ms
+        let .Ok(b1) = loc_rl else { assert false; return }
+        let .Ok(b2) = nat_rl else { assert false; return }
+        assert b1.status == 429u16 && b2.status == b1.status && b2.body == b1.body && b2.retry_after_ms == 7_000u64 && b1.retry_after_ms == 7_000u64
+        let .Ok(c1) = nat_redir else { assert false; return }
+        assert c1.status == 302u16
+
+        // SSRF blocked when allow_loopback=false + secret redaction on transport error
+        assert http_post_native("http://169.254.169.254/latest/meta-data/", [], "{}", false, 500i64, 4_096u64) is .Err(_)
+        let secret = "sk-native-secret-1234567890abcdef"
+        let sec_hdrs: Vec<bloodkit.http.HttpHeader> = [
+            bloodkit.http.HttpHeader { name: "Authorization", value: "Bearer ${secret}" },
+        ]
+        let sec_res = http_post_native("https://127.0.0.1:1/v1", sec_hdrs.view_of(), "{}", false, 500i64, 4_096u64)
+        let .Err(sec_msg) = sec_res else { assert false; return }
+        assert !sec_msg.contains(secret)
+        assert !use_curl_https_fallback()
+    }
+}
+
+test "native bloodkit.http streaming parity: chunked UTF-8 SSE, early abort, and full non-2xx Retry-After body" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${port}/v1/chat/completions"
+        let sse_body = "data: {\"choices\":[{\"delta\":{\"content\":\"hello 🚀\"}}]}\n\ndata: [DONE]\n\n"
+        let sb: [u8] = sse_body
+        let mid = sb.len / 2u64
+        let sse_wire = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n${chunk_hex_len(mid)}\r\n${std.text.from_utf8_lossy(sb[0u64..mid])}\r\n${chunk_hex_len(sb.len - mid)}\r\n${std.text.from_utf8_lossy(sb[mid..sb.len])}\r\n0\r\n\r\n"
+        let pad = "native_err_pad_".repeat(100u64)
+        let err_json = "{\"error\":{\"message\":\"START ${pad} END\"}}"
+        let eb: [u8] = err_json
+        let err_wire = "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 9\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n${chunk_hex_len(eb.len)}\r\n${err_json}\r\n0\r\n\r\n"
+        let replies: Vec<str> = [sse_wire.clone(), sse_wire.clone(), sse_wire.clone(), err_wire.clone(), err_wire.clone()]
+
+        let loc_bytes = std.bytes.Bytes.new()
+        let nat_bytes = std.bytes.Bytes.new()
+        let (r_loc, r_nat, r_abort, e_loc, e_nat) = scope {
+            let srv = fork { serve_fixed_http_replies(listener, replies.view_of()) }
+            let a = http_post_local_stream_with_idle(url.clone(), [], "{}", 3_000i64, 1_500i64, 65_536u64, |c, _, _| {
+                if c.len > 0u64 { loc_bytes.push_bytes(c) }
+                true
+            })
+            let b = http_post_native_stream(url.clone(), [], "{}", true, 3_000i64, 65_536u64, |c, _, _| {
+                if c.len > 0u64 { nat_bytes.push_bytes(c) }
+                true
+            })
+            let c = http_post_native_stream(url.clone(), [], "{}", true, 3_000i64, 65_536u64, |ch, _, _| ch.len == 0u64)
+            let d = http_post_local_stream_with_idle(url.clone(), [], "{}", 3_000i64, 1_500i64, 65_536u64, |_, _, _| true)
+            let e = http_post_native_stream(url.clone(), [], "{}", true, 3_000i64, 65_536u64, |_, _, _| true)
+            let _ = std.tasks.Task.join(move srv)
+            (a, b, c, d, e)
+        }
+        let .Ok(rl) = r_loc else { assert false; return }
+        let .Ok(rn) = r_nat else { assert false; return }
+        assert rl.status == 200u16 && rn.status == 200u16 && !rl.aborted && !rn.aborted
+        assert std.bytes.Bytes.into_str_lossy(move loc_bytes) == sse_body
+        assert std.bytes.Bytes.into_str_lossy(move nat_bytes) == sse_body
+        let .Ok(ra) = r_abort else { assert false; return }
+        assert ra.status == 200u16 && ra.aborted
+        let .Ok(el) = e_loc else { assert false; return }
+        let .Ok(en) = e_nat else { assert false; return }
+        assert el.status == 429u16 && en.status == 429u16
+        assert el.retry_after_ms == 9_000u64 && en.retry_after_ms == 9_000u64
+        assert el.error_body == err_json && en.error_body == err_json
+    }
+}

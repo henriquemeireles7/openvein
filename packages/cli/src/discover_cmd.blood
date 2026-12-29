@@ -1,0 +1,71 @@
+namespace openvein.cli
+
+priv struct DiscoveryOpts {
+    backend: str = ""
+    base: str = ""
+}
+
+priv fn discovery_opts(args: [str]) -> Result<DiscoveryOpts, str> {
+    let opts = DiscoveryOpts {}
+    let i: u64 = 0u64
+    while i < args.len {
+        let a = args[i]
+        if a == "--json" { i += 1u64; continue }
+        let val = next_flag_val(args, i, a)?
+        match a {
+            "--provider" | "--backend" => opts.backend = match openvein.core.local_preset(val) {
+                .Some(p) => p.name
+                .None => return .Err("expected ${openvein.core.local_preset_names()}")
+            }
+            "--base-url" => opts.base = val.clone()
+            _ => return .Err("unknown discovery option")
+        }
+        i += 2u64
+    }
+    if !opts.base.is_empty() && opts.backend.is_empty() {
+        return .Err("--base-url requires --provider")
+    }
+    .Ok(opts)
+}
+
+/// One probed backend for the empty-result hint.
+priv struct ProbeNote {
+    backend: str
+    base: str
+    reach: openvein.router.ProbeReach
+}
+
+/// Says which backends and URLs were probed when nothing was listed, so `[]` is not a dead end.
+priv fn discover_hint(notes: [ProbeNote], running: bool) -> str {
+    let parts: Vec<str> = []
+    for n in notes {
+        let state = match n.reach {
+            .Reached => if running { "up, no model loaded" } else { "up, no models" }
+            .Unreachable => "not reachable"
+        }
+        parts.push("${n.backend} at ${n.base} (${state})")
+    }
+    let what = if running { "no running models" } else { "no models" }
+    "${what}; probed ${std.text.join(parts, ", ")}. Start a local server, or pass --provider <name> --base-url <url>."
+}
+
+priv fn cmd_discover(args: [str], running: bool) -> (i32, str) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let opts = match discovery_opts(args) {
+        .Ok(value) => value
+        .Err(reason) => return cli_err(2i32, "invalid_args", reason)
+    }
+    let defaults: Vec<str> = ["ollama", "llamacpp"]
+    let backends: Vec<str> = if opts.backend.is_empty() { move defaults } else { [opts.backend.clone()] }
+    let out: Vec<openvein.router.DiscoveredModel> = []
+    let notes: Vec<ProbeNote> = []
+    for backend in backends {
+        let base = if opts.base.is_empty() { local_base_url(backend) } else { opts.base.clone() }
+        let .Ok(probe) = openvein.router.discover_probe(backend, base, running) else {
+            return cli_err(2i32, "invalid_base_url", "expected loopback http:// URL")
+        }
+        for item in probe.models { out.push(item.clone()) }
+        notes.push(ProbeNote { backend: backend.clone(), base: move base, reach: probe.reach })
+    }
+    if out.is_empty() { std.sys.Stdio.eprintln(discover_hint(notes.view_of(), running)) }
+    (0i32, std.json.encode(out))
+}

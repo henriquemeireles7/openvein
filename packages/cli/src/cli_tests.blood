@@ -1,0 +1,286 @@
+namespace openvein.cli
+
+priv fn json_bool(cur: std.json.Cursor, key: str) -> bool {
+    try { cur.bool_or(key, false)? } catch { std.json.Bad { .. } => false }
+}
+
+priv fn json_str(cur: std.json.Cursor, key: str) -> str {
+    try { cur.str_or(key, "")? } catch { std.json.Bad { .. } => "" }
+}
+
+priv fn json_u64(cur: std.json.Cursor, key: str, def: u64) -> u64 {
+    try { cur.u64_or(key, def)? } catch { std.json.Bad { .. } => def }
+}
+
+priv fn run_cli_ok(args: [str]) -> str
+    needs { std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+{
+    let (code, out) = run_cli(args)
+    assert code == 0i32
+    out
+}
+
+test "cli: help and version return exit 0 with expected text" {
+    provide { std.sys.Host } {
+        let h_args: Vec<str> = ["--help"]
+        let hout = run_cli_ok(h_args.view_of())
+        assert hout.contains("USAGE:")
+        assert hout.contains("doctor")
+        assert hout.contains("complete")
+        assert hout.contains("agent")
+        assert hout.contains("batch")
+        assert hout.contains("bench")
+
+        let empty_args: Vec<str> = []
+        assert run_cli_ok(empty_args.view_of()).contains("openvein 0.1.0")
+
+        let v_args: Vec<str> = ["version"]
+        assert run_cli_ok(v_args.view_of()) == "openvein 0.1.0 (Blood 0.0.23)"
+    }
+}
+
+test "cli: doctor outputs valid JSON with packages, prices, prompt words, and RSS" {
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["doctor"]
+        let out = run_cli_ok(args.view_of())
+        let cur = std.json.Cursor.new(out)
+        assert json_bool(cur, "ok")
+        assert json_str(cur, "version") == "0.1.0"
+        assert json_u64(cur, "default_prices_count", 0u64) >= 15u64
+        let words = json_u64(cur, "pi_prompt_words", 0u64)
+        assert words >= 240u64 && words <= 320u64
+        assert out.contains("\"infra_packages\":[")
+        assert out.contains("\"rss_kb\":")
+    }
+}
+
+test "cli: complete mock json and stream return deterministic $0 completion" {
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["complete", "--prompt", "hello openvein", "--provider", "mock", "--json"]
+        let out = run_cli_ok(args.view_of())
+        let cur = std.json.Cursor.new(out)
+        assert json_bool(cur, "ok")
+        assert json_str(cur, "provider") == "mock"
+        assert json_str(cur, "model") == "mock-local"
+        assert json_str(cur, "content").contains("hello openvein")
+        assert json_u64(cur, "cost_usd_micros", 99u64) == 0u64
+        assert json_u64(cur, "input_tokens", 0u64) > 0u64
+        assert json_u64(cur, "output_tokens", 0u64) > 0u64
+
+        let stream_args: Vec<str> = ["complete", "--prompt", "stream check", "--provider", "mock", "--stream"]
+        let sout = run_cli_ok(stream_args.view_of())
+        let scur = std.json.Cursor.new(sout)
+        assert json_bool(scur, "ok")
+        assert json_str(scur, "content").contains("stream check")
+        assert json_u64(scur, "cost_usd_micros", 99u64) == 0u64
+    }
+}
+
+test "cli: agent runs offline Pi tool loop inside temp workspace" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ov-cli-agent-")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let args: Vec<str> = [
+            "agent",
+            "--workspace",
+            dir.path().clone(),
+            "--prompt",
+            "write summary to notes.txt",
+            "--mode",
+            "readwrite",
+            "--max-steps",
+            "6",
+        ]
+        let out = run_cli_ok(args.view_of())
+        let cur = std.json.Cursor.new(out)
+        assert json_bool(cur, "ok")
+        assert json_str(cur, "stop_reason") == "completed"
+        assert json_u64(cur, "steps", 0u64) == 3u64
+        assert json_u64(cur, "tool_calls_executed", 0u64) == 2u64
+        assert json_u64(cur, "tool_calls_rejected", 99u64) == 0u64
+        let disk = std.sys.Fs.read_text(std.path.join(dir.path(), "notes.txt"))?
+        assert disk.contains("openvein offline demo")
+    }
+}
+
+test "cli: bench runs microbenchmarks and emits JSON metrics" {
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["bench", "--iters", "5"]
+        let out = run_cli_ok(args.view_of())
+        let cur = std.json.Cursor.new(out)
+        assert json_bool(cur, "ok")
+        assert json_u64(cur, "iters", 0u64) == 5u64
+        assert out.contains("\"router_dispatch_us\":")
+        assert out.contains("\"sse_parse_us\":")
+        assert out.contains("\"compaction_us\":")
+        assert out.contains("\"json_schema_us\":")
+        assert out.contains("\"local_batch_us\":")
+        assert out.contains("\"local_batch_mean_us\":")
+        assert out.contains("\"rss_kb\":")
+        assert out.contains("\"hwm_kb\":")
+    }
+}
+
+test "cli: batch count 12 concurrency 8 runs shared-prefix mock burst with $0 spend" {
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["batch", "--count", "12", "--concurrency", "8", "--json"]
+        let out = run_cli_ok(args.view_of())
+        let cur = std.json.Cursor.new(out)
+        assert json_bool(cur, "ok")
+        assert json_str(cur, "provider") == "mock"
+        assert json_str(cur, "backend") == "mock"
+        assert json_str(cur, "lane") == "gpu_metal"
+        assert json_str(cur, "node") == "mac-henry"
+        assert json_u64(cur, "total_items", 0u64) == 12u64
+        assert json_u64(cur, "succeeded", 0u64) == 12u64
+        assert json_u64(cur, "failed", 99u64) == 0u64
+        assert json_u64(cur, "prefix_groups", 0u64) == 1u64
+        assert json_u64(cur, "prefix_cache_hits", 0u64) == 11u64
+        assert json_u64(cur, "warmup_calls", 0u64) == 1u64
+        assert json_u64(cur, "total_cost_usd_micros", 99u64) == 0u64
+        assert json_u64(cur, "peak_in_flight", 0u64) == 8u64
+        assert json_u64(cur, "estimated_saved_prefill_tokens", 0u64) > 0u64
+    }
+}
+
+test "cli: batch explicit prompts with prime warmup warms cache before both items" {
+    provide { std.sys.Host } {
+        let args: Vec<str> = [
+            "batch",
+            "--system",
+            "Shared",
+            "--prompt",
+            "A",
+            "--prompt",
+            "B",
+            "--warmup",
+            "prime",
+        ]
+        let out = run_cli_ok(args.view_of())
+        let cur = std.json.Cursor.new(out)
+        assert json_bool(cur, "ok")
+        assert json_u64(cur, "total_items", 0u64) == 2u64
+        assert json_u64(cur, "succeeded", 0u64) == 2u64
+        assert json_u64(cur, "prefix_cache_hits", 0u64) == 2u64
+        assert json_u64(cur, "warmup_calls", 0u64) == 1u64
+        assert json_u64(cur, "total_cost_usd_micros", 99u64) == 0u64
+    }
+}
+
+test "cli: batch rejects cloud providers and invalid flags with exit code 2" {
+    provide { std.sys.Host } {
+        let cloud: Vec<str> = ["batch", "--provider", "openai"]
+        let (c1, o1) = run_cli(cloud.view_of())
+        assert c1 == 2i32
+        assert o1.contains("\"ok\":false")
+        assert o1.contains("unsupported provider")
+
+        let zero_count: Vec<str> = ["batch", "--count", "0"]
+        let (c2, _) = run_cli(zero_count.view_of())
+        assert c2 == 2i32
+
+        let big_count: Vec<str> = ["batch", "--count", "65"]
+        let (c3, _) = run_cli(big_count.view_of())
+        assert c3 == 2i32
+
+        let bad_warmup: Vec<str> = ["batch", "--warmup", "invalid"]
+        let (c4, _) = run_cli(bad_warmup.view_of())
+        assert c4 == 2i32
+
+        let bad_backend: Vec<str> = ["batch", "--backend", "tensorrt"]
+        let (c5, _) = run_cli(bad_backend.view_of())
+        assert c5 == 2i32
+
+        let bad_flag: Vec<str> = ["batch", "--unknown"]
+        let (c6, _) = run_cli(bad_flag.view_of())
+        assert c6 == 2i32
+    }
+}
+
+test "cli: batch mesh flags refuse public and non-allowlisted nodes before any socket" {
+    provide { std.sys.Host } {
+        let public_node: Vec<str> = ["batch", "--provider", "llamacpp", "--node-url", "http://8.8.8.8/v1", "--allow-lan", "--allow-host", "8.8.8.8"]
+        let (c1, o1) = run_cli(public_node.view_of())
+        assert c1 == 1i32
+        assert o1.contains("invalid_base_url") && o1.contains("public hosts are forbidden")
+
+        let cloud_node: Vec<str> = ["batch", "--provider", "llamacpp", "--node-url", "http://api.openai.com/v1"]
+        let (c2, o2) = run_cli(cloud_node.view_of())
+        assert c2 == 1i32 && o2.contains("invalid_base_url")
+
+        let lan_no_flag: Vec<str> = ["batch", "--provider", "llamacpp", "--node-url", "http://192.168.1.20:8080/v1", "--allow-host", "192.168.1.20:8080"]
+        let (c3, o3) = run_cli(lan_no_flag.view_of())
+        assert c3 == 1i32 && o3.contains("allow_private_lan")
+
+        let bad_sched: Vec<str> = ["batch", "--schedule", "bogus"]
+        let (c4, _) = run_cli(bad_sched.view_of())
+        assert c4 == 2i32
+        let bad_slots: Vec<str> = ["batch", "--max-slots", "0"]
+        let (c5, _) = run_cli(bad_slots.view_of())
+        assert c5 == 2i32
+        let unset_bearer: Vec<str> = ["batch", "--bearer-env", "OPENVEIN_P13_UNSET_BEARER_VAR"]
+        let (c6, o6) = run_cli(unset_bearer.view_of())
+        assert c6 == 2i32 && o6.contains("unset environment variable")
+    }
+}
+
+test "cli: batch --schedule wave mock run reports schedule and latency metric keys" {
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["batch", "--count", "4", "--schedule", "wave", "--json"]
+        let out = run_cli_ok(args.view_of())
+        let cur = std.json.Cursor.new(out)
+        assert json_bool(cur, "ok")
+        assert json_str(cur, "schedule") == "wave"
+        assert json_u64(cur, "succeeded", 0u64) == 4u64
+        assert json_u64(cur, "total_cost_usd_micros", 99u64) == 0u64
+        assert out.contains("\"ttft_p50_ms\":") && out.contains("\"ttft_p95_ms\":")
+        assert out.contains("\"tpot_ms\":") && out.contains("\"actual_kv_hit_ratio\":")
+        assert out.contains("\"nodes_used\":")
+    }
+}
+
+test "cli: invalid subcommand, provider, and flags exit with code 2" {
+    provide { std.sys.Host } {
+        let bad_cmd: Vec<str> = ["nonexistent"]
+        let (c1, o1) = run_cli(bad_cmd.view_of())
+        assert c1 == 2i32
+        assert o1.contains("unknown_command")
+
+        let bad_prov: Vec<str> = ["complete", "--prompt", "hi", "--provider", "bogus"]
+        let (c2, o2) = run_cli(bad_prov.view_of())
+        assert c2 == 2i32
+        assert o2.contains("unsupported provider")
+
+        let miss_prompt: Vec<str> = ["complete", "--json"]
+        let (c3, _) = run_cli(miss_prompt.view_of())
+        assert c3 == 2i32
+
+        let bad_flag: Vec<str> = ["bench", "--iters", "abc"]
+        let (c4, _) = run_cli(bad_flag.view_of())
+        assert c4 == 2i32
+
+        let bad_mode: Vec<str> = ["agent", "--workspace", "/tmp", "--prompt", "hi", "--mode", "root"]
+        let (c5, _) = run_cli(bad_mode.view_of())
+        assert c5 == 2i32
+    }
+}
+
+test "cli: complete --schema validates mock output and rejects a bad schema before calling" {
+    provide { std.sys.Host } {
+        let schema = "{\"type\":\"object\",\"required\":[\"score\"],\"properties\":{\"score\":{\"type\":\"integer\"}}}"
+        let args: Vec<str> = ["complete", "--prompt", "rate", "--schema", schema, "--max-validation-retries", "2"]
+        let cur = std.json.Cursor.new(run_cli_ok(args.view_of()))
+        assert json_bool(cur, "ok")
+        assert json_str(cur, "content").contains("\"score\":")
+
+        let bad: Vec<str> = ["complete", "--prompt", "rate", "--schema", "{\"required\":7}", "--max-validation-retries", "1"]
+        let (c1, o1) = run_cli(bad.view_of())
+        assert c1 == 1i32
+        assert o1.contains("invalid_response_format")
+
+        let bad_n: Vec<str> = ["complete", "--prompt", "rate", "--max-validation-retries", "x"]
+        let (c2, _) = run_cli(bad_n.view_of())
+        assert c2 == 2i32
+    }
+}

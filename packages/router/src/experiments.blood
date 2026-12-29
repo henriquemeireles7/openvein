@@ -1,0 +1,67 @@
+namespace openvein.router
+
+pub struct FunctionCallRequest {
+    pub function_name: str
+    pub session_id: str
+    pub request: openvein.core.CompletionRequest
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VariantReport {
+    pub variant: str
+    pub calls: i64
+    pub ratings: i64
+    pub mean_score: f64
+    pub p95_latency_ms: i64
+    pub mean_cost_micros: f64
+}
+
+@derive(std.Json)
+pub struct FeedbackEvent {
+    pub inference_id: str
+    pub score: f64
+}
+
+pub fn select_variant(f: openvein.core.FunctionConfig, session: str) -> Option<openvein.core.WeightedVariant> {
+    if session.is_empty() || session.len() > 256u64 || f.total == 0u64 { return .None }
+    let seed = "${f.name}:${session}"
+    let bytes: [u8] = seed
+    let digest = std.crypto.sha256(bytes)
+    let n = 0u64
+    let i = 0u64
+    while i < 8u64 {
+        n = (n << 8u64) | digest[i].to_u64()
+        i += 1u64
+    }
+    let slot = n % f.total
+    for v in f.variants {
+        if slot < v.weight { return .Some(v.clone()) }
+        slot -= v.weight
+    }
+    .None
+}
+
+pub fn Router.record_feedback(r: Router, mut l: UsageLedger, e: FeedbackEvent) -> bool needs { std.sys.Fs } {
+    if r.config.targets.is_empty() || !e.inference_id.starts_with("inf_") || e.inference_id.len() != 68u64 { return false }
+    if !std.f64.is_finite(e.score) || e.score < 0.0 || e.score > 1.0 { return false }
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(e.inference_id),bloodkit.sqlite.sql_real(e.score)]
+    let sql = "INSERT OR IGNORE INTO feedback_events(inference_id,score) SELECT inference_id,?2 FROM usage_events WHERE inference_id=?1 AND status=200 AND function_name<>''"
+    let .Ok(n) = try l.db.exec_params(sql,params.view_of()) else { return false }
+    n == 1i64
+}
+
+/// Nearest-rank p95. Unrated requests count toward latency and cost, never toward mean score.
+pub fn UsageLedger.variant_leaderboard(mut l: UsageLedger, name: str) -> Vec<VariantReport> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(name)]
+    let sql = "WITH ranked AS (SELECT variant_name,cost_usd_micros,latency_ms,score,ROW_NUMBER() OVER (PARTITION BY variant_name ORDER BY latency_ms) AS rank_n,COUNT(*) OVER (PARTITION BY variant_name) AS total FROM usage_events LEFT JOIN feedback_events USING(inference_id) WHERE function_name=?1 AND function_name<>'' AND status=200) SELECT variant_name,COUNT(*),COUNT(score),COALESCE(AVG(score),0.0),MAX(CASE WHEN rank_n=(95*total+99)/100 THEN latency_ms END),AVG(cost_usd_micros) FROM ranked GROUP BY variant_name ORDER BY variant_name"
+    let rs = l.db.query_params(sql,params.view_of())?
+    let reports: Vec<VariantReport> = []
+    for row in rs.rows {
+        reports.push(VariantReport {
+            variant:bloodkit.sqlite.row_str(row,0u64), calls:bloodkit.sqlite.row_i64(row,1u64),
+            ratings:bloodkit.sqlite.row_i64(row,2u64), mean_score:bloodkit.sqlite.row_f64(row,3u64),
+            p95_latency_ms:bloodkit.sqlite.row_i64(row,4u64), mean_cost_micros:bloodkit.sqlite.row_f64(row,5u64),
+        })
+    }
+    reports
+}

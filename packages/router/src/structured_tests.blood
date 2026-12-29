@@ -1,0 +1,222 @@
+namespace openvein.router
+
+priv fn score_schema_format() -> openvein.core.ResponseFormat {
+    .JsonSchema {
+        name: "score_out",
+        schema_json: "{\"type\":\"object\",\"required\":[\"summary\",\"score\"],\"properties\":{\"summary\":{\"type\":\"string\"},\"score\":{\"type\":\"integer\"}}}",
+        strict: true,
+    }
+}
+
+priv fn last_message_text(req: openvein.core.CompletionRequest) -> str {
+    if req.messages.is_empty() { return "" }
+    req.messages[req.messages.len() - 1u64].content.clone()
+}
+
+// Replies with a wrong-typed score until the correction turn names `$.score`.
+priv fn self_healing_mock(
+    _target: openvein.core.RouteTarget,
+    req: openvein.core.CompletionRequest,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    let healed = last_message_text(req).contains("$$.score: expected integer")
+    let content = if healed { "{\"summary\":\"ok\",\"score\":9}" } else { "{\"summary\":\"ok\",\"score\":\"nine\"}" }
+    let usage = if healed {
+        openvein.core.Usage { cache_write_tokens: 4u64, input_tokens: 150u64, output_tokens: 20u64 }
+    } else {
+        openvein.core.Usage { cache_write_tokens: 3u64, input_tokens: 100u64, output_tokens: 10u64 }
+    }
+    .Ok(openvein.core.CompletionResponse { provider: .OpenAI, model: "gpt-4o-mini", content: content, usage: usage })
+}
+
+priv fn always_bad_mock(
+    _target: openvein.core.RouteTarget,
+    _req: openvein.core.CompletionRequest,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    .Ok(openvein.core.CompletionResponse {
+        provider: .OpenAI,
+        model: "gpt-4o-mini",
+        content: "{\"summary\":3}",
+        usage: openvein.core.Usage { input_tokens: 10u64, output_tokens: 5u64 },
+    })
+}
+
+priv fn test_prices() -> Vec<openvein.core.ModelPrice> {
+    [openvein.core.ModelPrice {
+        provider: .Mock,
+        model_prefix: "gpt-4o-mini",
+        input_per_1m_micros: 1_000_000u64,
+        output_per_1m_micros: 2_000_000u64,
+        cached_per_1m_micros: 0u64,
+    }]
+}
+
+priv fn structured_router(retries: u32) -> Router {
+    Router.new(RouterConfig {
+        targets: [openvein.core.RouteTarget { provider: .Mock, model: "m", max_retries: 0u32 }],
+        custom_prices: test_prices(),
+        retry_sleep_enabled: false,
+        max_validation_retries: retries,
+    })
+}
+
+priv fn score_request() -> openvein.core.CompletionRequest {
+    openvein.core.CompletionRequest {
+        model: "auto",
+        messages: [openvein.core.msg_user("rate this")],
+        response_format: score_schema_format(),
+    }
+}
+
+priv fn keep_chunk(_c: openvein.core.StreamChunk) -> bool {
+    true
+}
+
+test "structured retry: bad reply, pointer error fed back, second reply ok with combined usage" {
+    provide { std.sys.Host } {
+        let router = structured_router(2u32)
+        let res = Router.complete_with_mock(mut router, score_request(), keep_chunk, self_healing_mock)
+        let .Ok(resp) = res else { assert false; return }
+        assert resp.content == "{\"summary\":\"ok\",\"score\":9}"
+        assert resp.attempts == 2u32
+        assert resp.usage.input_tokens == 250u64
+        assert resp.usage.cache_write_tokens == 7u64
+        assert resp.usage.output_tokens == 30u64
+        let prices = test_prices()
+        let first = meter_usage(.Mock, "gpt-4o-mini", openvein.core.Usage { input_tokens: 100u64, output_tokens: 10u64 }, prices.view_of())
+        let second = meter_usage(.Mock, "gpt-4o-mini", openvein.core.Usage { input_tokens: 150u64, output_tokens: 20u64 }, prices.view_of())
+        assert first.cost_usd_micros == 120u64
+        assert resp.usage.cost_usd_micros == first.cost_usd_micros + second.cost_usd_micros
+    }
+}
+
+test "structured retry: retries are capped at 3 and the final error carries the pointer" {
+    provide { std.sys.Host } {
+        let router = structured_router(9u32)
+        let res = Router.complete_with_mock(mut router, score_request(), keep_chunk, always_bad_mock)
+        let .Err(e) = res else { assert false; return }
+        assert e.code == "invalid_structured_output"
+        assert e.message.contains("$$.summary: expected string")
+        assert e.message.contains("after 4 attempt(s)")
+        assert router.total_requests == 4u64
+    }
+}
+
+test "structured retry: zero retries keeps the legacy single-pass validation" {
+    provide { std.sys.Host } {
+        let router = structured_router(0u32)
+        let res = Router.complete_with_mock(mut router, score_request(), keep_chunk, self_healing_mock)
+        let .Err(e) = res else { assert false; return }
+        assert e.code == "invalid_structured_output"
+        assert e.message == "field 'score' does not match expected type 'integer'"
+    }
+}
+
+test "structured retry: an uncompilable schema fails before any provider call" {
+    provide { std.sys.Host } {
+        let router = structured_router(3u32)
+        let req = score_request()
+        req.response_format = .JsonSchema { name: "bad", schema_json: "{\"type\":\"object\",\"required\":\"x\"}", strict: true }
+        let res = Router.complete_with_mock(mut router, req, keep_chunk, always_bad_mock)
+        let .Err(e) = res else { assert false; return }
+        assert e.code == "invalid_response_format"
+        assert router.total_requests == 0u64
+    }
+}
+
+test "structured retry: correction prompt names pointer and echo is bounded" {
+    let e = openvein.core.ValidationError { pointer: "$$.scenes[1].duration", expected: "integer", detail: "d" }
+    assert structured_correction_prompt(e).contains("$$.scenes[1].duration: expected integer (d)")
+    let big = std.text.repeat("x", STRUCTURED_ECHO_MAX_BYTES + 100u64)
+    assert echo_failed_output(big).len() == STRUCTURED_ECHO_MAX_BYTES + 3u64
+}
+
+test "structured output: Anthropic forces schema extraction only without host tools" {
+    let target = openvein.core.RouteTarget { provider: .Anthropic, model: "test" }
+    let req = score_request()
+    req.reasoning_effort = .High
+    let body = build_anthropic_plan(target, req, "").body_json
+    assert body.contains("\"tool_choice\":{\"type\":\"tool\",\"name\":\"__openvein_extract\"}")
+    assert body.contains("\"input_schema\":{\"type\":\"object\"")
+    assert !body.contains("\"thinking\"")
+    let raw = "{\"content\":[{\"type\":\"tool_use\",\"name\":\"__openvein_extract\",\"input\":{\"summary\":\"ok\",\"score\":9}}],\"stop_reason\":\"tool_use\"}"
+    let .Ok(resp) = parse_anthropic_response("test", 200u16, raw) else { assert false; return }
+    assert unwrap_anthropic_extraction(mut resp).is_ok()
+    assert resp.content == "{\"summary\":\"ok\",\"score\":9}"
+    assert resp.tool_calls.is_empty()
+    assert resp.finish_reason == .Stop
+    assert unwrap_anthropic_extraction(mut resp).is_err()
+
+    req.tools.push(openvein.core.ToolDef { name: "host", description: "caller tool" })
+    let host = build_anthropic_plan(target, req, "").body_json
+    assert host.contains("\"name\":\"host\"")
+    assert !host.contains("__openvein_extract")
+}
+
+test "structured retries keep failed streams private and persist spent usage on exhaustion" {
+    provide { std.sys.Host } {
+        let req = score_request()
+        req.stream = true
+        req.session_id = "schema-test"
+        let host = RouterHost.new(structured_router(1u32))
+        defer RouterHost.close(move host)
+        let ledger = UsageLedger.open_memory()?
+        RouterHost.attach_ledger(mut host, move ledger)
+        let count = 0u64
+        let failed = RouterHost.complete_with_mock(mut host, req, |_c| {
+            count += 1u64
+            true
+        }, always_bad_mock)
+        assert failed is .Err(e) && e.usage.input_tokens == 20u64
+        assert count == 0u64
+        let .Some(sum) = RouterHost.ledger_session_totals(mut host, req.session_id) else { assert false; return }
+        assert sum.output_tokens == 10u64
+        let chunks = std.bytes.Bytes.new()
+        let success = RouterHost.complete_with_mock(mut host, req, |c| {
+            chunks.push_str(c.delta_text)
+            true
+        }, self_healing_mock)
+        let .Ok(resp) = success else { assert false; return }
+        assert chunks.to_str()? == resp.content
+    }
+}
+
+// A numeric-string score with a trailing comma: repairable without another model call.
+priv fn repairable_mock(
+    _target: openvein.core.RouteTarget,
+    _req: openvein.core.CompletionRequest,
+) -> Result<openvein.core.CompletionResponse, openvein.core.RouterError> {
+    .Ok(openvein.core.CompletionResponse {
+        provider: .OpenAI,
+        model: "gpt-4o-mini",
+        content: "```json\n{\"summary\":\"ok\",\"score\":\"9\",}\n```",
+        usage: openvein.core.Usage { input_tokens: 10u64, output_tokens: 5u64 },
+    })
+}
+
+priv fn check_score_repairs(resp: openvein.core.CompletionResponse) {
+    assert resp.content == "{\"summary\":\"ok\",\"score\":9}"
+    assert resp.structured_repairs.len() == 2u64
+    assert resp.structured_repairs[0u64] == openvein.core.Coercion { pointer: "$", kind: .TrailingComma }
+    assert resp.structured_repairs[1u64] == openvein.core.Coercion { pointer: "$$.score", kind: .NumericString }
+}
+
+test "structured retry: a repairable reply is fixed in place and needs no correction retry" {
+    provide { std.sys.Host } {
+        let router = structured_router(2u32)
+        let res = Router.complete_with_mock(mut router, score_request(), keep_chunk, repairable_mock)
+        let .Ok(resp) = res else { assert false; return }
+        check_score_repairs(resp)
+        assert resp.attempts == 1u32
+        assert resp.usage.input_tokens == 10u64
+        assert router.total_requests == 1u64
+    }
+}
+
+test "structured output: zero-retry validation also repairs and reports the edits" {
+    provide { std.sys.Host } {
+        let router = structured_router(0u32)
+        let res = Router.complete_with_mock(mut router, score_request(), keep_chunk, repairable_mock)
+        let .Ok(resp) = res else { assert false; return }
+        check_score_repairs(resp)
+    }
+}

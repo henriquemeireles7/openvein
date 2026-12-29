@@ -1,0 +1,83 @@
+namespace openvein.cli
+
+priv fn run_completion(mut router: openvein.router.Router, opts: LiveOpts)
+    -> Result<openvein.core.CompletionResponse, openvein.core.RouterError>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let messages: Vec<openvein.core.Message> = []
+    if !opts.system.is_empty() { messages.push(openvein.core.msg_system(opts.system)) }
+    messages.push(openvein.core.msg_user(opts.prompt))
+    let req = openvein.core.CompletionRequest {
+        model: opts.model.clone(),
+        messages: move messages,
+        response_format: cli_response_format(opts.schema),
+        stream: opts.delivery == .Stream,
+        session_id: "openvein-cli",
+    }
+    if opts.provider == .Mock {
+        let mock = openvein.router.MockProvider {
+            default_reply: "mock(${opts.model}): ${opts.prompt}",
+            latency_ms: 0u64,
+        }
+        openvein.router.Router.complete_with_mock(mut router, req, |c| { stream_chunk(c) }, |target, r| {
+            openvein.router.MockProvider.respond(mut mock, target, r)
+        })
+    } else if opts.delivery == .Stream {
+        openvein.router.Router.complete_stream(mut router, req, |c| { stream_chunk(c) })
+    } else {
+        openvein.router.Router.complete(mut router, req)
+    }
+}
+
+priv fn format_complete_reply(
+    opts: LiveOpts,
+    res: Result<openvein.core.CompletionResponse, openvein.core.RouterError>,
+) -> (i32, str) {
+    match res {
+        .Ok(resp) => (0i32, std.json.encode(CompleteJson {
+            ok: true,
+            provider: openvein.core.provider_name(resp.provider),
+            model: resp.model,
+            content: resp.content,
+            input_tokens: resp.usage.input_tokens,
+            output_tokens: resp.usage.output_tokens,
+            cost_usd_micros: resp.usage.cost_usd_micros,
+            latency_ms: resp.latency_ms,
+        }))
+        .Err(err) => cli_err(1i32, err.code, explain_local_error(opts.local_name, opts.base_url, err.code, err.message))
+    }
+}
+
+priv fn cmd_complete_lite(args: [str]) -> (i32, str)
+    needs { std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+{
+    let opts = match parse_live_opts(args, false) {
+        .Ok(o) => o
+        .Err(msg) => return cli_err(2i32, "invalid_args", msg)
+    }
+    if !opts.trace_db.is_empty() {
+        return cli_err(2i32, "lite_unsupported", "--trace-db requires the full openvein binary (build openvein.cli.main)")
+    }
+    let router = match live_router(opts) {
+        .Ok(r) => r
+        .Err(reason) => return cli_err(1i32, "key_unavailable", reason)
+    }
+    let res = run_completion(mut router, opts)
+    format_complete_reply(opts, res)
+}
+
+priv fn cmd_complete(args: [str]) -> (i32, str)
+    needs { std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+{
+    let opts = match parse_live_opts(args, false) {
+        .Ok(o) => o
+        .Err(msg) => return cli_err(2i32, "invalid_args", msg)
+    }
+    let router = match live_router(opts) {
+        .Ok(r) => r
+        .Err(reason) => return cli_err(1i32, "key_unavailable", reason)
+    }
+    let res = run_completion(mut router, opts)
+    if !save_cli_trace(router, opts) { return cli_err(1i32, "trace_write", "run finished but trace could not be saved") }
+    format_complete_reply(opts, res)
+}

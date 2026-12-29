@@ -1,0 +1,207 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// Incremental Byte-Stream SSE & NDJSON Decoder (Arbitrary Chunk Boundaries)
+// ---------------------------------------------------------------------------
+
+pub struct StreamDecoder {
+    pub provider: openvein.core.ProviderKind
+    pub acc: StreamAccumulator
+    priv pending: std.bytes.Bytes
+    priv current_event: str
+    pub stopped: bool
+    pub has_ttft: bool
+    pub ttft_ms: u64
+}
+
+pub fn StreamDecoder.new(provider: openvein.core.ProviderKind) -> StreamDecoder {
+    StreamDecoder {
+        provider: provider,
+        acc: StreamAccumulator.new(),
+        pending: std.bytes.Bytes.with_capacity(256u64),
+        current_event: "",
+        stopped: false,
+        has_ttft: false,
+        ttft_ms: 0u64,
+    }
+}
+
+@inline
+priv fn chunk_has_token_payload(c: openvein.core.StreamChunk) -> bool {
+    !c.delta_text.is_empty() || !c.reasoning_delta.is_empty() || !c.tool_calls.is_empty()
+}
+
+@inline
+priv fn emit_decoded_chunk(
+    mut dec: StreamDecoder,
+    chunk: openvein.core.StreamChunk,
+    elapsed_ms: u64,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+) -> bool {
+    if !dec.has_ttft && chunk_has_token_payload(chunk) {
+        dec.has_ttft = true
+        dec.ttft_ms = elapsed_ms
+    }
+    if !on_chunk(chunk) {
+        dec.stopped = true
+        return false
+    }
+    true
+}
+
+priv fn decode_openai_line(
+    mut dec: StreamDecoder,
+    bs: [u8],
+    elapsed_ms: u64,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+) -> Result<bool, openvein.core.RouterError> {
+    if bs.len == 0u64 || !starts_with_data_colon(bs, 0u64, bs.len) {
+        return .Ok(true)
+    }
+    let pstart = sse_payload_start(bs, 0u64, bs.len, 5u64)
+    let (s, e) = trim_bytes_bounds(bs, pstart, bs.len)
+    if s >= e { return .Ok(true) }
+    if is_done_sentinel(bs, s, e) {
+        dec.acc.done = true
+        dec.acc.chunk_count += 1u64
+        return .Ok(emit_decoded_chunk(mut dec, openvein.core.StreamChunk { done: true }, elapsed_ms, on_chunk))
+    }
+    let d = OpenAiDraft {}
+    if pull_openai_root(bs[s..e], mut d) is .Err(msg) {
+        return .Err(openvein.core.make_router_err("stream_parse_error", msg, dec.provider, 200u16, false))
+    }
+    let .Some(chunk) = build_openai_chunk(mut dec.acc, move d) else { return .Ok(true) }
+    .Ok(emit_decoded_chunk(mut dec, chunk, elapsed_ms, on_chunk))
+}
+
+priv fn decode_ollama_line(
+    mut dec: StreamDecoder,
+    bs: [u8],
+    elapsed_ms: u64,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+) -> Result<bool, openvein.core.RouterError> {
+    let parsed = match parse_ollama_bytes(bs) {
+        .Ok(opt) => opt
+        .Err(msg) => return .Err(openvein.core.make_router_err("stream_parse_error", msg, .Ollama, 200u16, false))
+    }
+    let .Some(ch) = parsed else { return .Ok(true) }
+    let item = plain_item(move ch, false)
+    apply_item(mut dec.acc, item)
+    .Ok(emit_decoded_chunk(mut dec, item.chunk, elapsed_ms, on_chunk))
+}
+
+priv fn decode_sse_event_line(
+    mut dec: StreamDecoder,
+    bs: [u8],
+    elapsed_ms: u64,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+) -> Result<bool, openvein.core.RouterError> {
+    if bs.len == 0u64 {
+        dec.current_event = ""
+        return .Ok(true)
+    }
+    if bs[0u64] == ':' { return .Ok(true) }
+    if starts_with_data_colon(bs, 0u64, bs.len) {
+        let pstart = sse_payload_start(bs, 0u64, bs.len, 5u64)
+        let payload = std.text.from_utf8_lossy(bs[pstart..bs.len])
+        let .Some(item) = dispatch_sse_data(dec.provider, dec.current_event, payload)? else { return .Ok(true) }
+        apply_item(mut dec.acc, item)
+        return .Ok(emit_decoded_chunk(mut dec, item.chunk, elapsed_ms, on_chunk))
+    }
+    if starts_with_event_colon(bs, 0u64, bs.len) {
+        let estart = sse_payload_start(bs, 0u64, bs.len, 6u64)
+        dec.current_event = std.text.from_utf8_lossy(bs[estart..bs.len]).trim().clone()
+    }
+    .Ok(true)
+}
+
+priv fn decode_single_line(
+    mut dec: StreamDecoder,
+    raw_line: [u8],
+    elapsed_ms: u64,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+) -> Result<bool, openvein.core.RouterError> {
+    let end = if raw_line.len > 0u64 && raw_line[raw_line.len - 1u64] == '\r' {
+        raw_line.len - 1u64
+    } else {
+        raw_line.len
+    }
+    let line = raw_line[0u64..end]
+    match dec.provider {
+        .Ollama => decode_ollama_line(mut dec, line, elapsed_ms, on_chunk)
+        .Anthropic | .Gemini => decode_sse_event_line(mut dec, line, elapsed_ms, on_chunk)
+        _ => decode_openai_line(mut dec, line, elapsed_ms, on_chunk)
+    }
+}
+
+/// Feeds an arbitrary chunk of decoded HTTP response body bytes into the stream
+/// decoder, immediately invoking `on_chunk` for every complete SSE/NDJSON frame.
+/// Returns `Ok(false)` the instant `on_chunk` returns `false` (early cancel).
+pub fn StreamDecoder.feed_at(
+    mut dec: StreamDecoder,
+    data: [u8],
+    elapsed_ms: u64,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+) -> Result<bool, openvein.core.RouterError> {
+    if dec.stopped { return .Ok(false) }
+    if data.len == 0u64 { return .Ok(true) }
+    let pos: u64 = 0u64
+    if !dec.pending.is_empty() {
+        let nl = std.bytes.find_byte(data, 0u64, data.len, '\n')
+        if nl >= data.len {
+            dec.pending.push_bytes(data)
+            return .Ok(true)
+        }
+        if nl > 0u64 { dec.pending.push_bytes(data[0u64..nl]) }
+        let merged = std.bytes.Bytes.into_vec(move dec.pending)
+        dec.pending = std.bytes.Bytes.with_capacity(256u64)
+        let keep = decode_single_line(mut dec, merged.view_of(), elapsed_ms, on_chunk)?
+        if !keep { return .Ok(false) }
+        pos = nl + 1u64
+    }
+    while pos < data.len {
+        let nl = std.bytes.find_byte(data, pos, data.len, '\n')
+        if nl >= data.len {
+            dec.pending.push_bytes(data[pos..data.len])
+            break
+        }
+        let keep = decode_single_line(mut dec, data[pos..nl], elapsed_ms, on_chunk)?
+        if !keep { return .Ok(false) }
+        pos = nl + 1u64
+    }
+    .Ok(true)
+}
+
+/// Convenience wrapper for pure unit callers without an elapsed timestamp.
+pub fn StreamDecoder.feed(
+    mut dec: StreamDecoder,
+    data: [u8],
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+) -> Result<bool, openvein.core.RouterError> {
+    StreamDecoder.feed_at(mut dec, data, 0u64, on_chunk)
+}
+
+/// Flushes any trailing unterminated line at stream EOF (skipped if already stopped).
+pub fn StreamDecoder.finish_eof(
+    mut dec: StreamDecoder,
+    elapsed_ms: u64,
+    on_chunk: (openvein.core.StreamChunk) -> bool,
+) -> Result<bool, openvein.core.RouterError> {
+    if dec.stopped || dec.pending.is_empty() { return .Ok(!dec.stopped) }
+    let tail = std.bytes.Bytes.into_vec(move dec.pending)
+    dec.pending = std.bytes.Bytes.new()
+    decode_single_line(mut dec, tail.view_of(), elapsed_ms, on_chunk)
+}
+
+/// Consumes the decoder and produces the accumulated `CompletionResponse`.
+pub fn StreamDecoder.into_response(
+    move dec: StreamDecoder,
+    provider: openvein.core.ProviderKind,
+    model: str,
+) -> openvein.core.CompletionResponse {
+    let has_ttft = dec.has_ttft
+    let ttft_ms = dec.ttft_ms
+    let out = StreamAccumulator.finish(move dec.acc, provider, model)
+    if has_ttft { out.ttft_ms = ttft_ms }
+    out
+}

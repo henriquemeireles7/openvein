@@ -1,0 +1,33 @@
+namespace openvein.router
+
+@derive(std.Json)
+priv struct CachedBody {
+    provider: str
+    model: str
+    content: str
+    reasoning: str
+    reason: str
+}
+
+priv fn encode_cached_response(resp: openvein.core.CompletionResponse) -> str {
+    std.json.encode(CachedBody {
+        provider: openvein.core.provider_name(resp.provider),
+        model: resp.model.clone(),
+        content: resp.content.clone(),
+        reasoning: resp.reasoning.clone(),
+        reason: openvein.core.finish_reason_name(resp.finish_reason),
+    })
+}
+
+priv fn decode_cached_response(raw: str) -> Option<openvein.core.CompletionResponse> {
+    let .Ok(body) = try std.json.decode<CachedBody>(raw) else { return .None }
+    let .Some(provider) = openvein.core.parse_provider_kind(body.provider) else { return .None }
+    .Some(openvein.core.CompletionResponse {
+        provider: provider,
+        model: body.model,
+        content: body.content,
+        reasoning: body.reasoning,
+        finish_reason: map_openai_finish_reason(body.reason, false),
+        attempts: 0u32,
+    })
+}

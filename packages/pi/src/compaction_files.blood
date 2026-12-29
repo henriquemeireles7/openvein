@@ -1,0 +1,104 @@
+namespace openvein.pi
+
+const COMP_MAX_FILE_PATHS: u64 = 5u64
+
+/// Pending read/write/edit calls map id -> (message index, call index); a path is
+/// parsed, redacted and excerpted only when its result arrives and its list has room.
+priv struct CompFiles {
+    pending: Map<str, (u64, u64)> = Map.new<str, (u64, u64)>()
+    read: Vec<str> = []
+    written: Vec<str> = []
+    error: str = ""
+}
+
+priv fn comp_remember_path(mut paths: Vec<str>, path: str) {
+    if path.is_empty() || paths.contains(path) { return }
+    if paths.len() < COMP_MAX_FILE_PATHS { paths.push(path.clone()) }
+}
+
+priv fn comp_call_path(call: openvein.core.ToolCall) -> str {
+    let obj = std.json.Cursor.new(call.arguments_json)
+    let .Ok(path) = tool_req_str_field(obj, "path") else { return "" }
+    comp_excerpt(openvein.router.redact_text(path), 80u64)
+}
+
+/// `<tool_result name="{name}" status="error">` prefix check without building the string.
+priv fn comp_is_error_result(m: openvein.core.Message) -> bool {
+    let head = "<tool_result name=\""
+    if !m.content.starts_with(head) { return false }
+    let rest = m.content[head.len()..m.content.len()]
+    rest.starts_with(m.name) && rest[m.name.len()..rest.len()].starts_with("\" status=\"error\">")
+}
+
+priv fn comp_record_digest_files(mut files: CompFiles, content: str) {
+    for line in content.lines() {
+        if line.starts_with("files_modified: ") { comp_remember_path(mut files.written, line[16u64..line.len()].clone()) }
+        if line.starts_with("files_read: ") { comp_remember_path(mut files.read, line[12u64..line.len()].clone()) }
+        if line.starts_with("last_errors: ") { files.error = comp_excerpt(line[13u64..line.len()], 96u64) }
+    }
+}
+
+priv fn comp_record_files(mut files: CompFiles, messages: [openvein.core.Message], idx: u64) {
+    let m = messages[idx]
+    if m.role == .User && m.content.starts_with("[Compacted Context]\n") && m.content.len() <= COMP_MAX_DIGEST_BYTES {
+        comp_record_digest_files(mut files, m.content)
+        return
+    }
+    if m.role == .Assistant {
+        let c: u64 = 0u64
+        while c < m.tool_calls.len() {
+            let call = m.tool_calls[c]
+            if call.name == "read" || call.name == "write" || call.name == "edit" { files.pending.insert(call.id.clone(), (idx, c)) }
+            c += 1u64
+        }
+        return
+    }
+    if m.role != .Tool { return }
+    let at = files.pending.remove(m.tool_call_id)
+    if comp_is_error_result(m) {
+        files.error = comp_excerpt(openvein.router.redact_text(m.content), 96u64)
+        return
+    }
+    let .Some((mi, ci)) = at else { return }
+    if m.name == "read" {
+        if files.read.len() < COMP_MAX_FILE_PATHS { comp_remember_path(mut files.read, comp_call_path(messages[mi].tool_calls[ci])) }
+    } else if m.name == "edit" || m.name == "write" {
+        if files.written.len() < COMP_MAX_FILE_PATHS { comp_remember_path(mut files.written, comp_call_path(messages[mi].tool_calls[ci])) }
+    }
+}
+
+priv fn comp_add_file_summary(mut out: std.bytes.Bytes, files: CompFiles) {
+    if !files.written.is_empty() {
+        out.push_str("\nfiles_modified: ")
+        comp_push_tools_list(mut out, files.written.view_of())
+    }
+    if !files.read.is_empty() {
+        out.push_str("\nfiles_read: ")
+        comp_push_tools_list(mut out, files.read.view_of())
+    }
+    if !files.error.is_empty() {
+        out.push_str("\nlast_errors: ")
+        out.push_str(files.error)
+    }
+}
+
+/// Optional summarizer supplied by the host. A failure keeps the deterministic
+/// digest. Only dropped messages are sent to the callback.
+pub fn compact_with_model(
+    messages: [openvein.core.Message],
+    max_tokens: u64,
+    keep_recent: u64,
+    summarize: ([openvein.core.Message]) -> Result<str, str>,
+) -> CompactionResult {
+    let result = compact_context(messages, max_tokens, keep_recent)
+    if !result.compacted { return result }
+    let i = comp_leading_system_end(messages)
+    let .Ok(summary) = summarize(messages[i..i + result.dropped_messages]) else { return result }
+    let short = comp_excerpt(openvein.router.redact_text(summary), 256u64)
+    if short.is_empty() { return result }
+    let digest = result.messages[i].content.clone()
+    let (merged, _) = bloodkit.proc.truncate_output_utf8("${digest}\nSummary: ${short}", COMP_MAX_DIGEST_BYTES)
+    result.messages[i].content = merged
+    result.tokens_after = openvein.core.estimate_messages_tokens(result.messages.view_of())
+    result
+}

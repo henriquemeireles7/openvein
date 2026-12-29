@@ -1,0 +1,5 @@
+namespace openvein.router
+
+pub fn package_name() -> str {
+    "openvein.router"
+}

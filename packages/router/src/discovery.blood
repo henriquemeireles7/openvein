@@ -1,0 +1,170 @@
+namespace openvein.router
+
+/// An unavailable statistic is null. A loaded model can still be idle.
+@derive(std.Json, Eq, Show)
+pub struct DiscoveredModel {
+    pub name: str
+    pub backend: str
+    pub loaded_in_ram: Option<bool> = .None
+    pub context_len: Option<u64> = .None
+    pub slots_busy: Option<u64> = .None
+}
+
+priv fn probe_get(url: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    let .Ok(parsed) = validate_local_node_url(url, openvein.core.LocalBatchPolicy {}) else { return "" }
+    let opts = bloodkit.http.ClientOptions { allow_loopback: true, follow_redirects: false }
+    let .Ok(wire) = bloodkit.http.build_client_get_wire(parsed, opts) else { return "" }
+    let start = std.sys.Clock.now()
+    let .Ok(reply) = probe_response(parsed, wire, start) else { return "" }
+    if reply.status == 200u16 { reply.body } else { "" }
+}
+
+priv fn probe_response(parsed: bloodkit.http.ParsedClientUrl, wire: str, start: u64) -> Result<HttpPostResult, str>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let (fd, timeout) = connect_and_send_local_wire(parsed, wire, 750i64)?
+    read_local_response(move fd, timeout, 2_097_152u64, start)
+}
+
+priv fn discovered_context(c: std.json.Cursor, field: str) -> Option<u64> {
+    let n = cursor_u64_or(c, field, 0u64)
+    if n > 0u64 { .Some(n) } else { .None }
+}
+
+priv fn ollama_list(body: str, loaded: Option<bool>) -> Vec<DiscoveredModel> {
+    let out: Vec<DiscoveredModel> = []
+    let .Some(arr) = cursor_field_opt(std.json.Cursor.new(body), "models") else { return out }
+    while out.len() < 4096u64 {
+        let next = try { arr.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(item) = next else { break }
+        let name = cursor_str_or(item, "name", "")
+        if name.is_empty() { name = cursor_str_or(item, "model", "") }
+        if name.is_empty() || name.len() > 1024u64 { continue }
+        out.push(DiscoveredModel {
+            name: move name,
+            backend: "ollama",
+            loaded_in_ram: loaded,
+            context_len: discovered_context(item, "context_length"),
+        })
+    }
+    out
+}
+
+priv fn merge_ollama(tags: str, ps: str) -> Vec<DiscoveredModel> {
+    let live = ollama_list(ps, .Some(true))
+    let available = try { std.json.Cursor.new(ps).field("models")?.kind()? == .Array } catch { std.json.Bad { .. } => false }
+    let state: Option<bool> = if available { .Some(false) } else { .None }
+    let out = ollama_list(tags, state)
+    let by_name: Map<str, u64> = Map.new()
+    let pos = 0u64
+    for model in out {
+        by_name.insert_str_view(model.name, pos)
+        pos += 1u64
+    }
+    for model in live {
+        if by_name.lookup_str(model.name) is .Some(i) {
+            out[i] = model.clone()
+        } else {
+            by_name.insert_str_view(model.name, out.len())
+            out.push(model.clone())
+        }
+    }
+    out
+}
+
+priv fn slot_stats(body: str) -> (Option<u64>, Option<u64>) {
+    let arr = std.json.Cursor.new(body)
+    let busy: u64 = 0u64
+    let ctx: Option<u64> = .None
+    let seen = false
+    loop {
+        let next = try { arr.next_elem()? } catch { std.json.Bad { .. } => return (.None, .None) }
+        let .Some(item) = next else { break }
+        if !seen { ctx = discovered_context(item, "n_ctx") }
+        let .Some(flag) = cursor_field_opt(item, "is_processing") else { return (.None, .None) }
+        let active = try { flag.as_bool()? } catch { std.json.Bad { .. } => return (.None, .None) }
+        if active { busy += 1u64 }
+        seen = true
+    }
+    if seen { (.Some(busy), ctx) } else { (.None, .None) }
+}
+
+priv fn cpp_residency(item: std.json.Cursor) -> Option<bool> {
+    let .Some(status) = cursor_field_opt(item, "status") else { return .Some(true) }
+    match cursor_str_or(status, "value", "") {
+        "loaded" => .Some(true)
+        "unloaded" | "sleeping" => .Some(false)
+        _ => .None
+    }
+}
+
+priv fn cpp_models(backend: str, models: str, slots: str, running: bool) -> Vec<DiscoveredModel> {
+    let out: Vec<DiscoveredModel> = []
+    let .Some(arr) = cursor_field_opt(std.json.Cursor.new(models), "data") else { return out }
+    let (busy, ctx) = slot_stats(slots)
+    while out.len() < 4096u64 {
+        let next = try { arr.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(item) = next else { break }
+        let name = cursor_str_or(item, "id", "")
+        if name.is_empty() || name.len() > 1024u64 { continue }
+        let loaded = cpp_residency(item)
+        if running && loaded != .Some(true) { continue }
+        // Router-wide slot counts cannot be assigned to individual routed models.
+        let routed = cursor_field_opt(item, "status") is .Some(_)
+        out.push(DiscoveredModel {
+            name: move name, backend: backend.clone(), loaded_in_ram: loaded,
+            context_len: if routed { .None } else { ctx },
+            slots_busy: if routed { .None } else { busy },
+        })
+    }
+    out
+}
+
+/// Probe a local daemon without credentials, redirects or DNS. Offline returns [].
+/// Whether the backend answered its listing endpoint with HTTP 200.
+@derive(Copy, Eq, Show)
+pub enum ProbeReach { Reached, Unreachable }
+
+/// One backend probe: what was listed and whether the server answered at all.
+pub struct DiscoveryProbe {
+    pub models: Vec<DiscoveredModel>
+    pub reach: ProbeReach
+}
+
+priv fn reach_of(body: str) -> ProbeReach {
+    if body.is_empty() { .Unreachable } else { .Reached }
+}
+
+pub fn discover_probe(backend: str, base_url: str, running: bool) -> Result<DiscoveryProbe, str>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let base = trim_trailing_slashes(base_url)
+    if base.contains("?") || base.contains("#") || base.len() > 2048u64 {
+        return .Err("expected a loopback base URL without query or fragment")
+    }
+    let _ = validate_local_node_url(base, openvein.core.LocalBatchPolicy {})?
+    let .Some(preset) = openvein.core.local_preset(backend) else {
+        return .Err("discovery supports ${openvein.core.local_preset_names()}")
+    }
+    if preset.provider == .Ollama {
+        let ps = probe_get("${base}/api/ps")
+        if running { return .Ok(DiscoveryProbe { reach: reach_of(ps), models: ollama_list(ps, .Some(true)) }) }
+        let tags = probe_get("${base}/api/tags")
+        let reach: ProbeReach = if ps.is_empty() { reach_of(tags) } else { .Reached }
+        return .Ok(DiscoveryProbe { reach: reach, models: merge_ollama(tags, ps) })
+    }
+    // OpenAI-compatible servers (LM Studio, MLX, SGLang) list models at /v1/models;
+    // only llama.cpp-family servers expose /slots.
+    let root = if base.ends_with("/v1") { base[0u64..base.len() - 3u64].clone() } else { base.clone() }
+    let models = probe_get("${root}/v1/models")
+    if models.is_empty() { return .Ok(DiscoveryProbe { models: [], reach: .Unreachable }) }
+    let slots = if preset.llama_native { probe_get("${root}/slots") } else { "" }
+    .Ok(DiscoveryProbe { models: cpp_models(preset.name, models, slots, running), reach: .Reached })
+}
+
+pub fn discover_models(backend: str, base_url: str, running: bool) -> Result<Vec<DiscoveredModel>, str>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let probe = discover_probe(backend, base_url, running)?
+    .Ok(move probe.models)
+}

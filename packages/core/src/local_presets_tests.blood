@@ -1,0 +1,29 @@
+namespace openvein.core
+
+test "local presets: lmstudio, mlx and sglang resolve to loopback OpenAI-compatible defaults" {
+    let .Some(lms) = local_preset(" LM-Studio ") else { assert false; return }
+    assert lms.name == "lmstudio" && lms.provider == .LlamaCpp && lms.batch_backend == .LlamaCpp
+    assert lms.base_url == "http://127.0.0.1:1234/v1" && !lms.llama_native
+    let .Some(mlx) = local_preset("mlx_lm") else { assert false; return }
+    assert mlx.name == "mlx" && mlx.base_url == "http://127.0.0.1:8080/v1"
+    let .Some(sg) = local_preset("sglang") else { assert false; return }
+    assert sg.base_url == "http://127.0.0.1:30000/v1" && sg.provider == .LlamaCpp
+    let .Some(cpp) = local_preset("llama.cpp") else { assert false; return }
+    assert cpp.name == "llamacpp" && cpp.llama_native && cpp.base_url == default_base_url(.LlamaCpp)
+    let .Some(ol) = local_preset("ollama") else { assert false; return }
+    assert ol.provider == .Ollama && ol.base_url == default_base_url(.Ollama)
+    assert local_preset("openai") is .None && local_preset("") is .None && local_preset("vllm") is .None
+    for p in local_presets() {
+        assert is_local_provider(p.provider) && p.base_url.starts_with("http://127.0.0.1:")
+    }
+    assert local_preset_names() == "ollama|llamacpp|bloodcpp|lmstudio|mlx|sglang"
+}
+
+test "local presets: down message names the backend, the URL and the start command" {
+    let msg = local_down_message("lmstudio", "http://127.0.0.1:1234/v1")
+    assert msg.contains("lmstudio is not running") && msg.contains("http://127.0.0.1:1234/v1")
+    assert msg.contains("lms server start") && msg.contains("--base-url")
+    assert local_down_message("ollama", "http://127.0.0.1:11434").contains("ollama serve")
+    assert local_down_message("mlx", "u").contains("mlx_lm.server")
+    assert local_down_message("custom", "u").contains("start the server")
+}

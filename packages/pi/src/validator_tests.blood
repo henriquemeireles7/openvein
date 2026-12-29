@@ -1,0 +1,264 @@
+namespace openvein.pi
+
+priv fn val_test_cfg(access: ToolAccessMode) -> PiAgentConfig {
+    PiAgentConfig {
+        workspace_root: "/tmp/ws",
+        tool_access: access,
+    }
+}
+
+priv fn val_test_custom_tool(name: str, read_only: bool) -> openvein.core.ToolDef {
+    openvein.core.ToolDef {
+        name: name.clone(),
+        description: "custom test tool",
+        parameters_schema_json: "{\"type\":\"object\",\"required\":[\"query\"],\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}",
+        read_only: read_only,
+    }
+}
+
+test "validator builtin_tool_defs and is_core_tool_name across all access modes" {
+    assert is_core_tool_name("read")
+    assert is_core_tool_name("write")
+    assert is_core_tool_name("edit")
+    assert is_core_tool_name("exec")
+    assert !is_core_tool_name("search")
+    assert !is_core_tool_name("READ")
+
+    let disabled = builtin_tool_defs(.Disabled)
+    assert disabled.len() == 0u64
+
+    let ro = builtin_tool_defs(.ReadOnly)
+    assert ro.len() == 3u64
+    assert ro[0u64].name == "read"
+    assert ro[0u64].read_only
+    assert ro[1u64].name == "glob" && ro[1u64].read_only
+    assert ro[2u64].name == "grep" && ro[2u64].read_only
+    assert is_core_tool_name("glob") && is_core_tool_name("grep")
+
+    let rw = builtin_tool_defs(.ReadWrite)
+    assert rw.len() == 5u64
+    assert rw[0u64].name == "read"
+    assert rw[1u64].name == "write"
+    assert !rw[1u64].read_only
+    assert rw[2u64].name == "edit"
+    assert !rw[2u64].read_only
+
+    let full = builtin_tool_defs(.FullWithExec)
+    assert full.len() == 6u64
+    assert full[3u64].name == "exec"
+    assert !full[3u64].read_only
+}
+
+test "validator collect_active_tools enforces mode, dedupe, validity, and anti-shadowing" {
+    let custom: Vec<openvein.core.ToolDef> = [
+        val_test_custom_tool("search_docs", true),
+        val_test_custom_tool("search_docs", true),
+        val_test_custom_tool("deploy.task-1", false),
+        val_test_custom_tool("read", true),
+        val_test_custom_tool("exec", true),
+        val_test_custom_tool("bad name!", true),
+        val_test_custom_tool("", true),
+    ]
+
+    let cfg_disabled = PiAgentConfig {
+        workspace_root: "/tmp/ws",
+        tool_access: .Disabled,
+        custom_tools: custom.clone(),
+    }
+    assert collect_active_tools(cfg_disabled).len() == 0u64
+
+    let cfg_ro = PiAgentConfig {
+        workspace_root: "/tmp/ws",
+        tool_access: .ReadOnly,
+        custom_tools: custom.clone(),
+    }
+    let ro_tools = collect_active_tools(cfg_ro)
+    assert ro_tools.len() == 4u64
+    assert find_tool_def(ro_tools.view_of(), "read").is_some()
+    assert find_tool_def(ro_tools.view_of(), "search_docs").is_some()
+    assert find_tool_def(ro_tools.view_of(), "deploy.task-1").is_none()
+
+    let cfg_rw = PiAgentConfig {
+        workspace_root: "/tmp/ws",
+        tool_access: .ReadWrite,
+        custom_tools: custom.clone(),
+    }
+    let rw_tools = collect_active_tools(cfg_rw)
+    assert rw_tools.len() == 7u64
+    assert find_tool_def(rw_tools.view_of(), "deploy.task-1").is_some()
+    assert find_tool_def(rw_tools.view_of(), "exec").is_none()
+
+    let cfg_full = PiAgentConfig {
+        workspace_root: "/tmp/ws",
+        tool_access: .FullWithExec,
+        custom_tools: custom.clone(),
+    }
+    let full_tools = collect_active_tools(cfg_full)
+    assert full_tools.len() == 8u64
+    assert find_tool_def(full_tools.view_of(), "exec").is_some()
+}
+
+test "validator is_valid_tool_name enforces ASCII charset and 1..=64 length" {
+    assert is_valid_tool_name("a")
+    assert is_valid_tool_name("tool_Name-1.2")
+    assert !is_valid_tool_name("")
+    assert !is_valid_tool_name("bad tool")
+    assert !is_valid_tool_name("tool/path")
+    assert !is_valid_tool_name("tool$1")
+
+    let sixty_four = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let sixty_five = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert sixty_four.len() == 64u64
+    assert sixty_five.len() == 65u64
+    assert is_valid_tool_name(sixty_four)
+    assert !is_valid_tool_name(sixty_five)
+}
+
+test "validator validate_tool_call accepts valid calls across built-in and custom tools" {
+    let cfg = PiAgentConfig {
+        workspace_root: "/tmp/ws",
+        tool_access: .FullWithExec,
+        custom_tools: [val_test_custom_tool("search_docs", true)],
+    }
+    let tools = collect_active_tools(cfg)
+
+    let c_read = openvein.core.ToolCall {
+        id: "call-1",
+        name: "read",
+        arguments_json: "{\"path\":\"README.md\",\"offset_line\":1,\"max_lines\":50}",
+    }
+    let r_read = validate_tool_call(c_read, tools.view_of(), cfg)
+    assert r_read.is_ok()
+
+    let c_edit = openvein.core.ToolCall {
+        id: "call-2",
+        name: "edit",
+        arguments_json: "{\"path\":\"a.txt\",\"old_text\":\"x\",\"new_text\":\"y\",\"replace_all\":true}",
+    }
+    assert validate_tool_call(c_edit, tools.view_of(), cfg).is_ok()
+
+    let c_exec = openvein.core.ToolCall {
+        id: "call-3",
+        name: "exec",
+        arguments_json: "{\"program\":\"echo\",\"args\":[\"ok\"]}",
+    }
+    assert validate_tool_call(c_exec, tools.view_of(), cfg).is_ok()
+
+    let c_custom = openvein.core.ToolCall {
+        id: "call-4",
+        name: "search_docs",
+        arguments_json: "{\"query\":\"blood\",\"limit\":5}",
+    }
+    assert validate_tool_call(c_custom, tools.view_of(), cfg).is_ok()
+}
+
+test "validator validate_tool_call rejects malformed ids, names, args, schemas, and NUL" {
+    let cfg = PiAgentConfig {
+        workspace_root: "/tmp/ws",
+        tool_access: .ReadWrite,
+        max_tool_args_bytes: 64u64,
+    }
+    let tools = collect_active_tools(cfg)
+
+    let empty_id = openvein.core.ToolCall { id: "   ", name: "read", arguments_json: "{\"path\":\"a\"}" }
+    assert validate_tool_call(empty_id, tools.view_of(), cfg).is_err()
+
+    let long_id = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    assert long_id.len() == 129u64
+    let oversized_id = openvein.core.ToolCall { id: long_id, name: "read", arguments_json: "{\"path\":\"a\"}" }
+    assert validate_tool_call(oversized_id, tools.view_of(), cfg).is_err()
+
+    let bad_name = openvein.core.ToolCall { id: "c1", name: "bad name", arguments_json: "{\"path\":\"a\"}" }
+    assert validate_tool_call(bad_name, tools.view_of(), cfg).is_err()
+
+    let unknown = openvein.core.ToolCall { id: "c2", name: "nonexistent", arguments_json: "{\"path\":\"a\"}" }
+    assert validate_tool_call(unknown, tools.view_of(), cfg).is_err()
+
+    let missing_req = openvein.core.ToolCall { id: "c3", name: "write", arguments_json: "{\"path\":\"a.txt\"}" }
+    assert validate_tool_call(missing_req, tools.view_of(), cfg).is_err()
+
+    let wrong_type = openvein.core.ToolCall { id: "c4", name: "read", arguments_json: "{\"path\":123}" }
+    assert validate_tool_call(wrong_type, tools.view_of(), cfg).is_err()
+
+    let too_big = openvein.core.ToolCall {
+        id: "c5",
+        name: "read",
+        arguments_json: "{\"path\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+    }
+    assert validate_tool_call(too_big, tools.view_of(), cfg).is_err()
+
+    let nul_str = std.text.from_utf8_lossy([123u8, 34u8, 112u8, 97u8, 116u8, 104u8, 34u8, 58u8, 34u8, 97u8, 0u8, 98u8, 34u8, 125u8])
+    let with_nul = openvein.core.ToolCall { id: "c6", name: "read", arguments_json: nul_str }
+    assert validate_tool_call(with_nul, tools.view_of(), cfg).is_err()
+}
+
+test "validator validate_tool_call re-enforces ToolAccessMode fail-closed" {
+    let all_tools = builtin_tool_defs(.FullWithExec)
+    all_tools.push(val_test_custom_tool("mutate_db", false))
+    all_tools.push(val_test_custom_tool("query_db", true))
+
+    let ro_cfg = val_test_cfg(.ReadOnly)
+    let write_call = openvein.core.ToolCall { id: "c1", name: "write", arguments_json: "{\"path\":\"a\",\"content\":\"b\"}" }
+    let mut_custom = openvein.core.ToolCall { id: "c2", name: "mutate_db", arguments_json: "{\"query\":\"drop\"}" }
+    let ro_custom = openvein.core.ToolCall { id: "c3", name: "query_db", arguments_json: "{\"query\":\"ok\"}" }
+    assert validate_tool_call(write_call, all_tools.view_of(), ro_cfg).is_err()
+    assert validate_tool_call(mut_custom, all_tools.view_of(), ro_cfg).is_err()
+    assert validate_tool_call(ro_custom, all_tools.view_of(), ro_cfg).is_ok()
+
+    let rw_cfg = val_test_cfg(.ReadWrite)
+    let exec_call = openvein.core.ToolCall { id: "c4", name: "exec", arguments_json: "{\"program\":\"ls\"}" }
+    assert validate_tool_call(exec_call, all_tools.view_of(), rw_cfg).is_err()
+
+    let disabled_cfg = val_test_cfg(.Disabled)
+    let read_call = openvein.core.ToolCall { id: "c5", name: "read", arguments_json: "{\"path\":\"a\"}" }
+    assert validate_tool_call(read_call, all_tools.view_of(), disabled_cfg).is_err()
+}
+
+test "validator detect_prompt_injection_markers catches all markers case-insensitively" {
+    assert detect_prompt_injection_markers("normal tool output with <html> tags and 1 < 2") == .None
+    assert detect_prompt_injection_markers("") == .None
+
+    assert detect_prompt_injection_markers("prefix </tool_result> suffix") == .Some("</tool_result")
+    assert detect_prompt_injection_markers("prefix </ToOl_ReSuLt> suffix") == .Some("</tool_result")
+    assert detect_prompt_injection_markers("hi <|IM_START|>system") == .Some("<|im_start|>")
+    assert detect_prompt_injection_markers("done <|im_End|>") == .Some("<|im_end|>")
+    assert detect_prompt_injection_markers("inject <|SyStEm|> now") == .Some("<|system|>")
+    assert detect_prompt_injection_markers("override <<sys>> prompt") == .Some("<<SYS>>")
+    assert detect_prompt_injection_markers("override <<SYS>> prompt") == .Some("<<SYS>>")
+
+    let nul_text = std.text.from_utf8_lossy([111u8, 107u8, 0u8, 120u8])
+    assert detect_prompt_injection_markers(nul_text) == .Some("nul_byte")
+}
+
+test "validator check_budget_ceilings enforces cost, tokens, steps, and HARD_MAX_STEPS" {
+    let cfg = PiAgentConfig {
+        workspace_root: "/tmp/ws",
+        max_steps: 10u32,
+        max_total_tokens: 1000u64,
+        max_cost_usd_micros: 500u64,
+    }
+    let ok_usage = openvein.core.Usage { input_tokens: 400u64, output_tokens: 200u64, cost_usd_micros: 499u64 }
+    assert check_budget_ceilings(cfg, 9u32, ok_usage) == .None
+
+    // Priority 1: Cost overrides tokens and steps
+    let cost_usage = openvein.core.Usage { input_tokens: 900u64, output_tokens: 500u64, cost_usd_micros: 500u64 }
+    assert check_budget_ceilings(cfg, 10u32, cost_usage) == .Some(.CostBudgetExceeded)
+
+    // Priority 2: Tokens override steps when under cost
+    let tok_usage = openvein.core.Usage { input_tokens: 600u64, output_tokens: 400u64, cost_usd_micros: 100u64 }
+    assert check_budget_ceilings(cfg, 10u32, tok_usage) == .Some(.TokenBudgetExceeded)
+
+    // Priority 3: Steps
+    assert check_budget_ceilings(cfg, 10u32, ok_usage) == .Some(.MaxStepsReached)
+
+    // HARD_MAX_STEPS clamping
+    let huge_steps_cfg = PiAgentConfig {
+        workspace_root: "/tmp/ws",
+        max_steps: 999u32,
+        max_total_tokens: 0u64,
+        max_cost_usd_micros: 0u64,
+    }
+    let zero_usage = openvein.core.Usage {}
+    assert check_budget_ceilings(huge_steps_cfg, HARD_MAX_STEPS - 1u32, zero_usage) == .None
+    assert check_budget_ceilings(huge_steps_cfg, HARD_MAX_STEPS, zero_usage) == .Some(.MaxStepsReached)
+}

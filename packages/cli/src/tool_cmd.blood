@@ -1,0 +1,106 @@
+namespace openvein.cli
+
+priv const TOOL_BENCH_MAX_ITERS: u64 = 1000u64
+
+@derive(std.Json, Eq, Show)
+priv struct ToolBenchJson {
+    tool: str
+    iters: u64
+    ok: bool
+    output_bytes: u64
+    total_us: u64
+    mean_us: f64
+}
+
+priv struct ToolOpts {
+    name: str = ""
+    workspace: str = ""
+    args_json: str = "{}"
+    mode: openvein.pi.ToolAccessMode = .ReadOnly
+    bench: u64 = 0u64
+}
+
+priv fn parse_tool_flag(mut opts: ToolOpts, args: [str], i: u64) -> Result<(), str> {
+    let a = args[i]
+    match a {
+        "--workspace" => opts.workspace = next_flag_val(args, i, a)?
+        "--args" => opts.args_json = next_flag_val(args, i, a)?
+        "--mode" => opts.mode = parse_agent_mode(next_flag_val(args, i, a)?)?
+        "--bench" => opts.bench = parse_u64_range(next_flag_val(args, i, a)?, a, 1u64, TOOL_BENCH_MAX_ITERS)?
+        _ => return .Err("unknown flag for tool: ${a}")
+    }
+    .Ok(())
+}
+
+priv fn parse_tool_opts(args: [str]) -> Result<ToolOpts, str> {
+    let opts = ToolOpts {}
+    if args.is_empty() || args[0u64].starts_with("-") {
+        return .Err("tool requires a tool name (read|glob|grep|write|edit|exec)")
+    }
+    opts.name = args[0u64].clone()
+    let i: u64 = 1u64
+    while i < args.len {
+        parse_tool_flag(mut opts, args, i)?
+        i += 2u64
+    }
+    if opts.workspace.trim().is_empty() {
+        return .Err("tool requires --workspace <dir>")
+    }
+    .Ok(opts)
+}
+
+priv fn tool_cli_reject(call: openvein.core.ToolCall) -> Result<str, str> {
+    .Err("host tool '${call.name}' is not available from the CLI")
+}
+
+priv fn tool_run_bench(cfg: openvein.pi.PiAgentConfig, call: openvein.core.ToolCall, iters: u64) -> (i32, str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+{
+    let last = openvein.pi.dispatch_tool_call(cfg, call, tool_cli_reject)
+    let t0 = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < iters {
+        last = openvein.pi.dispatch_tool_call(cfg, call, tool_cli_reject)
+        i += 1u64
+    }
+    let total = elapsed_us_since(t0)
+    (0i32, std.json.encode(ToolBenchJson {
+        tool: call.name.clone(),
+        iters: iters,
+        ok: last.ok,
+        output_bytes: last.output.len(),
+        total_us: total,
+        mean_us: mean_us(total, iters),
+    }))
+}
+
+/// `openvein tool <name> --workspace <dir> [--args <json>] [--mode m] [--bench N]`:
+/// runs one sandboxed built-in tool exactly as the agent loop would ($0, no provider).
+priv fn cmd_tool(args: [str]) -> (i32, str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+{
+    let opts = match parse_tool_opts(args) {
+        .Ok(o) => o
+        .Err(msg) => return cli_err(2i32, "invalid_args", msg)
+    }
+    let cfg = openvein.pi.PiAgentConfig { workspace_root: opts.workspace.clone(), tool_access: opts.mode }
+    let call = openvein.core.ToolCall { id: "cli_1", name: opts.name.clone(), arguments_json: opts.args_json.clone() }
+    if opts.bench > 0u64 && opts.name != "read" && opts.name != "glob" && opts.name != "grep" {
+        return cli_err(2i32, "invalid_args", "benchmark requires a read-only tool")
+    }
+    if opts.bench > 0u64 {
+        return tool_run_bench(cfg, call, opts.bench)
+    }
+    let res = openvein.pi.dispatch_tool_call(cfg, call, tool_cli_reject)
+    if res.ok { (0i32, res.output.clone()) } else { (1i32, res.output.clone()) }
+}
+
+/// `openvein context --workspace <dir>`: prints the bounded, sanitized
+/// AGENTS.md / OPENVEIN.md block that `with_workspace_context` would inject.
+priv fn cmd_context(args: [str]) -> (i32, str) needs { std.sys.Fs } {
+    if args.len != 2u64 || args[0u64] != "--workspace" {
+        return cli_err(2i32, "invalid_args", "context requires --workspace <dir>")
+    }
+    let ctx = openvein.pi.load_workspace_context(args[1u64])
+    if ctx.is_empty() { (0i32, "no workspace context") } else { (0i32, ctx) }
+}

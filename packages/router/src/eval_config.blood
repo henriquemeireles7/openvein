@@ -1,0 +1,149 @@
+namespace openvein.router
+
+priv fn eval_document(path: str) -> Result<toml.Value, str> needs { std.sys.Fs } {
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576u64) else { return .Err("cannot read evaluation file") }
+    let .Ok(text) = try data.to_str() else { return .Err("invalid UTF-8") }
+    let .Ok(doc) = try toml.parse(text) else { return .Err("invalid evaluation TOML") }
+    .Ok(move doc)
+}
+
+priv fn eval_kind(key: str) -> Result<openvein.core.AssertionKind, str> {
+    match key {
+        "equals" => .Ok(.Equals)
+        "contains" => .Ok(.Contains)
+        "not_contains" => .Ok(.NotContains)
+        "regex" => .Ok(.Regex)
+        "json_schema" => .Ok(.JsonSchema)
+        "max_latency_ms" => .Ok(.MaxLatencyMs)
+        "max_cost_micros" => .Ok(.MaxCostMicros)
+        "no_secret_leak" => .Ok(.NoSecretLeak)
+        "tool_called" => .Ok(.ToolCalled)
+        "judge" => .Ok(.Judge)
+        _ => .Err("unknown assertion")
+    }
+}
+
+priv fn eval_tools(v: toml.Value) -> Result<Vec<openvein.core.ToolDef>, str> {
+    let .Some(names) = v.get_array("tools") else { return .Err("expected tool names") }
+    if names.len() > 16u64 { return .Err("too many tools") }
+    let out = Vec.with_capacity<openvein.core.ToolDef>(names.len())
+    for entry in names {
+        let .Str { v: name } = entry else { return .Err("expected tool name") }
+        out.push(openvein.core.ToolDef { name: name.clone(), description: "Evaluation fixture", read_only: true })
+    }
+    .Ok(move out)
+}
+
+priv fn eval_case_config(v: toml.Value) -> Result<openvein.core.EvalCase, str> {
+    let .Table { entries: entries } = v else { return .Err("expected case table") }
+    let item = openvein.core.EvalCase { prompt: v.get_str("prompt") ?? "" }
+    for field in entries {
+        if field.key == "prompt" { continue }
+        if field.key == "tools" { item.tools = eval_tools(v)?; continue }
+        let kind = eval_kind(field.key)?
+        let a = openvein.core.EvalAssertion { kind: kind }
+        if kind == .MaxLatencyMs || kind == .MaxCostMicros {
+            let n = v.get_int(field.key) ?? -1i64
+            if n < 0i64 { return .Err("invalid assertion limit") }
+            a.limit = n.to_u64()
+        } else if kind == .NoSecretLeak && v.get_bool(field.key) == .Some(true) {
+            a.expected = ""
+        } else {
+            let .Some(s) = v.get_str(field.key) else { return .Err("expected string assertion") }
+            a.expected = move s
+        }
+        item.assertions.push(move a)
+    }
+    .Ok(move item)
+}
+
+priv fn eval_check_fields(v: toml.Value, allowed: str) -> Result<bool, str> {
+    let .Table { entries: entries } = v else { return .Err("expected table") }
+    for e in entries {
+        if !openvein.core.valid_prompt_name(e.key) || !allowed.contains(",${e.key},") { return .Err("unknown evaluation field") }
+    }
+    .Ok(true)
+}
+
+priv fn eval_variant_config(v: toml.Value) -> Result<openvein.core.EvalVariant, str> {
+    let _ = eval_check_fields(v, ",name,kind,model,base_url,system_prompt,vault_key_label,")?
+    let .Table { entries: entries } = v else { return .Err("invalid variant") }
+    for e in entries { if !(e.value is .Str { .. }) { return .Err("expected variant string") } }
+    let .Some(kind) = openvein.core.parse_provider_kind(v.get_str("kind") ?? "") else { return .Err("unknown provider") }
+    let target = openvein.core.RouteTarget {
+        provider: kind, model: v.get_str("model") ?? "", base_url: v.get_str("base_url") ?? "",
+        vault_key_label: v.get_str("vault_key_label") ?? "", max_retries: 0u32,
+    }
+    .Ok(openvein.core.EvalVariant {
+        name: v.get_str("name") ?? "", target: move target, system_prompt: v.get_str("system_prompt") ?? "",
+    })
+}
+
+priv fn eval_sibling(path: str, file: str) -> Result<str, str> {
+    if !file.ends_with(".toml") || !openvein.core.valid_prompt_name(file[..(file.len() - 5u64)]) {
+        return .Err("expected sibling TOML file")
+    }
+    let root = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
+    .Ok(std.path.join(root, file))
+}
+
+/// Expand all experiment variants, including zero-weight candidates. Evaluation
+/// measures every case independently of live traffic allocation.
+priv fn eval_experiment(path: str, doc: toml.Value, mut suite: openvein.core.EvalSuite) -> Result<bool, str> needs { std.sys.Fs } {
+    let source = eval_sibling(path, doc.get_str("openvein_config") ?? "")?
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded_nofollow(source, 262_144u64) else { return .Err("cannot read experiment config") }
+    let .Ok(text) = try data.to_str() else { return .Err("invalid experiment UTF-8") }
+    let cfg = openvein.core.parse_openvein_config(text)?
+    let name = doc.get_str("function") ?? ""
+    for c in suite.cases {
+        if c.prompt.len() > cfg.max_input_bytes.to_u64() { return .Err("case exceeds experiment input bound") }
+    }
+    for f in cfg.functions {
+        if f.name != name { continue }
+        for v in f.variants {
+            let .Some(target) = openvein.core.config_target(cfg, v.target) else { return .Err("invalid experiment target") }
+            suite.variants.push(openvein.core.EvalVariant { name: v.name.clone(), target: move target })
+        }
+        return .Ok(true)
+    }
+    .Err("unknown experiment function")
+}
+
+priv fn eval_cases(path: str, doc: toml.Value) -> Result<Vec<toml.Value>, str> needs { std.sys.Fs } {
+    if doc.get("dataset") is .None { return eval_case_array(doc) }
+    if doc.get("cases") is .Some(_) { return .Err("choose dataset or inline cases") }
+    let data = eval_document(eval_sibling(path, doc.get_str("dataset") ?? "")?)?
+    let _ = eval_check_fields(data, ",cases,")?
+    eval_case_array(data)
+}
+
+priv fn eval_case_array(doc: toml.Value) -> Result<Vec<toml.Value>, str> {
+    let .Some(cases) = doc.get_array("cases") else { return .Err("missing cases") }
+    .Ok(move cases)
+}
+
+pub fn load_eval_suite(path: str) -> Result<openvein.core.EvalSuite, str> needs { std.sys.Fs } {
+    let doc = eval_document(path)?
+    let _ = eval_check_fields(doc, ",variants,judge,dataset,cases,min_pass_rate,max_cost_micros,openvein_config,function,")?
+    let cases = eval_cases(path, doc)?
+    let suite = openvein.core.EvalSuite { cases: [], variants: [] }
+    for c in cases { suite.cases.push(eval_case_config(c)?) }
+    if doc.get("openvein_config") is .Some(_) || doc.get("function") is .Some(_) {
+        if doc.get("variants") is .Some(_) { return .Err("choose variants or an experiment") }
+        let _ = eval_experiment(path, doc, mut suite)?
+    } else {
+        let .Some(variants) = doc.get_array("variants") else { return .Err("missing variants") }
+        for v in variants { suite.variants.push(eval_variant_config(v)?) }
+    }
+    if doc.get("judge") is .Some(v) { suite.judge = .Some(eval_variant_config(v)?.target) }
+    if doc.get("min_pass_rate") is .Some(_) {
+        suite.min_pass_rate = doc.get_float("min_pass_rate") ?? (doc.get_int("min_pass_rate") ?? -1i64).to_f64()
+    }
+    if doc.get("max_cost_micros") is .Some(_) {
+        let n = doc.get_int("max_cost_micros") ?? -1i64
+        if n < 0i64 { return .Err("invalid cost threshold") }
+        suite.max_cost_micros = n.to_u64()
+    }
+    let _ = validate_eval_suite(suite)?
+    .Ok(move suite)
+}

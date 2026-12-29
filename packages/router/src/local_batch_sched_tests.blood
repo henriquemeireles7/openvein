@@ -1,0 +1,541 @@
+namespace openvein.router
+
+// ---------------------------------------------------------------------------
+// P13 Live Loopback Tests: continuous prefix-affinity refill vs wave barrier, per-node
+// slot caps, gates, timeouts, pre-socket host policy, and private-mesh bearer routing.
+// ---------------------------------------------------------------------------
+
+priv struct MeshSimCfg {
+    fast_ms: u64 = 50u64
+    slow_ms: u64 = 400u64
+    content: str = ""
+    with_timings: bool = false
+    deadline_ms: u64 = 10_000u64
+}
+
+priv struct MeshSimConn {
+    open: bool = false
+    fd_raw: i32 = -1i32
+    ready: bool = false
+    send_at_ns: u64 = 0u64
+    reply_wire: str = ""
+    rx: std.bytes.Bytes
+}
+
+priv struct MeshSimAudit {
+    served: u64 = 0u64
+    peak_open: u64 = 0u64
+    heads: Vec<str> = []
+    bodies: Vec<str> = []
+}
+
+priv fn mesh_sim_body(cfg: MeshSimCfg, tag: str) -> str {
+    let content = if cfg.content.is_empty() { "reply:${tag}" } else { cfg.content.clone() }
+    let extra = if cfg.with_timings {
+        ",\"prompt_tokens_details\":{\"cached_tokens\":60}},\"timings\":{\"cache_n\":60,\"prompt_n\":30,\"prompt_ms\":12.5,\"predicted_n\":18,\"predicted_ms\":36.0}"
+    } else {
+        "}"
+    }
+    "{\"model\":\"mesh-model\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"${content}\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":90,\"completion_tokens\":18${extra}}"
+}
+
+priv fn mesh_sim_accept(
+    mut poller: std.sys.Poller,
+    listener: std.os.Fd,
+    mut conns: Vec<MeshSimConn>,
+) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let got: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(conn) = move got else { break }
+        let _ = try std.sys.Net.set_nonblocking(conn, true)
+        let raw = std.os.into_raw(move conn)
+        let tok = std.sys.Token { raw: conns.len() + 2u64 }
+        let ok = try {
+            std.sys.Poll.register(mut poller, raw, tok, std.sys.Interest.of(.Readable))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if ok {
+            conns.push(MeshSimConn { open: true, fd_raw: raw, rx: std.bytes.Bytes.with_capacity(1024u64) })
+        } else {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+        }
+    }
+}
+
+priv fn mesh_sim_read(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<MeshSimConn>,
+    idx: u64,
+    cfg: MeshSimCfg,
+    mut audit: MeshSimAudit,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if idx >= conns.len() || !conns[idx].open || conns[idx].ready { return }
+    let fd = std.os.from_raw(conns[idx].fd_raw)
+    loop {
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut conns[idx].rx, 4096u64)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(n) = got else { break }
+        if n == 0u64 { break }
+    }
+    let kept = std.os.into_raw(move fd)
+    let raw = std.text.from_utf8_lossy(conns[idx].rx.view_of())
+    let .Some((hdrs, body)) = split_complete_http_request(raw) else { return }
+    let delay_ms = if body.contains("slow") { cfg.slow_ms } else { cfg.fast_ms }
+    let reply = mesh_sim_body(cfg, extract_last_user_content(body))
+    audit.heads.push(hdrs.clone())
+    audit.bodies.push(body.clone())
+    conns[idx].ready = true
+    conns[idx].reply_wire = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${reply.len()}\r\nConnection: close\r\n\r\n${reply}"
+    conns[idx].send_at_ns = std.sys.Clock.now() + delay_ms * 1_000_000u64
+    try { std.sys.Poll.deregister(mut poller, kept)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn mesh_sim_flush(mut conns: Vec<MeshSimConn>, now_ns: u64) -> u64 needs { std.sys.Net } {
+    let sent: u64 = 0u64
+    let i: u64 = 0u64
+    while i < conns.len() {
+        if conns[i].open && conns[i].ready && now_ns >= conns[i].send_at_ns {
+            let wire = conns[i].reply_wire.clone()
+            let fd = std.os.from_raw(conns[i].fd_raw)
+            conns[i].open = false
+            conns[i].fd_raw = -1i32
+            let _ = try std.sys.Net.set_nonblocking(fd, false)
+            let _ = try std.sys.Net.send(fd, std.bytes.of_str(wire).view_of())
+            std.sys.Net.close_quiet(move fd)
+            sent += 1u64
+        }
+        i += 1u64
+    }
+    sent
+}
+
+priv fn mesh_sim_open_count(conns: [MeshSimConn]) -> u64 {
+    let n: u64 = 0u64
+    for c in conns {
+        if c.open && c.fd_raw >= 0i32 { n += 1u64 }
+    }
+    n
+}
+
+priv fn mesh_sim_close_all(mut conns: Vec<MeshSimConn>) needs { std.sys.Net } {
+    let i: u64 = 0u64
+    while i < conns.len() {
+        if conns[i].fd_raw >= 0i32 {
+            let raw = conns[i].fd_raw
+            conns[i].fd_raw = -1i32
+            conns[i].open = false
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+        }
+        i += 1u64
+    }
+}
+
+priv fn mesh_sim_step(
+    mut poller: std.sys.Poller,
+    listener: std.os.Fd,
+    mut conns: Vec<MeshSimConn>,
+    mut evs: Vec<std.sys.PollEvent>,
+    cfg: MeshSimCfg,
+    mut audit: MeshSimAudit,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let _ = try { std.sys.Poll.wait(mut poller, mut evs, .Some(2_000_000u64))? } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    for ev in evs.view_of() {
+        if ev.token.raw == 1u64 {
+            mesh_sim_accept(mut poller, listener, mut conns)
+        } else if ev.token.raw >= 2u64 {
+            mesh_sim_read(mut poller, mut conns, ev.token.raw - 2u64, cfg, mut audit)
+        }
+    }
+    audit.peak_open = std.num.max(audit.peak_open, mesh_sim_open_count(conns.view_of()))
+    audit.served += mesh_sim_flush(mut conns, std.sys.Clock.now())
+}
+
+/// Poll-multiplexed loopback llama.cpp-like server: bodies containing "slow" reply after
+/// `slow_ms`, others after `fast_ms`. Records request heads/bodies and peak open connections.
+priv fn run_mesh_sim_server(
+    listener: std.os.Fd,
+    expected: u64,
+    cfg: MeshSimCfg,
+) -> MeshSimAudit needs { std.sys.Net, std.sys.Clock } {
+    let audit = MeshSimAudit {}
+    provide { std.sys.Poll.Live } {
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return audit }
+        defer { try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () } }
+        let lraw = listener.borrow().raw_fd()
+        let armed = try {
+            std.sys.Poll.register(mut poller, lraw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !armed { return audit }
+        let conns = Vec.with_capacity<MeshSimConn>(expected)
+        let evs = Vec.with_capacity<std.sys.PollEvent>(32u64)
+        let deadline = std.sys.Clock.now() + cfg.deadline_ms * 1_000_000u64
+        while audit.served < expected && std.sys.Clock.now() < deadline {
+            mesh_sim_step(mut poller, listener, mut conns, mut evs, cfg, mut audit)
+        }
+        mesh_sim_close_all(mut conns)
+    }
+    audit
+}
+
+priv fn mesh_job(port: u16, tag: str, node: u32, gate: i64, affinity: u64) -> LocalBatchJob {
+    LocalBatchJob {
+        plan: ProviderHttpPlan {
+            url: "http://127.0.0.1:${port}/v1/chat/completions",
+            headers: [bloodkit.http.HttpHeader { name: "Content-Type", value: "application/json" }],
+            body_json: "{\"messages\":[{\"role\":\"user\",\"content\":\"${tag}\"}]}",
+            is_local: true,
+        },
+        node: node,
+        gate: gate,
+        affinity: affinity,
+    }
+}
+
+/// [slow, fast, fast, fast] x 2: a wave barrier waits 400ms per wave; refill does not.
+priv fn mixed_latency_jobs(port: u16) -> Vec<LocalBatchJob> {
+    let out = Vec.with_capacity<LocalBatchJob>(8u64)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let tag = if i % 4u64 == 0u64 { "slow-${i}" } else { "fast-${i}" }
+        out.push(mesh_job(port, tag, 0u32, -1i64, 7u64))
+        i += 1u64
+    }
+    out
+}
+
+priv fn all_http_ok(out: LocalBatchTransportOut) -> bool {
+    for it in out.items {
+        if !it.ok || it.status != 200u16 { return false }
+    }
+    true
+}
+
+test "local_batch_sched: continuous refill cuts mixed 50ms/400ms wall time >= 25% vs wave" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let jobs = mixed_latency_jobs(port)
+        let wave_opts = LocalBatchSchedOpts { max_concurrency: 4u32, timeout_ms: 5_000i64, schedule: .Wave }
+        let cont_opts = LocalBatchSchedOpts { max_concurrency: 4u32, timeout_ms: 5_000i64, schedule: .Continuous }
+        let (wave, cont, audit) = scope {
+            let srv = fork { run_mesh_sim_server(listener, 16u64, MeshSimCfg {}) }
+            let w = http_post_local_batch_jobs(jobs.view_of(), wave_opts)
+            let c = http_post_local_batch_jobs(jobs.view_of(), cont_opts)
+            let a = std.tasks.Task.join(move srv)?
+            (w, c, a)
+        }
+        assert audit.served == 16u64
+        assert all_http_ok(wave)
+        assert all_http_ok(cont)
+        assert wave.items.len() == 8u64 && cont.items.len() == 8u64
+        assert wave.wall_ms >= 780u64
+        assert cont.wall_ms * 4u64 <= wave.wall_ms * 3u64
+        assert cont.peak_in_flight <= 4u32
+        let i: u64 = 0u64
+        while i < 8u64 {
+            assert cont.items[i].index == i
+            i += 1u64
+        }
+        // Wave: job 4 waits for the whole first wave (>= 400ms); refill dispatches it at ~50ms.
+        assert wave.items[4u64].dispatch_ms >= 380u64
+        assert cont.items[4u64].dispatch_ms < 300u64
+    }
+}
+
+test "local_batch_sched: per-node slot cap holds while the other node proceeds (no starvation)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (la, pa) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move la)
+        let (lb, pb) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move lb)
+        let jobs = Vec.with_capacity<LocalBatchJob>(8u64)
+        let i: u64 = 0u64
+        while i < 4u64 {
+            jobs.push(mesh_job(pa, "fast-a${i}", 0u32, -1i64, 1u64))
+            jobs.push(mesh_job(pb, "fast-b${i}", 1u32, -1i64, 2u64))
+            i += 1u64
+        }
+        let opts = LocalBatchSchedOpts { max_concurrency: 8u32, timeout_ms: 5_000i64, node_slots: [1u32, 4u32] }
+        let (out, aa, ab) = scope {
+            let sa = fork { run_mesh_sim_server(la, 4u64, MeshSimCfg {}) }
+            let sb = fork { run_mesh_sim_server(lb, 4u64, MeshSimCfg {}) }
+            let o = http_post_local_batch_jobs(jobs.view_of(), opts)
+            let j1 = std.tasks.Task.join(move sa)
+            let j2 = std.tasks.Task.join(move sb)
+            (o, j1?, j2?)
+        }
+        assert all_http_ok(out)
+        assert aa.served == 4u64 && ab.served == 4u64
+        assert aa.peak_open <= 1u64
+        assert ab.peak_open >= 2u64
+        assert out.peak_in_flight <= 5u32
+        let j: u64 = 0u64
+        while j < 8u64 {
+            assert out.items[j].node == (j % 2u64).to_u32()
+            j += 1u64
+        }
+        // Node b's last job is not stuck behind node a's serialized queue.
+        assert out.items[7u64].dispatch_ms < out.items[6u64].dispatch_ms
+    }
+}
+
+test "local_batch_sched: gates order leader first; malformed gates and nodes fail closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let jobs: Vec<LocalBatchJob> = [
+            mesh_job(port, "fast-leader", 0u32, -1i64, 9u64),
+            mesh_job(port, "fast-f1", 0u32, 0i64, 9u64),
+            mesh_job(port, "fast-f2", 0u32, 0i64, 9u64),
+            mesh_job(port, "fast-selfgate", 0u32, 3i64, 9u64),
+            mesh_job(port, "fast-fwdgate", 0u32, 7i64, 9u64),
+            mesh_job(port, "fast-badnode", 5u32, -1i64, 9u64),
+        ]
+        let opts = LocalBatchSchedOpts { max_concurrency: 4u32, timeout_ms: 5_000i64 }
+        let (out, audit) = scope {
+            let srv = fork { run_mesh_sim_server(listener, 3u64, MeshSimCfg {}) }
+            let o = http_post_local_batch_jobs(jobs.view_of(), opts)
+            let a = std.tasks.Task.join(move srv)?
+            (o, a)
+        }
+        assert audit.served == 3u64
+        assert out.items[0u64].ok && out.items[1u64].ok && out.items[2u64].ok
+        assert out.items[1u64].dispatch_ms >= 40u64
+        assert out.items[2u64].dispatch_ms >= 40u64
+        assert !out.items[3u64].ok && out.items[3u64].error.contains("gate")
+        assert !out.items[4u64].ok && out.items[4u64].error.contains("gate")
+        assert !out.items[5u64].ok && out.items[5u64].error.contains("unknown node")
+    }
+}
+
+test "local_batch_sched: slow node times out alone without blocking refill" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let jobs: Vec<LocalBatchJob> = [
+            mesh_job(port, "slow-hang", 0u32, -1i64, 1u64),
+            mesh_job(port, "fast-1", 0u32, -1i64, 1u64),
+            mesh_job(port, "fast-2", 0u32, -1i64, 1u64),
+            mesh_job(port, "fast-3", 0u32, -1i64, 1u64),
+        ]
+        let opts = LocalBatchSchedOpts { max_concurrency: 2u32, timeout_ms: 250i64 }
+        let (out, _audit) = scope {
+            let srv = fork { run_mesh_sim_server(listener, 4u64, MeshSimCfg { slow_ms: 900u64 }) }
+            let o = http_post_local_batch_jobs(jobs.view_of(), opts)
+            let a = std.tasks.Task.join(move srv)?
+            (o, a)
+        }
+        assert !out.items[0u64].ok
+        assert out.items[0u64].error.contains("timed out")
+        assert out.items[1u64].ok && out.items[2u64].ok && out.items[3u64].ok
+        assert out.wall_ms < 700u64
+    }
+}
+
+test "local_batch_sched: public and non-allowlisted job URLs fail before any socket opens" {
+    provide { std.sys.Host } {
+        let urls: Vec<str> = [
+            "http://8.8.8.8:80/v1/chat/completions",
+            "http://api.openai.com/v1/chat/completions",
+            "http://192.168.1.50:8080/v1/chat/completions",
+            "http://100.64.0.9:8080/v1/chat/completions",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::ffff:127.0.0.1]:8080/v1/chat/completions",
+            "https://127.0.0.1:8080/v1/chat/completions",
+        ]
+        let jobs = Vec.with_capacity<LocalBatchJob>(urls.len())
+        for u in urls {
+            jobs.push(LocalBatchJob { plan: ProviderHttpPlan { url: u.clone(), headers: [], body_json: "{}", is_local: true } })
+        }
+        let lan_only = openvein.core.LocalBatchPolicy { allow_private_lan: true, allowed_hosts: ["10.1.2.3:8080"] }
+        let out = http_post_local_batch_jobs(jobs.view_of(), LocalBatchSchedOpts { timeout_ms: 2_000i64, policy: lan_only })
+        assert out.items.len() == urls.len()
+        for it in out.items {
+            assert !it.ok
+            assert it.status == 0u16
+            assert !it.error.contains("TCP")
+            assert !it.error.contains("timed out")
+        }
+        assert out.items[0u64].error.contains("public hosts are forbidden")
+        assert out.items[2u64].error.contains("allowed_hosts")
+        assert out.items[3u64].error.contains("allowed_hosts")
+        assert out.wall_ms < 200u64
+    }
+}
+
+priv fn mesh_reqs(sys_prompt: str, tag: str, count: u64) -> Vec<openvein.core.CompletionRequest> {
+    make_shared_prefix_reqs("mesh-model", sys_prompt, tag, count)
+}
+
+priv fn heads_all_contain(heads: [str], needle: str) -> bool {
+    if heads.len == 0u64 { return false }
+    for h in heads {
+        if !h.contains(needle) { return false }
+    }
+    true
+}
+
+priv fn heads_none_contain(heads: [str], needle: str) -> bool {
+    for h in heads {
+        if h.contains(needle) { return false }
+    }
+    true
+}
+
+test "local_batch mesh: two nodes, bearer on one, prefix routing, ttft/tpot/kv metrics at $0" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (la, pa) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move la)
+        let (lb, pb) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move lb)
+        let bearer = "mesh-test-bearer-not-a-key"
+        let target = openvein.core.RouteTarget { provider: .LlamaCpp, model: "mesh-model", base_url: "http://127.0.0.1:${pa}/v1", timeout_ms: 5_000i64 }
+        let cfg = openvein.core.LocalBatchConfig {
+            backend: .LlamaCpp,
+            max_concurrency: 8u32,
+            warmup_mode: .Auto,
+            nodes: [
+                openvein.core.LocalBatchNode { base_url: "http://127.0.0.1:${pa}/v1/", node_id: "node-a", max_slots: 2u32, bearer_token: bearer.clone() },
+                openvein.core.LocalBatchNode { base_url: "http://localhost:${pb}/v1", node_id: "node-b", max_slots: 2u32 },
+            ],
+        }
+        let .Ok(router) = LocalBatchRouter.new(target, cfg) else { assert false; return }
+        let reqs = mesh_reqs("Alpha shared system prompt for classification across the private mesh lane.", "a", 3u64)
+        for q in mesh_reqs("Beta shared system prompt for summarization across the private mesh lane.", "b", 3u64) { reqs.push(q.clone()) }
+        let (res, aa, ab) = scope {
+            let sa = fork { run_mesh_sim_server(la, 3u64, MeshSimCfg { with_timings: true }) }
+            let sb = fork { run_mesh_sim_server(lb, 3u64, MeshSimCfg { with_timings: true }) }
+            let r = LocalBatchRouter.run_batch(mut router, reqs.view_of())
+            let j1 = std.tasks.Task.join(move sa)
+            let j2 = std.tasks.Task.join(move sb)
+            (r, j1?, j2?)
+        }
+        let .Ok(out) = res else { assert false; return }
+        assert aa.served == 3u64 && ab.served == 3u64
+        assert heads_all_contain(aa.heads.view_of(), "Authorization: Bearer ${bearer}")
+        assert heads_all_contain(aa.heads.view_of(), "X-Bloodserver-Node: node-a")
+        assert heads_none_contain(ab.heads.view_of(), "Authorization")
+        assert heads_all_contain(ab.heads.view_of(), "Host: localhost:${pb}")
+        assert out.metrics.succeeded == 6u64
+        assert out.metrics.nodes_used == 2u32
+        assert out.metrics.prefix_groups == 2u64
+        assert out.metrics.warmup_calls == 2u64
+        assert out.metrics.total_cost_usd_micros == 0u64
+        assert out.metrics.reported_cached_tokens == 360u64
+        assert out.metrics.actual_kv_hit_ratio > 0.6 && out.metrics.actual_kv_hit_ratio < 0.7
+        assert out.metrics.tpot_ms == 2.0
+        assert out.metrics.ttft_p50_ms > 0u64
+        assert out.metrics.ttft_p95_ms >= out.metrics.ttft_p50_ms
+        assert out.items[0u64].node_id == "node-a"
+        assert out.items[3u64].node_id == "node-b"
+        assert out.items[0u64].has_timings
+        for it in out.items {
+            let .Some(resp) = it.response else { assert false; return }
+            assert resp.usage.cost_usd_micros == 0u64
+        }
+    }
+}
+
+test "local_batch mesh: one large prefix group spills to the idle node with its own leader" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (la, pa) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move la)
+        let (lb, pb) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move lb)
+        let target = openvein.core.RouteTarget { provider: .LlamaCpp, model: "mesh-model", base_url: "http://127.0.0.1:${pa}/v1", timeout_ms: 5_000i64 }
+        let cfg = openvein.core.LocalBatchConfig {
+            backend: .LlamaCpp,
+            warmup_mode: .Auto,
+            nodes: [
+                openvein.core.LocalBatchNode { base_url: "http://127.0.0.1:${pa}/v1", node_id: "node-a", max_slots: 2u32 },
+                openvein.core.LocalBatchNode { base_url: "http://127.0.0.1:${pb}/v1", node_id: "node-b", max_slots: 2u32 },
+            ],
+        }
+        let .Ok(router) = LocalBatchRouter.new(target, cfg) else { assert false; return }
+        let reqs = mesh_reqs("One shared system prompt for every item in this mesh batch.", "s", 8u64)
+        let (res, aa, ab) = scope {
+            let sa = fork { run_mesh_sim_server(la, 5u64, MeshSimCfg {}) }
+            let sb = fork { run_mesh_sim_server(lb, 3u64, MeshSimCfg {}) }
+            let r = LocalBatchRouter.run_batch(mut router, reqs.view_of())
+            let j1 = std.tasks.Task.join(move sa)
+            let j2 = std.tasks.Task.join(move sb)
+            (r, j1?, j2?)
+        }
+        let .Ok(out) = res else { assert false; return }
+        assert aa.served == 5u64 && ab.served == 3u64
+        assert aa.peak_open <= 2u64 && ab.peak_open <= 2u64
+        assert out.metrics.succeeded == 8u64
+        assert out.metrics.nodes_used == 2u32
+        assert out.metrics.prefix_groups == 1u64
+        assert out.metrics.warmup_calls == 2u64
+        assert out.metrics.prefix_cache_hits == 6u64
+        assert out.items[0u64].node_id == "node-a" && !out.items[0u64].cache_warm
+        assert out.items[5u64].node_id == "node-b" && !out.items[5u64].cache_warm
+        assert out.items[7u64].node_id == "node-b" && out.items[7u64].cache_warm
+        // Both nodes are warm now: a second burst needs no warmup on either.
+        let again = mesh_reqs("One shared system prompt for every item in this mesh batch.", "t", 4u64)
+        // Either warm node may be home (3 items) with 1 spilled; cap waits with a short deadline.
+        let (res2, a2, b2) = scope {
+            let sa = fork { run_mesh_sim_server(la, 3u64, MeshSimCfg { deadline_ms: 2_000u64 }) }
+            let sb = fork { run_mesh_sim_server(lb, 3u64, MeshSimCfg { deadline_ms: 2_000u64 }) }
+            let r = LocalBatchRouter.run_batch(mut router, again.view_of())
+            let j1 = std.tasks.Task.join(move sa)
+            let j2 = std.tasks.Task.join(move sb)
+            (r, j1?, j2?)
+        }
+        let .Ok(out2) = res2 else { assert false; return }
+        assert out2.metrics.succeeded == 4u64
+        assert a2.served + b2.served == 4u64 && out2.metrics.nodes_used == 2u32
+        assert out2.metrics.warmup_calls == 0u64
+        assert out2.metrics.prefix_cache_hits == 4u64
+    }
+}
+
+priv fn vllm_choice_router(port: u16) -> Result<LocalBatchRouter, openvein.core.RouterError> {
+    let target = openvein.core.RouteTarget { provider: .LlamaCpp, model: "mesh-model", base_url: "http://127.0.0.1:${port}/v1", timeout_ms: 5_000i64 }
+    let cfg = openvein.core.LocalBatchConfig { backend: .Vllm, max_concurrency: 2u32, warmup_mode: .None, guided_choice: ["positive", "negative"] }
+    LocalBatchRouter.new(target, cfg)
+}
+
+test "local_batch mesh: vLLM structured_outputs choice body and reply validation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (la, pa) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move la)
+        let (lb, pb) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move lb)
+        let .Ok(router_ok) = vllm_choice_router(pa) else { assert false; return }
+        let .Ok(router_bad) = vllm_choice_router(pb) else { assert false; return }
+        let reqs = mesh_reqs("Sentiment system prompt.", "v", 2u64)
+        let (ok_res, ok_audit, bad_res) = scope {
+            let sa = fork { run_mesh_sim_server(la, 2u64, MeshSimCfg { fast_ms: 5u64, content: "positive" }) }
+            let sb = fork { run_mesh_sim_server(lb, 2u64, MeshSimCfg { fast_ms: 5u64, content: "maybe" }) }
+            let r1 = LocalBatchRouter.run_batch(mut router_ok, reqs.view_of())
+            let r2 = LocalBatchRouter.run_batch(mut router_bad, reqs.view_of())
+            let j1 = std.tasks.Task.join(move sa)
+            let j2 = std.tasks.Task.join(move sb)
+            let _a2 = j2?
+            (r1, j1?, r2)
+        }
+        let .Ok(ok_out) = ok_res else { assert false; return }
+        assert ok_out.metrics.succeeded == 2u64
+        assert ok_audit.served == 2u64
+        assert heads_all_contain(ok_audit.heads.view_of(), "POST /v1/chat/completions HTTP/1.1")
+        for b in ok_audit.bodies {
+            assert b.contains("\"structured_outputs\":{\"choice\":[\"positive\",\"negative\"]}")
+            assert !b.contains("cache_prompt")
+            assert !b.contains("id_slot")
+            assert !b.contains("guided_")
+        }
+        let .Ok(bad_out) = bad_res else { assert false; return }
+        assert bad_out.metrics.failed == 2u64
+        let .Some(err) = bad_out.items[0u64].error else { assert false; return }
+        assert err.code == "invalid_structured_output"
+    }
+}
